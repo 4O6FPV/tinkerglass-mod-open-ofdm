@@ -1,0 +1,357 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Rational polyphase resampler + DC canceller + mixer (ported from fpvDROID native/dsp/hdz/resample.cpp). */
+#include "hdz_resample.h"
+#include "hdz_vec.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static uint32_t gcd_u32(uint32_t a, uint32_t b) {
+    while (b) { uint32_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+static double bessel_i0(double x) {
+    double s = 1.0, t = 1.0;
+    for (int k = 1; k < 40; k++) {
+        double r = x / (2.0 * k);
+        t *= r * r;
+        s += t;
+    }
+    return s;
+}
+
+void hdz_ramp(float *restrict cr, float *restrict ci, int n, double a, double b) {
+    double wr = cos(b), wi = sin(b);
+    double w2r = wr * wr - wi * wi, w2i = 2.0 * wr * wi;
+    double w4r = w2r * w2r - w2i * w2i, w4i = 2.0 * w2r * w2i;
+    double w8r = w4r * w4r - w4i * w4i, w8i = 2.0 * w4r * w4i;
+    double w16r = w8r * w8r - w8i * w8i, w16i = 2.0 * w8r * w8i;
+    double w32r = w16r * w16r - w16i * w16i, w32i = 2.0 * w16r * w16i;
+
+    double rr = cos(a), ri = sin(a);
+    int lim0 = n < 8 ? n : 8;
+    for (int l = 0; l < lim0; l++) {
+        cr[l] = (float)rr;
+        ci[l] = (float)ri;
+        double nr = rr * wr - ri * wi;
+        ri = rr * wi + ri * wr;
+        rr = nr;
+    }
+    if (n <= 8) return;
+    /* each value from the one 8, 16 or 32 before it (short chains keep the float error small), 4 at a time */
+    const float w[3][2] = { { (float)w8r, (float)w8i }, { (float)w16r, (float)w16i }, { (float)w32r, (float)w32i } };
+    for (int s = 0, d = 8; s < 3 && d < n; s++, d *= 2) {
+        const int lim = s < 2 ? (n < 2 * d ? n : 2 * d) : n;
+        const float wr_ = w[s][0], wi_ = w[s][1];
+        int i = d;
+#if defined(__aarch64__)
+        for (; i + 4 <= lim; i += 4) {
+            const float32x4_t r = vld1q_f32(cr + i - d), q = vld1q_f32(ci + i - d);
+            vst1q_f32(cr + i, vfmsq_n_f32(vmulq_n_f32(r, wr_), q, wi_));
+            vst1q_f32(ci + i, vfmaq_n_f32(vmulq_n_f32(r, wi_), q, wr_));
+        }
+#endif
+        for (; i < lim; i++) {
+            cr[i] = cr[i - d] * wr_ - ci[i - d] * wi_;
+            ci[i] = cr[i - d] * wi_ + ci[i - d] * wr_;
+        }
+    }
+}
+
+
+static void dc_sub_block(const int16_t *restrict iq, float *restrict xr, float *restrict xi,
+                         int n, float di, float dq, int32_t *si, int32_t *sq) {
+    int32_t sa = 0, sb = 0;
+    for (int i = 0; i < n; i++) {
+        int32_t ia = iq[2 * i], ib = iq[2 * i + 1];
+        sa += ia; sb += ib;
+        xr[i] = (float)ia - di;
+        xi[i] = (float)ib - dq;
+    }
+    *si += sa;
+    *sq += sb;
+}
+
+static void mix_block(const int16_t *restrict iq, const float *restrict cr, const float *restrict ci,
+                      float *restrict xr, float *restrict xi, int n, float di, float dq,
+                      int32_t *si, int32_t *sq) {
+    int32_t sa = 0, sb = 0;
+    for (int i = 0; i < n; i++) {
+        int32_t ia = iq[2 * i], ib = iq[2 * i + 1];
+        sa += ia; sb += ib;
+        float a = (float)ia - di, b = (float)ib - dq;
+        xr[i] = a * cr[i] - b * ci[i];
+        xi[i] = a * ci[i] + b * cr[i];
+    }
+    *si += sa;
+    *sq += sb;
+}
+
+int hdz_resampler_init(hdz_resampler_t *rs, uint32_t in_hz, double offset_hz, hdz_band_t band) {
+    memset(rs, 0, sizeof *rs);
+    uint32_t out_hz = (uint32_t)hdz_band_msps(band) * 1000000u;
+    uint32_t g = gcd_u32(out_hz, in_hz);
+    rs->up   = (int)(out_hz / g);
+    rs->down = (int)(in_hz / g);
+    rs->in_hz = (double)in_hz;
+    rs->cycles_per_sample = -offset_hz / rs->in_hz;
+    rs->fill = HDZ_RS_TAPS - 1;
+    rs->t    = (int64_t)rs->up * (HDZ_RS_TAPS - 1);
+
+    size_t len = (size_t)rs->up * HDZ_RS_TAPS;
+    rs->h = (float *)malloc(len * sizeof(float));
+    double *p = (double *)malloc(len * sizeof(double));
+    if (!rs->h || !p) {
+        free(rs->h); free(p); rs->h = NULL;
+        return -1;
+    }
+
+    double fs = rs->in_hz * (double)rs->up;
+    double fc_hz = (band == HDZ_BAND_NARROW) ? 8.12e6 : 12.9e6;
+    if (fc_hz > 0.48 * rs->in_hz) fc_hz = 0.48 * rs->in_hz;
+    double fc = fc_hz / fs;
+    double beta = 2.5;
+    double mid = (double)(len - 1) * 0.5;
+    double ib = bessel_i0(beta);
+    double sum = 0.0;
+    for (size_t j = 0; j < len; j++) {
+        double t = (double)j - mid;
+        double r = t / mid;
+        double arg = 1.0 - r * r;
+        double sinc = (t == 0.0) ? (2.0 * fc) : (sin(2.0 * M_PI * fc * t) / (M_PI * t));
+        p[j] = sinc * bessel_i0(beta * sqrt(arg > 0.0 ? arg : 0.0)) / ib;
+        sum += p[j];
+    }
+    double scale = (double)rs->up / sum / 32768.0;
+    for (int ph = 0; ph < rs->up; ph++) {
+        for (int k = 0; k < HDZ_RS_TAPS; k++) {
+            rs->h[(size_t)ph * HDZ_RS_TAPS + (HDZ_RS_TAPS - 1 - k)] = (float)(p[ph + rs->up * k] * scale);
+        }
+    }
+    free(p);
+
+    rs->s_ph  = (uint16_t *)malloc((size_t)rs->up * sizeof(uint16_t));
+    rs->s_off = (uint16_t *)malloc((size_t)(rs->up + 3) * sizeof(uint16_t));
+    rs->jof   = (uint16_t *)malloc((size_t)rs->up * sizeof(uint16_t));
+    rs->hs    = (float *)malloc((size_t)(rs->up + 3) * HDZ_RS_TAPS * sizeof(float));
+    if (!rs->s_ph || !rs->s_off || !rs->jof || !rs->hs) { hdz_resampler_free(rs); return -1; }
+    for (int j = 0; j < rs->up + 3; j++) {
+        const int64_t t = (int64_t)j * rs->down;
+        const int ph = (int)(t % rs->up);
+        rs->s_off[j] = (uint16_t)(t / rs->up);
+        memcpy(&rs->hs[(size_t)j * HDZ_RS_TAPS], &rs->h[(size_t)ph * HDZ_RS_TAPS], HDZ_RS_TAPS * sizeof(float));
+        if (j < rs->up) { rs->s_ph[j] = (uint16_t)ph; rs->jof[ph] = (uint16_t)j; }   /* up, down coprime: each phase once */
+    }
+    return 0;
+}
+
+void hdz_resampler_free(hdz_resampler_t *rs) {
+    free(rs->h); free(rs->s_ph); free(rs->s_off); free(rs->jof); free(rs->hs);
+    rs->h = rs->hs = NULL; rs->s_ph = rs->s_off = rs->jof = NULL;
+}
+
+size_t hdz_resampler_capacity(const hdz_resampler_t *rs, size_t pairs) {
+    return (size_t)(((uint64_t)pairs * (uint64_t)rs->up) / (uint64_t)rs->down) + 4u;
+}
+
+size_t hdz_resampler_process(hdz_resampler_t *rs, const int16_t *iq, size_t pairs, hdz_cf_t *out) {
+    const int up = rs->up, down = rs->down;
+    size_t n_out = 0;
+    while (pairs > 0) {
+        size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        size_t m = pairs;
+        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+        size_t room = (size_t)(HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK - rs->fill);
+        if (room < m) m = room;
+
+        if (at == 0) {
+            if (rs->cycles_per_sample != 0.0) {
+                double ph0 = 2.0 * M_PI * fmod(rs->cycles_per_sample * (double)rs->n, 1.0);
+                hdz_ramp(rs->osc_r, rs->osc_i, HDZ_RS_BLOCK, ph0, 2.0 * M_PI * rs->cycles_per_sample);
+            }
+            if (rs->n > 0) {
+                int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
+                rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / k;
+                rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / k;
+                rs->sum_i = 0; rs->sum_q = 0;
+                rs->dc_blocks = k;
+            }
+        }
+        if (rs->cycles_per_sample == 0.0) {
+            dc_sub_block(iq, &rs->re[rs->fill], &rs->im[rs->fill],
+                         (int)m, (float)rs->mean_i, (float)rs->mean_q, &rs->sum_i, &rs->sum_q);
+        } else {
+            mix_block(iq, &rs->osc_r[at], &rs->osc_i[at], &rs->re[rs->fill], &rs->im[rs->fill],
+                      (int)m, (float)rs->mean_i, (float)rs->mean_q, &rs->sum_i, &rs->sum_q);
+        }
+        rs->fill += (int)m;
+        rs->n += m;
+        iq += 2 * m;
+        pairs -= m;
+
+        int b = (int)(rs->t / up);
+        int ph = (int)(rs->t % up);
+        const int d_step = down / up;
+        const int d_rem  = down % up;
+        while (b < rs->fill) {
+            const float *h  = &rs->h[(size_t)ph * HDZ_RS_TAPS];
+            const float *xr = &rs->re[b - (HDZ_RS_TAPS - 1)];
+            const float *xi = &rs->im[b - (HDZ_RS_TAPS - 1)];
+            hdz_f4 hk = hdz_load4(h);
+            out[n_out].re = hdz_sum4(hk * hdz_load4(xr));
+            out[n_out].im = hdz_sum4(hk * hdz_load4(xi));
+            n_out++;
+            b += d_step;
+            ph += d_rem;
+            if (ph >= up) { ph -= up; b++; }
+        }
+        rs->t = (int64_t)b * up + ph;
+
+        if (rs->fill == HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK) {
+            memmove(rs->re, rs->re + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
+            memmove(rs->im, rs->im + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
+            rs->t -= (int64_t)up * HDZ_RS_BLOCK;
+            rs->fill = HDZ_RS_TAPS - 1;
+        }
+    }
+    return n_out;
+}
+
+/* Fast direct IQ44 -> resampled float path (no intermediate int16 unpack buffer). On the goggles' 1.2 GHz A55
+ * (in-order) the table loads and per-output index arithmetic of a plain loop took a whole core at 17 MS/s out
+ * (2026-12-12, samples dropped before the decoder): with NEON the nibbles unpack 16 at a time and four outputs share
+ * one pass of loads, multiplies and pairwise adds. */
+static inline void rs_dot(const float *h, const float *xr, const float *xi, hdz_cf_t *o) {
+#if defined(__aarch64__)
+    const float32x4_t hk = vld1q_f32(h);
+    const float32x4_t s = vpaddq_f32(vmulq_f32(hk, vld1q_f32(xr)), vmulq_f32(hk, vld1q_f32(xi)));
+    vst1_f32(&o->re, vpadd_f32(vget_low_f32(s), vget_high_f32(s)));
+#else
+    hdz_f4 hk = hdz_load4(h);
+    o->re = hdz_sum4(hk * hdz_load4(xr));
+    o->im = hdz_sum4(hk * hdz_load4(xi));
+#endif
+}
+
+#if defined(__aarch64__)
+/* 16 nibbles v (-8..7) as the samples (2v+1)*1024 less the mean: v*2048 + off */
+static inline void iq44_store16(float *d, int8x16_t v, float32x4_t off, float k) {
+    const int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
+    vst1q_f32(d,      vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), k));
+    vst1q_f32(d + 4,  vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_high_s16(lo)), k));
+    vst1q_f32(d + 8,  vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), k));
+    vst1q_f32(d + 12, vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_high_s16(hi)), k));
+}
+#endif
+
+size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf_t *out) {
+    /* a nibble v at `shift` stands for the int16 sample (v + 0.5) << shift: the radio picks the shift frame by frame
+     * as the level moves, so without it the signal stepped by 6 dB at frame boundaries and the pilots never agreed */
+    if (shift > 12u) shift = 12u;
+    const float h = ldexpf(1.0f, (int)shift - 1);   /* half a step */
+    const int up = rs->up, down = rs->down;
+    size_t n_out = 0;
+    while (pairs > 0) {
+        size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        size_t m = pairs;
+        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+        size_t room = (size_t)(HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK - rs->fill);
+        if (room < m) m = room;
+
+        /* the receiver's DC offset (its LO leakage) out, as the int16 path does: left in, it fills the carriers
+         * around the centre that acquisition needs empty, and nothing locks */
+        if (at == 0 && rs->n > 0) {
+            int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
+            rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / k;
+            rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / k;
+            rs->sum_i = rs->sum_q = 0;
+            rs->dc_blocks = k;
+        }
+        const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
+        float *restrict dr = &rs->re[rs->fill];
+        float *restrict di = &rs->im[rs->fill];
+        int32_t si = 0, sq = 0;
+        size_t i = 0;
+#if defined(__aarch64__)
+        {
+            const float32x4_t oi = vdupq_n_f32(h - mi), oq = vdupq_n_f32(h - mq);
+            int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
+            for (; i + 16 <= m; i += 16) {
+                const int8x16_t b = vreinterpretq_s8_u8(vld1q_u8(iq44 + i));
+                const int8x16_t vi = vshrq_n_s8(b, 4), vq = vshrq_n_s8(vshlq_n_s8(b, 4), 4);
+                ai = vpadalq_s16(ai, vpaddlq_s8(vi));
+                aq = vpadalq_s16(aq, vpaddlq_s8(vq));
+                iq44_store16(dr + i, vi, oi, 2.0f * h);
+                iq44_store16(di + i, vq, oq, 2.0f * h);
+            }
+            si = 2 * vaddvq_s32(ai) + (int32_t)i;
+            sq = 2 * vaddvq_s32(aq) + (int32_t)i;
+        }
+#endif
+        for (; i < m; i++) {
+            const int vi = 2 * ((int8_t)iq44[i] >> 4) + 1, vq = 2 * ((int8_t)(iq44[i] << 4) >> 4) + 1;
+            si += vi;
+            sq += vq;
+            dr[i] = (float)vi * h - mi;
+            di[i] = (float)vq * h - mq;
+        }
+        /* in half steps: int16 units */
+        rs->sum_i += si * (1 << shift) / 2;
+        rs->sum_q += sq * (1 << shift) / 2;
+        rs->fill += (int)m;
+        rs->n += m;
+        iq44 += m;
+        pairs -= m;
+
+        /* where the schedule stands: output j of a period whose first output reads input b0. Everything in locals:
+         * with the struct's fields read through rs, each store to out made the in-order core reload them */
+        const float *restrict HS = rs->hs;
+        const float *restrict XR = rs->re - (HDZ_RS_TAPS - 1), *restrict XI = rs->im - (HDZ_RS_TAPS - 1);
+        const uint16_t *restrict SOFF = rs->s_off;
+        const int fill = rs->fill;
+        hdz_cf_t *restrict o = out + n_out;
+        int j = rs->jof[(int)(rs->t % up)];
+        int b0 = (int)(rs->t / up) - SOFF[j];
+#if defined(__aarch64__)
+        for (;;) {
+            const int o3 = b0 + SOFF[j + 3];
+            if (o3 >= fill) break;
+            const int o0 = b0 + SOFF[j], o1 = b0 + SOFF[j + 1], o2 = b0 + SOFF[j + 2];
+            const float32x4x4_t h = vld1q_f32_x4(&HS[(size_t)j * HDZ_RS_TAPS]);
+            const float32x4_t p0 = vpaddq_f32(vmulq_f32(h.val[0], vld1q_f32(XR + o0)), vmulq_f32(h.val[0], vld1q_f32(XI + o0)));
+            const float32x4_t p1 = vpaddq_f32(vmulq_f32(h.val[1], vld1q_f32(XR + o1)), vmulq_f32(h.val[1], vld1q_f32(XI + o1)));
+            const float32x4_t p2 = vpaddq_f32(vmulq_f32(h.val[2], vld1q_f32(XR + o2)), vmulq_f32(h.val[2], vld1q_f32(XI + o2)));
+            const float32x4_t p3 = vpaddq_f32(vmulq_f32(h.val[3], vld1q_f32(XR + o3)), vmulq_f32(h.val[3], vld1q_f32(XI + o3)));
+            vst1q_f32(&o[0].re, vpaddq_f32(p0, p1));
+            vst1q_f32(&o[2].re, vpaddq_f32(p2, p3));
+            o += 4;
+            j += 4;
+            if (j >= up) { j -= up; b0 += down; }
+        }
+#endif
+        for (;;) {
+            const int b = b0 + SOFF[j];
+            if (b >= fill) break;
+            rs_dot(&HS[(size_t)j * HDZ_RS_TAPS], &XR[b], &XI[b], o++);
+            if (++j == up) { j = 0; b0 += down; }
+        }
+        n_out = (size_t)(o - out);
+        rs->t = (int64_t)(b0 + SOFF[j]) * up + rs->s_ph[j];
+
+        if (rs->fill == HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK) {
+            memmove(rs->re, rs->re + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
+            memmove(rs->im, rs->im + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
+            rs->t -= (int64_t)up * HDZ_RS_BLOCK;
+            rs->fill = HDZ_RS_TAPS - 1;
+        }
+    }
+    return n_out;
+}

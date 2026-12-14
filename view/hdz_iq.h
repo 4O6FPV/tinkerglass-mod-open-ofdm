@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Unpack Sparrow2 IQ44 / IQ44_20M stream bytes to int16 I/Q pairs. */
+#ifndef HDZ_IQ_H
+#define HDZ_IQ_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Unpack n IQ44 bytes ((I4 << 4) | Q4, signed two's complement nibbles shifted right by `shift`)
+ * into n int16 I/Q pairs (2*n int16_t values), scaled to full-range int16 for the HDZero resampler. */
+void hdz_unpack_iq44(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst);
+
+/* Host reference of the Cortex-M7 3:2 decimation + IQ44 packer (30.72 MS/s -> 20.48 MS/s).
+ * Returns number of packed bytes written (2 * (n_in / 3)). */
+size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out);
+
+#endif /* HDZ_IQ_H */

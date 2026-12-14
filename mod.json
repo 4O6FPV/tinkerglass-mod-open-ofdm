@@ -1,0 +1,87 @@
+{
+  "schema": 3,
+  "sdk": "^1.0.0",
+  "id": "hdzero",
+  "name": "HDZero FPV",
+  "version": "0.1.0",
+  "summary": "HDZero 5.8 GHz digital FPV receiver using the goggles' own Sparrow2 radio.",
+  "description": "Receives and decodes HDZero 5.8 GHz OFDM digital FPV video directly on DJI Goggles 3 using the onboard Sparrow2 O4 radio (no external receiver module). The Cortex-M7 receive hook captures 20 MHz RF at 30.72 MS/s and streams 3:2 decimated 20.48 MS/s IQ44 samples over USB, fitting inside the radio's 25 MB/s USB link and capturing 100% of HDZero Narrowband (540p60, 17 MS/s) with pilot OSD decoding. Based on fpvDROID/kepyur's HDZero decoder and OpenDJI/tinkerglass's Sparrow2 receive hook. Alpha: Goggles 3 with firmware 01.00.1600 only.",
+  "authors": [{ "name": "0x796935" }],
+  "license": "AGPL-3.0-or-later",
+  "links": {
+    "source": "https://github.com/0x796935/tinkerglass-mod-hdzero",
+    "issues": "https://github.com/0x796935/tinkerglass-mod-hdzero/issues"
+  },
+  "platforms": { "zv902": "1.0.1600" },
+  "default": false,
+  "maturity": "alpha",
+  "capabilities": [
+    "restarts the goggles' O4 radio with a receive-only Cortex-M7 hook in RAM while HDZero is active, and restores DJI's stock firmware on exit",
+    "streams 20.48 MS/s 4+4-bit I/Q samples from the 20 MHz Sparrow2 receiver over USB and decodes HDZero OFDM video in real time on the goggles' CPU",
+    "decodes HDZero Narrowband (540p60, 17 MS/s) natively and supports all HDZero modes (720p60, 540p90, 1080p30) in replay/wideband mode",
+    "decodes the HDZero data link and Betaflight MSP DisplayPort OSD",
+    "renders decoded NV12 video frames directly to the goggles' VIDEO0 display plane",
+    "adds an HDZero FPV channel selector to the tinkerglass console's Apps and a status row on Home"
+  ],
+  "assets": ["assets/icon.rgba"],
+  "build": {
+    "preload": { "src": ["entry.c"] },
+    "bins": {
+      "channels": { "src": ["channels.c"], "use": ["ui"] },
+      "hdzero_view": {
+        "src": ["view/*.c"],
+        "libs": ["dl", "m"],
+        "cflags": ["-O3", "-ffast-math"]
+      }
+    },
+    "images": { "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 } }
+  },
+  "config": {
+    "band": {
+      "type": "enum",
+      "label": "RF Band",
+      "default": "Narrow (540p60)",
+      "options": ["Narrow (540p60)", "Wide (27 MHz exp)"],
+      "live": true,
+      "help": "Narrow (17 MS/s, 540p60) fits completely inside the Sparrow2 20 MHz RF filter and 25 MB/s USB link. Wide (27 MS/s) is experimental."
+    },
+    "osd": {
+      "type": "bool",
+      "label": "HDZero OSD",
+      "default": true,
+      "live": true,
+      "help": "Decode and display the flight controller's MSP DisplayPort OSD from the HDZero data link."
+    },
+    "gain": {
+      "type": "int",
+      "label": "RF Gain",
+      "default": 12,
+      "min": 0,
+      "max": 35,
+      "step": 1,
+      "unit": " dB",
+      "live": true,
+      "help": "Receiver gain in dB (0 = automatic/low, 12 = typical bench, up to 35 dB for weak signals)."
+    }
+  },
+  "menu": [
+    {
+      "label": "HDZero FPV",
+      "subtitle": "Watch HDZero 5.8 GHz channels",
+      "run": "channels",
+      "in_settings": "Channels",
+      "priority": 210,
+      "icon": "assets/icon.rgba"
+    }
+  ],
+  "home": {
+    "order": 26,
+    "glyph": "signal",
+    "idle": "Off",
+    "hint": "Open HDZero FPV in Apps to pick a channel",
+    "card": true,
+    "footer": "HDZero",
+    "pills": ["signal"],
+    "logs": [{ "label": "HDZero", "file": "hdzero.log" }]
+  }
+}
