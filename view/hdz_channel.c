@@ -73,6 +73,11 @@ void hdz_channel_gain(const float *h2r, const float *h2i, const float *cnt,
     amp[112] = amp[111];
     unwrap_rot(ur, ui, along ? turn : no_turn);
 
+    float sum_a = 0.0f;
+    for (int n = 16; n < 96; n++) sum_a += amp[n];
+    const float mean_amp = sum_a / 80.0f;
+    const float reg = (0.15f * mean_amp) * (0.15f * mean_amp) + 1e-30f;
+
     float sr[112], si[112];
     for (int n = 0; n < 111; n++) {
         sr[n] = ur[n + 1] * ur[n] + ui[n + 1] * ui[n];
@@ -97,8 +102,10 @@ void hdz_channel_gain(const float *h2r, const float *h2i, const float *cnt,
         float pr = ur[n], pi = -ui[n];
         for (int i = 0; i < 4; i++) {
             float qr = pr * s4r - pi * s4i, qi = pr * s4i + pi * s4r;
-            float inv  = 1.0f / (amp[n] + da * (float)i + 1e-30f);
-            float inv4 = 1.0f / (amp[n] + da * (float)(i + 4) + 1e-30f);
+            float a0   = amp[n] + da * (float)i;
+            float a4   = amp[n] + da * (float)(i + 4);
+            float inv  = a0 / (a0 * a0 + reg);
+            float inv4 = a4 / (a4 * a4 + reg);
             lo_r[4 * n + i] = pr * inv;  lo_i[4 * n + i] = pi * inv;
             hi_r[4 * n + i] = qr * inv4; hi_i[4 * n + i] = qi * inv4;
             float t = pr * s1r - pi * s1i;

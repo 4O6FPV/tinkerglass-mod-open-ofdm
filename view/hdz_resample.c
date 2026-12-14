@@ -258,6 +258,72 @@ size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size
     if (shift > 12u) shift = 12u;
     const float h = ldexpf(1.0f, (int)shift - 1);   /* half a step */
     const int up = rs->up, down = rs->down;
+    if (up == 1 && down == 1 && rs->cycles_per_sample == 0.0) {
+        size_t n_out = 0;
+        const float inv = 1.0f / 32768.0f;
+        const float k = 2.0f * h * inv;
+        while (pairs > 0) {
+            const size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+            size_t m = pairs;
+            if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+            if (at == 0 && rs->n > 0) {
+                const int dck = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
+                rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / dck;
+                rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / dck;
+                rs->sum_i = rs->sum_q = 0;
+                rs->dc_blocks = dck;
+            }
+            const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
+            hdz_cf_t *restrict o = out + n_out;
+            int32_t si = 0, sq = 0;
+            size_t i = 0;
+#if defined(__aarch64__)
+            {
+                const float32x4_t oi = vdupq_n_f32((h - mi) * inv), oq = vdupq_n_f32((h - mq) * inv);
+                int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
+                for (; i + 16 <= m; i += 16) {
+                    const int8x16_t b = vreinterpretq_s8_u8(vld1q_u8(iq44 + i));
+                    const int8x16_t vi = vshrq_n_s8(b, 4), vq = vshrq_n_s8(vshlq_n_s8(b, 4), 4);
+                    ai = vpadalq_s16(ai, vpaddlq_s8(vi));
+                    aq = vpadalq_s16(aq, vpaddlq_s8(vq));
+                    const int16x8_t ilo = vmovl_s8(vget_low_s8(vi)), ihi = vmovl_high_s8(vi);
+                    const int16x8_t qlo = vmovl_s8(vget_low_s8(vq)), qhi = vmovl_high_s8(vq);
+                    float32x4x2_t v0, v1, v2, v3;
+                    v0.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_s16(vget_low_s16(ilo))), k);
+                    v0.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_s16(vget_low_s16(qlo))), k);
+                    v1.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_high_s16(ilo)), k);
+                    v1.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_high_s16(qlo)), k);
+                    v2.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_s16(vget_low_s16(ihi))), k);
+                    v2.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_s16(vget_low_s16(qhi))), k);
+                    v3.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_high_s16(ihi)), k);
+                    v3.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_high_s16(qhi)), k);
+                    vst2q_f32(&o[i].re, v0);
+                    vst2q_f32(&o[i + 4].re, v1);
+                    vst2q_f32(&o[i + 8].re, v2);
+                    vst2q_f32(&o[i + 12].re, v3);
+                }
+                si = 2 * vaddvq_s32(ai) + (int32_t)i;
+                sq = 2 * vaddvq_s32(aq) + (int32_t)i;
+            }
+#else
+            (void)k;
+#endif
+            for (; i < m; i++) {
+                const int vi = 2 * ((int8_t)iq44[i] >> 4) + 1, vq = 2 * ((int8_t)(iq44[i] << 4) >> 4) + 1;
+                si += vi;
+                sq += vq;
+                o[i].re = ((float)vi * h - mi) * inv;
+                o[i].im = ((float)vq * h - mq) * inv;
+            }
+            rs->sum_i += si * (1 << shift) / 2;
+            rs->sum_q += sq * (1 << shift) / 2;
+            rs->n += m;
+            iq44 += m;
+            n_out += m;
+            pairs -= m;
+        }
+        return n_out;
+    }
     size_t n_out = 0;
     while (pairs > 0) {
         size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);

@@ -31,19 +31,22 @@
       "hdzero_view": {
         "src": ["view/*.c"],
         "libs": ["dl", "m"],
-        "cflags": ["-O3", "-ffast-math"]
+        "cflags": ["-O3", "-ffast-math", "-mcpu=cortex-a55"]
       }
     },
-    "images": { "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 } }
+    "images": {
+      "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 },
+      "cp_hook.bin": { "src": "hook/cp_hook.c", "ld": "hook/cp_hook.ld", "max": 6912 }
+    }
   },
   "config": {
     "band": {
       "type": "enum",
       "label": "RF Band",
-      "default": "Narrow (540p60)",
-      "options": ["Narrow (540p60)", "Wide (27 MHz exp)"],
+      "default": "Auto",
+      "options": ["Auto", "Wide (27 MS/s / 720p60)", "Narrow (20.48 MS/s / 540p60)"],
       "live": true,
-      "help": "Narrow (17 MS/s, 540p60) fits completely inside the Sparrow2 20 MHz RF filter and 25 MB/s USB link. Wide (27 MS/s) is experimental."
+      "help": "Auto detects Wide (720p60/540p90/1080p30, 27 MS/s) vs Narrow (540p60, 17 MS/s) from cyclic prefix on each tune."
     },
     "osd": {
       "type": "bool",

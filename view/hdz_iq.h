@@ -14,4 +14,8 @@ void hdz_unpack_iq44(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst);
  * Returns number of packed bytes written (2 * (n_in / 3)). */
 size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out);
 
+/* Host reference of the Cortex-M7 direct IQ44 packer (bw=5 tap=1, 30.72 MS/s).
+ * Returns number of packed bytes written (n_in). */
+size_t hdz_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out);
+
 #endif /* HDZ_IQ_H */

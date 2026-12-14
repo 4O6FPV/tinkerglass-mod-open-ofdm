@@ -29,3 +29,11 @@ size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, u
     }
     return n_out;
 }
+
+size_t hdz_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
+    for (size_t i = 0; i < n_in; i++) {
+        uint32_t s = ((uint32_t)(uint16_t)iq_in[2 * i]) | ((uint32_t)(uint16_t)iq_in[2 * i + 1] << 16);
+        out[i] = (uint8_t)iqp_b44_sat(s, shift);
+    }
+    return n_in;
+}

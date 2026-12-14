@@ -18,6 +18,8 @@ static int g_tw_ready = 0;
 #include <arm_neon.h>
 static float16_t g_h_r[3][256 + 64 + 16 + 4];
 static float16_t g_h_i[3][256 + 64 + 16 + 4];
+static float16_t g_h4_r[3][256];
+static float16_t g_h4_i[3][256];
 #endif
 
 void hdz_fft_init(void) {
@@ -33,8 +35,15 @@ void hdz_fft_init(void) {
         }
     }
 #if defined(__aarch64__)
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < 3; k++) {
         for (int i = 0; i < at; i++) { g_h_r[k][i] = (float16_t)g_tw_r[k][i]; g_h_i[k][i] = (float16_t)g_tw_i[k][i]; }
+        for (int p = 0; p < 64; p++) {
+            for (int q = 0; q < 4; q++) {
+                g_h4_r[k][4 * p + q] = g_h_r[k][256 + p];
+                g_h4_i[k][4 * p + q] = g_h_i[k][256 + p];
+            }
+        }
+    }
 #endif
     g_tw_ready = 1;
 }
@@ -124,7 +133,7 @@ void hdz_fft1024(float *re, float *im, float *tr, float *ti) {
  * into half's range (outputs stay under 1024 times the largest input); its rounding, about -56 dB after the ten
  * butterfly levels, is far below the picture's own noise (-18 dB at best through the 4-bit link). */
 #define FP16 __attribute__((target("fullfp16")))
-#define H_SCALE (1.0f / 32768.0f)
+#define H_SCALE HDZ_FFT_H_SCALE
 
 typedef struct { float16x8_t r[4], i[4]; } h_quad_t;
 
@@ -149,8 +158,8 @@ FP16 static inline void h_twiddle(h_quad_t *o, const float16x8_t wr[3], const fl
     }
 }
 
-FP16 static void h_pass_first(const float16_t *restrict xr, const float16_t *restrict xi,
-                              float16_t *restrict yr, float16_t *restrict yi) {
+FP16 static inline __attribute__((always_inline)) void h_pass_first(const float16_t *restrict xr, const float16_t *restrict xi,
+                                                                   float16_t *restrict yr, float16_t *restrict yi) {
     const int m = HDZ_FFT_N / 4;
     for (int p = 0; p < m; p += 8) {
         h_quad_t o = h_bfly(vld1q_f16(xr + p), vld1q_f16(xi + p), vld1q_f16(xr + p + m), vld1q_f16(xi + p + m),
@@ -166,8 +175,8 @@ FP16 static void h_pass_first(const float16_t *restrict xr, const float16_t *res
 }
 
 /* a pass with a stride of 4: two butterfly groups p, p + 1 in the two halves of the lanes */
-FP16 static void h_pass_s4(const float16_t *restrict xr, const float16_t *restrict xi,
-                           float16_t *restrict yr, float16_t *restrict yi, int tw) {
+FP16 static inline __attribute__((always_inline)) void h_pass_s4(const float16_t *restrict xr, const float16_t *restrict xi,
+                                                                float16_t *restrict yr, float16_t *restrict yi) {
     const int S = 4, m = 256 / 4;
     for (int p = 0; p < m; p += 2) {
         const int i = S * p, st = S * m;
@@ -176,8 +185,8 @@ FP16 static void h_pass_s4(const float16_t *restrict xr, const float16_t *restri
                             vld1q_f16(xr + i + 3 * st), vld1q_f16(xi + i + 3 * st));
         float16x8_t wr[3], wi[3];
         for (int k = 0; k < 3; k++) {
-            wr[k] = vcombine_f16(vdup_n_f16(g_h_r[k][tw + p]), vdup_n_f16(g_h_r[k][tw + p + 1]));
-            wi[k] = vcombine_f16(vdup_n_f16(g_h_i[k][tw + p]), vdup_n_f16(g_h_i[k][tw + p + 1]));
+            wr[k] = vld1q_f16(&g_h4_r[k][4 * p]);
+            wi[k] = vld1q_f16(&g_h4_i[k][4 * p]);
         }
         h_twiddle(&o, wr, wi);
         for (int k = 0; k < 4; k++) {
@@ -190,27 +199,51 @@ FP16 static void h_pass_s4(const float16_t *restrict xr, const float16_t *restri
 }
 
 /* a pass with a stride S of 8 or more (n = 1024 / S / ... as in HDZ_PASS_FN) */
-FP16 static void h_pass(const float16_t *restrict xr, const float16_t *restrict xi,
-                        float16_t *restrict yr, float16_t *restrict yi, int n, int S, int tw) {
+FP16 static inline __attribute__((always_inline)) void h_pass(const float16_t *restrict xr, const float16_t *restrict xi,
+                                                              float16_t *restrict yr, float16_t *restrict yi, int n, int S, int tw) {
     const int m = n / 4;
     for (int p = 0; p < m; p++) {
         float16x8_t wr[3], wi[3];
         for (int k = 0; k < 3; k++) {
-            wr[k] = vdupq_n_f16(n == 4 ? (float16_t)1.0f : g_h_r[k][tw + p]);
-            wi[k] = vdupq_n_f16(n == 4 ? (float16_t)0.0f : g_h_i[k][tw + p]);
+            wr[k] = vdupq_n_f16(g_h_r[k][tw + p]);
+            wi[k] = vdupq_n_f16(g_h_i[k][tw + p]);
         }
         for (int q = 0; q < S; q += 8) {
             const int i = q + S * p, o_ = q + 4 * S * p, st = S * m;
             h_quad_t o = h_bfly(vld1q_f16(xr + i), vld1q_f16(xi + i), vld1q_f16(xr + i + st), vld1q_f16(xi + i + st),
                                 vld1q_f16(xr + i + 2 * st), vld1q_f16(xi + i + 2 * st),
                                 vld1q_f16(xr + i + 3 * st), vld1q_f16(xi + i + 3 * st));
-            if (n != 4) h_twiddle(&o, wr, wi);
+            h_twiddle(&o, wr, wi);
             for (int k = 0; k < 4; k++) {
                 vst1q_f16(yr + o_ + k * S, o.r[k]);
                 vst1q_f16(yi + o_ + k * S, o.i[k]);
             }
         }
     }
+}
+
+FP16 static inline __attribute__((always_inline)) void h_pass_last(const float16_t *restrict xr, const float16_t *restrict xi,
+                                                                   float16_t *restrict yr, float16_t *restrict yi) {
+    const int S = 256;
+    for (int q = 0; q < S; q += 8) {
+        h_quad_t o = h_bfly(vld1q_f16(xr + q), vld1q_f16(xi + q), vld1q_f16(xr + q + S), vld1q_f16(xi + q + S),
+                            vld1q_f16(xr + q + 2 * S), vld1q_f16(xi + q + 2 * S),
+                            vld1q_f16(xr + q + 3 * S), vld1q_f16(xi + q + 3 * S));
+        for (int k = 0; k < 4; k++) {
+            vst1q_f16(yr + q + k * S, o.r[k]);
+            vst1q_f16(yi + q + k * S, o.i[k]);
+        }
+    }
+}
+
+FP16 void hdz_fft1024_h_f16(const float16_t *xr, const float16_t *xi, float16_t *yr, float16_t *yi) {
+    if (!g_tw_ready) hdz_fft_init();
+    float16_t ar[HDZ_FFT_N], ai[HDZ_FFT_N];
+    h_pass_first(xr, xi, yr, yi);
+    h_pass_s4(yr, yi, ar, ai);
+    h_pass(ar, ai, yr, yi, 64, 16, 256 + 64);
+    h_pass(yr, yi, ar, ai, 16, 64, 256 + 64 + 16);
+    h_pass_last(ar, ai, yr, yi);
 }
 
 FP16 void hdz_fft1024_h(const float *xr, const float *xi, float *yr, float *yi) {
@@ -222,11 +255,7 @@ FP16 void hdz_fft1024_h(const float *xr, const float *xi, float *yr, float *yi) 
         vst1q_f16(ai + i, vcombine_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(xi + i), H_SCALE)),
                                        vcvt_f16_f32(vmulq_n_f32(vld1q_f32(xi + i + 4), H_SCALE))));
     }
-    h_pass_first(ar, ai, br, bi);
-    h_pass_s4(br, bi, ar, ai, 256);
-    h_pass(ar, ai, br, bi, 64, 16, 256 + 64);
-    h_pass(br, bi, ar, ai, 16, 64, 256 + 64 + 16);
-    h_pass(ar, ai, br, bi, 4, 256, 0);
+    hdz_fft1024_h_f16(ar, ai, br, bi);
     for (int i = 0; i < HDZ_FFT_N; i += 8) {
         const float16x8_t r = vld1q_f16(br + i), q = vld1q_f16(bi + i);
         vst1q_f32(yr + i,     vmulq_n_f32(vcvt_f32_f16(vget_low_f16(r)), 1.0f / H_SCALE));

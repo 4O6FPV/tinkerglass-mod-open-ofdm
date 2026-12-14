@@ -3,6 +3,9 @@
 #include "hdz_datalink.h"
 #include "hdz_tables.h"
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static float   g_eu[2][64], g_ev[2][64];
 static uint8_t g_crc8[256];
@@ -187,12 +190,31 @@ static void dl_bit(hdz_datalink_t *dl, uint8_t b) {
 static void dl_cell(hdz_datalink_t *dl, float su, float sv) {
     float nm[64];
     uint64_t dec = 0;
+#if defined(__aarch64__)
+    const float32x4_t vsu = vdupq_n_f32(su), vsv = vdupq_n_f32(sv);
+    const uint32x4_t bit4 = { 1u, 2u, 4u, 8u };
+    for (int b = 0; b < 32; b += 4) {
+        const float32x4_t p0 = vld1q_f32(&dl->pm[b]), p1 = vld1q_f32(&dl->pm[b + 32]);
+        const float32x4_t p0_lo = vzip1q_f32(p0, p0), p0_hi = vzip2q_f32(p0, p0);
+        const float32x4_t p1_lo = vzip1q_f32(p1, p1), p1_hi = vzip2q_f32(p1, p1);
+        const int s0 = 2 * b, s1 = s0 + 4;
+        const float32x4_t m0_0 = vfmaq_f32(vfmaq_f32(p0_lo, vsu, vld1q_f32(&g_eu[0][s0])), vsv, vld1q_f32(&g_ev[0][s0]));
+        const float32x4_t m1_0 = vfmaq_f32(vfmaq_f32(p1_lo, vsu, vld1q_f32(&g_eu[1][s0])), vsv, vld1q_f32(&g_ev[1][s0]));
+        vst1q_f32(&nm[s0], vmaxq_f32(m0_0, m1_0));
+        dec |= (uint64_t)vaddvq_u32(vandq_u32(vcgtq_f32(m1_0, m0_0), bit4)) << s0;
+        const float32x4_t m0_1 = vfmaq_f32(vfmaq_f32(p0_hi, vsu, vld1q_f32(&g_eu[0][s1])), vsv, vld1q_f32(&g_ev[0][s1]));
+        const float32x4_t m1_1 = vfmaq_f32(vfmaq_f32(p1_hi, vsu, vld1q_f32(&g_eu[1][s1])), vsv, vld1q_f32(&g_ev[1][s1]));
+        vst1q_f32(&nm[s1], vmaxq_f32(m0_1, m1_1));
+        dec |= (uint64_t)vaddvq_u32(vandq_u32(vcgtq_f32(m1_1, m0_1), bit4)) << s1;
+    }
+#else
     for (int s = 0; s < 64; s++) {
         float m0 = dl->pm[s >> 1] + su * g_eu[0][s] + sv * g_ev[0][s];
         float m1 = dl->pm[(s >> 1) | 32] + su * g_eu[1][s] + sv * g_ev[1][s];
         nm[s] = m1 > m0 ? m1 : m0;
         if (m1 > m0) dec |= (1ULL << s);
     }
+#endif
     memcpy(dl->pm, nm, sizeof nm);
     dl->hist[dl->n % HDZ_DL_HIST] = dec;
     dl->n++;

@@ -36,6 +36,8 @@
 #define IQP_FMT_PH8X2    3u   /* two antennas: a 4-byte prelude, then [phase a, phase b] a sample (a: the lower antenna) */
 #define IQP_FMT_IQ8X4    4u   /* four antennas: [I0 Q0 I1 Q1 I2 Q2 I3 Q3] int8 a sample, as the dump engine writes them */
 #define IQP_FMT_IQ44_20M 5u   /* HDZero narrowband: bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s 4+4-bit I/Q */
+#define IQP_FMT_IQ44_30M 6u   /* HDZero wideband: bw=5 tap=1 direct (30.72 MS/s) 4+4-bit I/Q */
+#define IQP_FMT_IQ44_27M 7u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
 #define IQP_FMT_MASK     0x0fu
 #define IQP_FMT_ANT(f)   (((f) >> 4) & 3u)   /* in a frame header's fmt: which antenna, with ant mask 0x0f */
 #define IQP_FMT_PAUSE    0x80u   /* in a frame header's fmt: `lost` holds a receiver pause */
@@ -94,6 +96,8 @@ struct iqp_frame_hdr {
 #define IQP_F_RING_MS(ms)   (((uint32_t)(ms) & 15u) << 16)     /* ring length in 1 ms subframes of 122880 bytes
                                                                   (0 = 6; at most 6) */
 #define IQP_F_HDZ20         0x00100000u   /* HDZero 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
+#define IQP_F_HDZ30         0x00200000u   /* HDZero 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
+#define IQP_F_HDZ27_CP      0x00400000u   /* HDZero 27.00 MS/s CP-offloaded polyphase IQ44 at bw=5 */
 
 #define IQP_STATUS(n, fmt, resumed) ((uint32_t)(n) | ((uint32_t)(fmt) << 16) | ((uint32_t)(resumed) << 24))
 #define IQP_STATUS_N(st)        ((st) & 0xffffu)
@@ -205,9 +209,10 @@ static inline uint32_t iqp_pick_shift(uint32_t fmt, uint32_t peak, uint32_t cur)
 {
     /* IQ44_20M (OFDM): a frame peak of ~14 steps (sigma ~3.2) is the 4-bit optimum, -17.5 dB EVM against -15 at 7
      * and -11 at 4 (host sweep, test/test_hdz_e2e.cpp, 2026-12-12). Kept within 9..23: just over an octave, no ping-pong. */
-    const uint32_t hi  = (fmt == IQP_FMT_IQ44_20M) ? 19u : (fmt == IQP_FMT_IQ44) ? 6u : 40u;
-    const uint32_t lo  = (fmt == IQP_FMT_IQ44_20M) ? hi / 2u : hi / 3u;
-    const uint32_t max = (fmt == IQP_FMT_IQ44 || fmt == IQP_FMT_IQ44_20M) ? IQP_SHIFT_MAX_IQ44 : IQP_SHIFT_MAX_PHASE8;
+    const int ofdm = (fmt == IQP_FMT_IQ44_20M || fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M);
+    const uint32_t hi  = ofdm ? 19u : (fmt == IQP_FMT_IQ44) ? 6u : 40u;
+    const uint32_t lo  = ofdm ? hi / 2u : hi / 3u;
+    const uint32_t max = (fmt == IQP_FMT_IQ44 || ofdm) ? IQP_SHIFT_MAX_IQ44 : IQP_SHIFT_MAX_PHASE8;
     if (cur <= max) {
         const uint32_t v = peak >> cur;
         if (v <= hi + hi / 4u && v >= lo) return cur;

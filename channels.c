@@ -70,12 +70,14 @@ static void save_freq(const char *conf_path, const char *label, int freq_mhz) {
 }
 
 static void read_mod_cfg(const char *cfg_path, char *band, size_t blen, int *gain, int *osd) {
-    snprintf(band, blen, "narrow");
+    snprintf(band, blen, "auto");
     *gain = 12;
     *osd = 1;
     char buf[1024];
     if (!cfg_path || tgc_read(cfg_path, buf, sizeof buf) < 0) return;
     if (strstr(buf, "band=Wide")) snprintf(band, blen, "wide");
+    else if (strstr(buf, "band=Narrow")) snprintf(band, blen, "narrow");
+    else if (strstr(buf, "band=Auto")) snprintf(band, blen, "auto");
     const char *gp = strstr(buf, "gain=");
     if (gp) *gain = atoi(gp + 5);
     const char *op = strstr(buf, "osd=");

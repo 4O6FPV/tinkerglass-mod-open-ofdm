@@ -71,11 +71,14 @@ static struct {
     int8_t plane;
     buf_t buf[BUFS], *last;             /* last: pushed, so on the panel or next */
     int width, h, v;                    /* h, v: the panel's timing, 0: not known */
+    int max_w, max_h;
+    uint32_t buf_size;
     uint32_t mode;                      /* the panel's when we came, MODE_PANEL if it was ours */
     pthread_mutex_t mu;
     screen_stats_t st;
     int lease;
 } S = { .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1 };
+static int g_hal_init = 0;
 
 static int load(void) {
     void *h = dlopen("libduml_hal.so", RTLD_NOW | RTLD_GLOBAL);
@@ -106,8 +109,10 @@ static int load(void) {
     devs[0] = (hal_dev_t){ "/dev/ion0", dlsym(h, "duss_hal_attach_ion_mem"), dlsym(h, "duss_hal_detach_ion_mem"), NULL };
     devs[1] = (hal_dev_t){ "/dev/dji_display", dlsym(h, "duss_hal_attach_disp"), dlsym(h, "duss_hal_detach_disp"), NULL };
     if (!devs[0].attach || !devs[1].attach) { fprintf(stderr, "screen: HAL devices missing\n"); return -1; }
+    if (g_hal_init) return 0;
     int r = H.initialize(devs);
     if (r) fprintf(stderr, "screen: HAL: %d\n", r);
+    else g_hal_init = 1;
     return r ? -1 : 0;
 }
 
@@ -167,18 +172,11 @@ static int on_pop(void *inst, int8_t plane, void *fb, void *user) {
     return 0;
 }
 
-static int make_buffers(int w, int h) {
-    uint32_t zero = 0;
-    int r = H.device_open("/dev/ion0", &zero, &S.ion);
-    if (!r) r = H.device_start(S.ion, &zero);
-    if (r) { fprintf(stderr, "screen: ion: %d\n", r); return -1; }
-    const uint32_t stride = (uint32_t)(w + 255) & ~255u, size = (stride * (uint32_t)h * 3 / 2 + 4095) & ~4095u;
+static void config_bufs(int w, int h) {
+    const uint32_t stride = (uint32_t)(w + 255) & ~255u;
     for (int i = 0; i < BUFS; i++) {
-        uint8_t *f = calloc(1, FRM_SIZE);
-        void *va = NULL;
-        if (!f || H.mem_alloc(S.ion, &PTR(f, FRM_MEM), size, 0x80, 0, 0) || H.mem_map(PTR(f, FRM_MEM), &va) || !va) {
-            fprintf(stderr, "screen: no memory for buffer %d\n", i); return -1;
-        }
+        uint8_t *f = (uint8_t *)S.buf[i].fb;
+        if (!f) continue;
         U32(f, FRM_FMT) = FMT_NV12;
         U32(f, FRM_W) = (uint32_t)w; U32(f, FRM_H) = (uint32_t)h;
         U32(f, FRM_STRIDE) = stride; U32(f, FRM_LUMA_H) = (uint32_t)h;
@@ -186,8 +184,29 @@ static int make_buffers(int w, int h) {
         U32(f, FRM_UV_STRIDE) = stride; U32(f, FRM_UV_OFF) = stride * (uint32_t)h;
         U32(f, FRM_UV_H) = (uint32_t)h / 2; U32(f, FRM_UV_SIZE) = stride * (uint32_t)h / 2;
         U32(f, FRM_PLANES) = 2;
-        S.buf[i] = (buf_t){ { va, (uint8_t *)va + stride * (uint32_t)h, (int)stride }, f, FREE, 0 };
+        S.buf[i].b.uv = S.buf[i].b.y + stride * (uint32_t)h;
+        S.buf[i].b.stride = (int)stride;
     }
+}
+
+static int make_buffers(int w, int h) {
+    uint32_t zero = 0;
+    int r = H.device_open("/dev/ion0", &zero, &S.ion);
+    if (!r) r = H.device_start(S.ion, &zero);
+    if (r) { fprintf(stderr, "screen: ion: %d\n", r); return -1; }
+    const int alloc_w = (w > 1280 ? w : 1280), alloc_h = (h > 720 ? h : 720);
+    const uint32_t alloc_stride = (uint32_t)(alloc_w + 255) & ~255u;
+    const uint32_t size = (alloc_stride * (uint32_t)alloc_h * 3 / 2 + 4095) & ~4095u;
+    S.max_w = alloc_w; S.max_h = alloc_h; S.buf_size = size;
+    for (int i = 0; i < BUFS; i++) {
+        uint8_t *f = calloc(1, FRM_SIZE);
+        void *va = NULL;
+        if (!f || H.mem_alloc(S.ion, &PTR(f, FRM_MEM), size, 0x80, 0, 0) || H.mem_map(PTR(f, FRM_MEM), &va) || !va) {
+            fprintf(stderr, "screen: no memory for buffer %d\n", i); return -1;
+        }
+        S.buf[i] = (buf_t){ { va, NULL, 0 }, f, FREE, 0 };
+    }
+    config_bufs(w, h);
     return 0;
 }
 
@@ -275,6 +294,24 @@ int screen_open(int w, int h, int (*wait)(void)) {
     return 0;
 }
 
+int screen_resize(int w, int h) {
+    if (!S.disp || S.plane < 0) return -1;
+    const uint32_t stride = (uint32_t)(w + 255) & ~255u;
+    const uint32_t need = stride * (uint32_t)h * 3u / 2u;
+    if (need > S.buf_size) return -1;
+    H.wait_sync(S.disp);
+    H.wait_sync(S.disp);
+    pthread_mutex_lock(&S.mu);
+    for (int i = 0; i < BUFS; i++) S.buf[i].state = FREE;
+    config_bufs(w, h);
+    S.width = w;
+    S.last = NULL;
+    pthread_mutex_unlock(&S.mu);
+    blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 255, .x = ((PANEL_W - w) / 2) & ~1, .y = ((PANEL_H - h) / 2) & ~1 };
+    if (H.blending_set(S.disp, S.plane, &b)) return -1;
+    return 0;
+}
+
 screen_buf_t *screen_get(void) {
     screen_buf_t *b = NULL;
     pthread_mutex_lock(&S.mu);
@@ -336,6 +373,8 @@ void screen_close(void) {
         H.display_close(S.dev, &S.disp);
     }
     if (S.dev) H.device_close(S.dev);
+    if (S.ion) { H.device_close(S.ion); S.ion = NULL; }
+    for (int i = 0; i < BUFS; i++) { free(S.buf[i].fb); S.buf[i].fb = NULL; S.buf[i].state = FREE; }
     S.disp = S.dev = NULL;
     lease_give();
 }

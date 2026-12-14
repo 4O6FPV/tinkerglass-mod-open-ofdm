@@ -27,6 +27,7 @@ typedef struct {
     uint64_t          held;
     float             snr_db;
     const hdz_mode_t *mode;
+    uint64_t          track_us, eq_us, wait_us;
 } hdz_status_t;
 
 typedef void (*hdz_frame_cb_t)(void *ctx, const uint8_t *cells, size_t n_cells, const hdz_mode_t *mode);
@@ -39,6 +40,9 @@ void            hdz_frontend_push(hdz_frontend_t *fe, const int16_t *iq, size_t 
                                   hdz_frame_cb_t on_frame, void *ctx);
 void            hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t n,
                                             hdz_frame_cb_t on_frame, void *ctx);
+void            hdz_frontend_push_iq44_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                              const uint8_t *iq44, size_t pairs, unsigned shift,
+                                              hdz_frame_cb_t on_frame, void *ctx);
 /* The equalizer on a thread of its own (frames are then delivered on it); drain waits until it has caught up. */
 int             hdz_frontend_start_thread(hdz_frontend_t *fe);
 void            hdz_frontend_drain(hdz_frontend_t *fe);

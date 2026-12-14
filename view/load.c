@@ -17,6 +17,9 @@
 #include <unistd.h>
 #include "radio.h"
 #include "tg_contract.h"
+#include "../hook/cp_offload.h"
+
+#define START_RETRY_NO_CP (-2)
 
 #define AGENT     "dji.sdrs_agent_service"      /* 1 / 0: init starts / stops the radio's stock service */
 #define AGENT_SVC "init.svc.dji_sdrs_agent"
@@ -284,7 +287,7 @@ static int reset(int ms) {
     return ok ? 0 : -1;
 }
 
-static int start_with(const uint8_t *hook, size_t n) {
+static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t cp_n) {
     char o[1024];
     int fd = usb_wait(0x2ca3, 0x0040, 8000);
     if (fd < 0) return fail("it did not come up after the reset");
@@ -315,6 +318,46 @@ static int start_with(const uint8_t *hook, size_t n) {
         if (!word_is(tty, HOOK_AT + (uint32_t)i, w)) { fail("the hook did not arrive whole"); goto out; }
     }
     if (stopped()) goto out;
+    if (cp && cp_n >= 4) {
+        if (word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD)) {
+            if (fb_send(fd, NULL, cp, cp_n) < 0 ||
+                console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, CP_HOOK_LOAD_GLOBAL, (unsigned)(cp_n + 0xfff) & ~0xfffu) < 0) {
+                if (!stopped()) {
+                    fprintf(stderr, "radio: CP offload transfer/copy failed, retrying AP-only\n");
+                    r = START_RETRY_NO_CP;
+                }
+                goto out;
+            }
+            size_t step = (cp_n / 4) & ~(size_t)3;
+            if (step < 4) step = 4;
+            int cp_ok = 1;
+            for (size_t i = 0; i + 4 <= cp_n && !stopped() && cp_ok; i += step) {
+                uint32_t w;
+                memcpy(&w, cp + i, 4);
+                cp_ok = word_is(tty, CP_HOOK_LOAD_GLOBAL + (uint32_t)i, w);
+            }
+            if (stopped()) goto out;
+            if (!cp_ok) {
+                fprintf(stderr, "radio: CP offload hook skipped (verify failed), continuing AP-only\n");
+            } else if (set_word(tty, CP_CTRL_ADDR, 0u) < 0) {
+                fprintf(stderr, "radio: CP control block init failed, retrying AP-only\n");
+                r = START_RETRY_NO_CP;
+                goto out;
+            } else if (set_word(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_BRANCH_WORD) == 0 &&
+                       word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_BRANCH_WORD)) {
+                fprintf(stderr, "radio: CP offload hook loaded (%zu B)\n", cp_n);
+            } else if (set_word(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD) == 0 &&
+                       word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD)) {
+                fprintf(stderr, "radio: CP idle patch failed, rolled back to AP-only\n");
+            } else {
+                fprintf(stderr, "radio: CP idle patch rollback unconfirmed, retrying AP-only\n");
+                r = START_RETRY_NO_CP;
+                goto out;
+            }
+        } else {
+            fprintf(stderr, "radio: CP idle signature mismatch, continuing AP-only\n");
+        }
+    }
     for (size_t i = 0; i < BANDS; i++) if (set_word(tty, BAND[i].addr, BAND[i].ours) < 0) goto out;
     if (set_word(tty, START_SLOT, HOOK_AT | 1) < 0 || !word_is(tty, START_SLOT, HOOK_AT | 1)) goto out;
     for (size_t i = 0; i < sizeof LK_AFTER_DATA / sizeof *LK_AFTER_DATA; i++)
@@ -342,15 +385,30 @@ int radio_stock(int wait) {
 }
 
 int radio_load(const char *path, const volatile int *stop) {
-    size_t n;
+    size_t n, cp_n = 0;
     uint8_t *hook = slurp(path, HOOK_MAX, &n);
     if (!hook) return -1;
     n = (n + 3) & ~(size_t)3;
+    /* Optional companion CP hook next to radio_hook.bin */
+    uint8_t *cp = NULL;
+    char cp_path[320];
+    const char *slash = strrchr(path, '/');
+    if (slash) {
+        snprintf(cp_path, sizeof cp_path, "%.*scp_hook.bin", (int)(slash + 1 - path), path);
+        if (access(cp_path, R_OK) == 0) {
+            cp = slurp(cp_path, CP_HOOK_MAX, &cp_n);
+            if (cp && cp_n < 4) { free(cp); cp = NULL; cp_n = 0; }
+            if (cp) cp_n = (cp_n + 3) & ~(size_t)3;
+        }
+    }
     g_stop = stop;
-    if (n < HOOK_MIN) { free(hook); return fail("%s is no hook", path); }
-    if (agent(0, AGENT_MS) < 0) { free(hook); return fail("the stock service does not stop"); }   /* radio_stock() follows */
-    int r = reset(2000) < 0 ? -1 : start_with(hook, n), fd = -1;
+    if (n < HOOK_MIN) { free(hook); free(cp); return fail("%s is no hook", path); }
+    if (agent(0, AGENT_MS) < 0) { free(hook); free(cp); return fail("the stock service does not stop"); }   /* radio_stock() follows */
+    int r = reset(2000) < 0 ? -1 : start_with(hook, n, cp, cp_n), fd = -1;
+    if (r == START_RETRY_NO_CP && !stopped())
+        r = reset(2000) < 0 ? -1 : start_with(hook, n, NULL, 0);
     free(hook);
+    free(cp);
     if (r == 0 && (fd = usb_wait(0x2ca3, 0x1020, 10000)) < 0 && !stopped()) r = fail("it did not start with the hook");
     if (fd >= 0) close(fd);
     if (fd < 0) return -1;

@@ -26,6 +26,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sched.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,6 +120,7 @@ static void write_home_status(const char *tone, const char *value, const char *d
 typedef struct {
     int      screen_w, screen_h;
     int      screen_ok;
+    pthread_mutex_t screen_mu;
     int      show_osd;
     int      freq_mhz;
     hdz_band_t band;
@@ -149,9 +151,16 @@ static int est_dbm(uint32_t peak, int gain_db) {
     return (int)(-95.0 + 20.0 * log10(peak > 1u ? (double)peak : 1.0) - (double)gain_db);
 }
 
+/* Caller must hold ctx->screen_mu. */
 static void ensure_screen(live_ctx_t *ctx, int w, int h) {
     if (ctx->screen_ok && ctx->screen_w == w && ctx->screen_h == h) return;
-    if (ctx->screen_ok) screen_close();
+    if (ctx->screen_ok) {
+        if (screen_resize(w, h) == 0) {
+            ctx->screen_w = w;
+            ctx->screen_h = h;
+        }
+        return;
+    }
     if (screen_open(w, h, screen_wait_cb) == 0) {
         ctx->screen_ok = 1;
         ctx->screen_w = w;
@@ -173,12 +182,15 @@ static void draw_link_bars(screen_buf_t *b, int w, int h, int x, int y, int bars
  * scan page's white progress bar with a green fill (here: how far the receiver got, RF -> SYNC -> LOCK -> VIDEO). */
 static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_t tone,
                                const char *subline, const live_info_t *in) {
-    /* keep the size a picture opened: the worker draws pictures, this thread the status, and two
-     * sizes would make the two reopen the screen against each other */
-    if (!ctx->screen_ok) ensure_screen(ctx, 720, 536);
-    if (!ctx->screen_ok) return;
+    pthread_mutex_lock(&ctx->screen_mu);
+    if (!ctx->screen_ok) {
+        const int dw = (ctx->band == HDZ_BAND_NARROW) ? 720 : 1280;
+        const int dh = (ctx->band == HDZ_BAND_NARROW) ? 536 : 720;
+        ensure_screen(ctx, dw, dh);
+    }
+    if (!ctx->screen_ok) { pthread_mutex_unlock(&ctx->screen_mu); return; }
     screen_buf_t *b = screen_get();
-    if (!b) return;
+    if (!b) { pthread_mutex_unlock(&ctx->screen_mu); return; }
     const int W = ctx->screen_w, H = ctx->screen_h, S = b->stride;
     uint8_t *Y = b->y, *UV = b->uv;
     const int ch = hdz_ch_index(ctx->freq_mhz);
@@ -244,6 +256,7 @@ static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_
     hud_fill(Y, UV, W, H, S, ix, H - 58, iw, 2, HUD_LINE);
     hud_text(Y, W, H, S, ix, H - 40, 2, "UP/DOWN  CHANNEL      BACK  EXIT", 150);
     screen_push(b);
+    pthread_mutex_unlock(&ctx->screen_mu);
 }
 
 /* The flight controller's OSD (MSP DisplayPort) in the 5x7 font: letters, digits and the few signs it has;
@@ -286,10 +299,11 @@ typedef struct {
 
 static void show_picture(live_ctx_t *ctx, const pic_frame_t *p) {
     const hdz_mode_t *mode = p->mode;
+    pthread_mutex_lock(&ctx->screen_mu);
     ensure_screen(ctx, mode->w, mode->h);
-    if (!ctx->screen_ok) return;
+    if (!ctx->screen_ok) { pthread_mutex_unlock(&ctx->screen_mu); return; }
     screen_buf_t *b = screen_get();
-    if (!b) return;
+    if (!b) { pthread_mutex_unlock(&ctx->screen_mu); return; }
     hdz_decode_frame_nv12(mode, p->cells, p->n, b->y, b->uv, b->stride);
     if (ctx->show_osd) draw_osd(b, mode, &p->osd);
 
@@ -306,6 +320,7 @@ static void show_picture(live_ctx_t *ctx, const pic_frame_t *p) {
     screen_push(b);
     ctx->shown_frames++;
     ctx->last_frame_us = now_us();
+    pthread_mutex_unlock(&ctx->screen_mu);
 }
 
 static void *pic_worker_fn(void *arg) {
@@ -357,45 +372,124 @@ typedef struct { const char *ppm_path; int ppm_written; uint64_t frames; uint8_t
 static void on_replay_frame(void *vctx, const uint8_t *cells, size_t n_cells, const hdz_mode_t *mode) {
     replay_ctx_t *ctx = (replay_ctx_t *)vctx;
     ctx->frames++;
-    if (ctx->ppm_path && !ctx->ppm_written) {
+    if (ctx->ppm_path) {
         if (!ctx->rgbx) ctx->rgbx = (uint8_t *)malloc((size_t)HDZ_MAX_W * (size_t)HDZ_MAX_H * 4u);
         if (!ctx->rgbx) return;
         hdz_decode_frame_rgbx(mode, cells, n_cells, ctx->rgbx);
         FILE *f = fopen(ctx->ppm_path, "wb");
         if (f) {
+            uint8_t row[HDZ_MAX_W * 3u];
             fprintf(f, "P6\n%d %d\n255\n", mode->w, mode->h);
-            size_t npx = (size_t)mode->w * (size_t)mode->h;
-            for (size_t i = 0; i < npx; i++) fwrite(ctx->rgbx + 4 * i, 1, 3, f);
+            for (int y = 0; y < mode->h; y++) {
+                const uint8_t *src = ctx->rgbx + (size_t)y * (size_t)mode->w * 4u;
+                for (int x = 0; x < mode->w; x++) {
+                    row[3 * x]     = src[4 * x];
+                    row[3 * x + 1] = src[4 * x + 1];
+                    row[3 * x + 2] = src[4 * x + 2];
+                }
+                fwrite(row, 1, (size_t)mode->w * 3u, f);
+            }
             fclose(f);
             ctx->ppm_written = 1;
         }
     }
 }
 
-static int run_replay(const char *path, uint32_t in_hz, hdz_band_t band, double offset_hz, const char *ppm_path) {
+/* ---- Band Scanner & Auto-Band Detector: cyclic-prefix correlation ---- */
+static double cp_corr_score(const int16_t *iq, size_t pairs, double fs_mhz, int msps) {
+    /* Delay = round(1024 * fs_mhz / msps): e.g. 1234 for 17 MS/s @ 20.48, 1165 for 27 MS/s @ 30.72 */
+    size_t delay = (size_t)((1024.0 * fs_mhz) / (double)msps + 0.5);
+    if (pairs <= delay + 2048u) return 0.0;
+    double step = 3.0 * 64.0 * (double)msps / (1056.0 * fs_mhz);
+    double re[64] = {0}, im[64] = {0}, pw[64] = {0}, sc[64] = {0};
+    double ph = 0.0;
+    for (size_t i = 0; i + delay < pairs; i += 3) {
+        int b = (int)ph;
+        double xr = iq[2 * i], xi = iq[2 * i + 1];
+        double ur = iq[2 * (i + delay)], ui = iq[2 * (i + delay) + 1];
+        re[b] += xr * ur + xi * ui;
+        im[b] += xr * ui - xi * ur;
+        pw[b] += xr * xr + xi * xi + ur * ur + ui * ui;
+        ph += step;
+        if (ph >= 64.0) ph -= 64.0;
+    }
+    for (int b = 0; b < 64; b++) if (pw[b] > 0.0) sc[b] = 2.0 * hypot(re[b], im[b]) / pw[b];
+    for (int i = 1; i < 64; i++) {
+        double v = sc[i]; int j = i - 1;
+        while (j >= 0 && sc[j] > v) { sc[j + 1] = sc[j]; j--; }
+        sc[j + 1] = v;
+    }
+    return sc[63] - sc[32];
+}
+
+static int run_replay(const char *path, uint32_t in_hz, int band_sel, double offset_hz, const char *ppm_path) {
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "hdzero: cannot open %s: %s\n", path, strerror(errno)); return 1; }
-    hdz_frontend_t *fe = hdz_frontend_create(in_hz, offset_hz, 8, band);
-    if (!fe) { fclose(f); return 1; }
     replay_ctx_t rctx = { .ppm_path = ppm_path };
     uint32_t magic = 0;
     if (fread(&magic, sizeof magic, 1, f) == 1 && magic == IQP_MAGIC) {
         /* the radio's frames as HDZ_DUMP wrote them: the live path, frame by frame (resampler with each frame's
          * shift, the equalizer on its own thread), timed against the samples' own time */
+        struct iqp_frame_hdr first_h;
         rewind(f);
+        uint32_t rate = RADIO_RATE_HDZ20;
+        if (fread(&first_h, sizeof first_h, 1, f) == 1) {
+            const uint8_t ff = first_h.fmt & IQP_FMT_MASK;
+            if (ff == IQP_FMT_IQ44_30M) rate = RADIO_RATE_HDZ30;
+            else if (ff == IQP_FMT_IQ44_27M) rate = RADIO_RATE_HDZ27;
+        }
+        rewind(f);
+        hdz_band_t band = (band_sel >= 0) ? (hdz_band_t)band_sel : HDZ_BAND_WIDE;
+        if (band_sel < 0) {
+            const size_t cap = 65536u;
+            int16_t *iq = (int16_t *)malloc(cap * 2u * sizeof *iq);
+            uint8_t *tmp = (uint8_t *)malloc(RADIO_FRAME_MAX);
+            struct iqp_frame_hdr h;
+            size_t got = 0;
+            while (iq && tmp && got < cap && fread(&h, sizeof h, 1, f) == 1 && h.magic == IQP_MAGIC &&
+                   h.n <= RADIO_FRAME_MAX && fread(tmp, 1, h.n, f) == h.n) {
+                size_t take = (got + h.n <= cap) ? h.n : (cap - got);
+                if (take > 0) {
+                    hdz_unpack_iq44(tmp, take, h.shift, iq + 2u * got);
+                    got += take;
+                }
+            }
+            if (iq && got > 4096u) {
+                double cp17 = cp_corr_score(iq, got, (double)rate / 1e6, 17);
+                double cp27 = cp_corr_score(iq, got, (double)rate / 1e6, 27);
+                band = (cp27 >= cp17) ? HDZ_BAND_WIDE : HDZ_BAND_NARROW;
+                fprintf(stderr, "hdzero replay: auto-band -> %s (cp17=%.2f cp27=%.2f)\n",
+                        hdz_band_name(band), cp17, cp27);
+            }
+            free(iq); free(tmp);
+            rewind(f);
+        }
+        hdz_frontend_t *fe = hdz_frontend_create(in_hz, offset_hz, 8, band);
         hdz_resampler_t rs;
-        if (hdz_resampler_init(&rs, RADIO_RATE_HDZ20, offset_hz, band) < 0 || hdz_frontend_start_thread(fe) < 0) {
-            hdz_frontend_destroy(fe); fclose(f); return 1;
+        if (!fe || hdz_resampler_init(&rs, rate, offset_hz, band) < 0 || hdz_frontend_start_thread(fe) < 0) {
+            if (fe) hdz_frontend_destroy(fe);
+            fclose(f);
+            return 1;
         }
         radio_frame_t *fr = (radio_frame_t *)malloc(sizeof *fr);
         hdz_cf_t *y = (hdz_cf_t *)malloc(hdz_resampler_capacity(&rs, RADIO_FRAME_MAX) * sizeof *y);
-        uint64_t pairs = 0, frames = 0, lock_at = 0;
+        uint64_t pairs = 0, frames = 0, lock_at = 0, rs_us = 0, fe_us = 0;
         const uint64_t t0 = now_us();
         while (fr && y && fread(&fr->u.h, sizeof fr->u.h, 1, f) == 1 && fr->u.h.magic == IQP_MAGIC &&
                fr->u.h.n <= RADIO_FRAME_MAX - sizeof fr->u.h &&
                fread(fr->u.bytes + sizeof fr->u.h, 1, fr->u.h.n, f) == fr->u.h.n) {
-            size_t n = hdz_resampler_process_iq44(&rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, y);
-            hdz_frontend_push_resampled(fe, y, n, on_replay_frame, &rctx);
+            uint64_t ta = now_us(), tb;
+            if (rs.up == 1 && rs.down == 1 && rs.cycles_per_sample == 0.0) {
+                hdz_frontend_push_iq44_direct(fe, &rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, on_replay_frame, &rctx);
+                tb = ta;
+            } else {
+                size_t n = hdz_resampler_process_iq44(&rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, y);
+                tb = now_us();
+                hdz_frontend_push_resampled(fe, y, n, on_replay_frame, &rctx);
+            }
+            uint64_t tc = now_us();
+            rs_us += tb - ta;
+            fe_us += tc - tb;
             pairs += fr->u.h.n;
             if (!lock_at && (++frames & 63) == 0) {
                 hdz_status_t s1;
@@ -403,21 +497,30 @@ static int run_replay(const char *path, uint32_t in_hz, hdz_band_t band, double 
                 if (s1.locked) lock_at = pairs;
             }
         }
+        uint64_t td0 = now_us();
         hdz_frontend_drain(fe);
-        const double secs = (double)(now_us() - t0) / 1e6, sig = (double)pairs / RADIO_RATE_HDZ20;
-        fprintf(stderr, "hdzero replay: %.2f s of radio frames in %.2f s (%.0f %% of real time), locked after %.0f ms\n",
-                sig, secs, 100.0 * secs / (sig + 1e-9), lock_at ? 1e3 * (double)lock_at / RADIO_RATE_HDZ20 : -1.0);
+        fe_us += now_us() - td0;
+        const double secs = (double)(now_us() - t0) / 1e6, sig = (double)pairs / (double)rate;
         free(fr); free(y);
         hdz_resampler_free(&rs);
         hdz_status_t st;
         hdz_frontend_status(fe, &st);
-        fprintf(stderr, "hdzero replay: frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB cp=%.2f hr=%.2f pil=%.2f\n",
+        fprintf(stderr, "hdzero replay: %.2f s of radio frames in %.2f s (%.0f %% of real time; rs=%.2fs fe=%.2fs track=%.2fs eq=%.2fs wait=%.2fs), locked after %.0f ms\n",
+                sig, secs, 100.0 * secs / (sig + 1e-9), (double)rs_us / 1e6, (double)fe_us / 1e6,
+                (double)st.track_us / 1e6, (double)st.eq_us / 1e6, (double)st.wait_us / 1e6,
+                lock_at ? 1e3 * (double)lock_at / (double)rate : -1.0);
+        const hdz_osd_t *osd = hdz_frontend_osd(fe);
+        fprintf(stderr, "hdzero replay: frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB cp=%.2f hr=%.2f pil=%.2f osd_pkts=%llu status=0x%02x\n",
                 (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
-                st.mode ? st.mode->name : "?", st.evm_db, st.acq_cp, st.acq_hole, st.acq_pil);
+                st.mode ? st.mode->name : "?", st.evm_db, st.acq_cp, st.acq_hole, st.acq_pil,
+                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0u);
         free(rctx.rgbx); hdz_frontend_destroy(fe); fclose(f);
         return st.frames > 0 ? 0 : 2;
     }
     rewind(f);
+    hdz_band_t band = (band_sel >= 0) ? (hdz_band_t)band_sel : HDZ_BAND_WIDE;
+    hdz_frontend_t *fe = hdz_frontend_create(in_hz, offset_hz, 8, band);
+    if (!fe) { fclose(f); return 1; }
     int16_t *buf = (int16_t *)malloc(65536u * 2u * sizeof(int16_t));
     if (!buf) { hdz_frontend_destroy(fe); fclose(f); return 1; }
     for (;;) {
@@ -432,34 +535,6 @@ static int run_replay(const char *path, uint32_t in_hz, hdz_band_t band, double 
             st.mode ? st.mode->name : "?", st.evm_db);
     free(buf); free(rctx.rgbx); hdz_frontend_destroy(fe); fclose(f);
     return st.frames > 0 ? 0 : 2;
-}
-
-/* ---- Band Scanner: measures RF level + HDZero 17 MS/s cyclic-prefix correlation ---- */
-static double cp_corr_score_2048(const int16_t *iq, size_t pairs, int msps) {
-    /* Delay = round(1024 * 20.48 / msps): 1234 for 17 MS/s, 777 for 27 MS/s */
-    size_t delay = (size_t)((1024.0 * 20.48) / (double)msps + 0.5);
-    if (pairs <= delay + 2048u) return 0.0;
-    double step = 3.0 * 64.0 * (double)msps / (1056.0 * 20.48);
-    double re[64] = {0}, im[64] = {0}, pw[64] = {0}, sc[64] = {0};
-    double ph = 0.0;
-    for (size_t i = 0; i + delay < pairs; i += 3) {
-        int b = (int)ph;
-        double xr = iq[2 * i], xi = iq[2 * i + 1];
-        double ur = iq[2 * (i + delay)], ui = iq[2 * (i + delay) + 1];
-        re[b] += xr * ur + xi * ui;
-        im[b] += xr * ui - xi * ur;
-        pw[b] += xr * xr + xi * xi + ur * ur + ui * ui;
-        ph += step;
-        if (ph >= 64.0) ph -= 64.0;
-    }
-    for (int b = 0; b < 64; b++) if (pw[b] > 0.0) sc[b] = 2.0 * hypot(re[b], im[b]) / pw[b];
-    /* Simple insertion sort for median & max */
-    for (int i = 1; i < 64; i++) {
-        double v = sc[i]; int j = i - 1;
-        while (j >= 0 && sc[j] > v) { sc[j + 1] = sc[j]; j--; }
-        sc[j + 1] = v;
-    }
-    return sc[63] - sc[32];
 }
 
 static int run_scan(int gain_db, const char *hook_path, const char *out_path) {
@@ -509,8 +584,8 @@ static int run_scan(int gain_db, const char *hook_path, const char *out_path) {
 
         double avg_pk = peak_n ? (double)peak_sum / (double)peak_n : 1.0;
         int est_dbm = (int)(-95.0 + 20.0 * log10(avg_pk > 1.0 ? avg_pk : 1.0) - (double)gain_db);
-        double cp17 = cp_corr_score_2048(iq, got, 17);
-        double cp27 = cp_corr_score_2048(iq, got, 27);
+        double cp17 = cp_corr_score(iq, got, 20.48, 17);
+        double cp27 = cp_corr_score(iq, got, 20.48, 27);
         int hit = (cp17 >= 0.18) ? 1 : (cp27 >= 0.18) ? 2 : 0;
         fprintf(stderr, "scan: %s %dMHz pk=%.0f est=%ddBm cp17=%.2f cp27=%.2f hit=%d\n",
                 HDZ_CH[i].label, HDZ_CH[i].freq_mhz, avg_pk, est_dbm, cp17, cp27, hit);
@@ -529,27 +604,54 @@ static int run_scan(int gain_db, const char *hook_path, const char *out_path) {
  * changes over as often as every millisecond, and each change is a step in the channel and in the receiver's DC that
  * the equalizer and the resampler's running mean are wrong about for milliseconds (fpvDROID dsp/hdz/select.h): the
  * prefix was found but the pilots never agreed and the empty centre carriers were full. */
-static int strongest_antenna(int mhz) {
+/* Probe strongest antenna and optionally auto-detect Wide (27M) vs Narrow (17M) from cyclic prefix. */
+static void probe_channel(int mhz, int auto_band, hdz_band_t fallback_band, int *out_ant, hdz_band_t *out_band) {
     int votes[4] = { 0 }, best = 2;
-    if (radio_start(RADIO_ALL, RADIO_FLAGS_HDZ20) < 0) return best;
-    for (int i = 0; i < 120 && !g_stop; i++) {
-        radio_frame_t *f = radio_next(200);
-        if (!f) break;
-        if (i >= 20) votes[(f->u.h.fmt >> 4) & 3]++;     /* the first frames: its pick is still settling */
-        radio_done();
+    const size_t cap = 65536u;
+    int16_t *iq = auto_band ? (int16_t *)malloc(cap * 2u * sizeof *iq) : NULL;
+    size_t got = 0;
+    if (radio_start(RADIO_ALL, RADIO_FLAGS_HDZ20) >= 0) {
+        for (int i = 0; i < 120 && !g_stop; i++) {
+            radio_frame_t *f = radio_next(200);
+            if (!f) break;
+            if (i >= 20) votes[(f->u.h.fmt >> 4) & 3]++; /* the first frames: its pick is still settling */
+            if (iq && i >= 10 && got < cap) {
+                size_t take = (got + f->u.h.n <= cap) ? f->u.h.n : (cap - got);
+                if (take > 0) {
+                    hdz_unpack_iq44(f->u.bytes + sizeof(struct iqp_frame_hdr), take, f->u.h.shift, iq + 2u * got);
+                    got += take;
+                }
+            }
+            radio_done();
+        }
+        radio_stop();
     }
-    radio_stop();
     for (int a = 0; a < 4; a++) if (votes[a] > votes[best]) best = a;
+    *out_ant = best;
+    hdz_band_t det = fallback_band;
+    if (auto_band && iq && got > 4096u) {
+        double cp17 = cp_corr_score(iq, got, 20.48, 17);
+        double cp27 = cp_corr_score(iq, got, 20.48, 27);
+        if (cp27 >= 0.18 && cp27 >= cp17) det = HDZ_BAND_WIDE;
+        else if (cp17 >= 0.18 && cp17 > cp27) det = HDZ_BAND_NARROW;
+        fprintf(stderr, "hdzero: probe %d MHz ant=%d cp17=%.2f cp27=%.2f -> %s\n",
+                mhz, best, cp17, cp27, hdz_band_name(det));
+    }
+    *out_band = det;
+    free(iq);
     radio_tune(mhz);
-    return best;
 }
 
 /* ---- Multi-threaded resampler -> OFDM frontend queue ---- */
 #define FE_Q_SLOTS 32
 typedef struct {
     hdz_cf_t       *buf[FE_Q_SLOTS];
+    uint8_t        *iq_buf[FE_Q_SLOTS];
+    uint8_t         iq_shift[FE_Q_SLOTS];
     size_t          len[FE_Q_SLOTS];
     size_t          cap;
+    int             direct_iq44;
+    hdz_resampler_t *rs;
     unsigned        wr, rd;
     int             stop;
     uint32_t        drops;
@@ -578,10 +680,13 @@ static void *fe_worker_fn(void *arg) {
         if (w->wr == w->rd && w->stop) { pthread_mutex_unlock(&w->mu); break; }
         unsigned idx = w->rd % FE_Q_SLOTS;
         hdz_cf_t *data = w->buf[idx];
+        uint8_t *iq_data = w->iq_buf[idx];
+        unsigned iq_sh = w->iq_shift[idx];
         size_t n = w->len[idx];
         pthread_mutex_unlock(&w->mu);
 
-        hdz_frontend_push_resampled(w->fe, data, n, on_live_frame, w->pic);
+        if (w->direct_iq44) hdz_frontend_push_iq44_direct(w->fe, w->rs, iq_data, n, iq_sh, on_live_frame, w->pic);
+        else hdz_frontend_push_resampled(w->fe, data, n, on_live_frame, w->pic);
 
         pthread_mutex_lock(&w->mu);
         w->rd++;
@@ -591,7 +696,9 @@ static void *fe_worker_fn(void *arg) {
 }
 
 /* ---- Live receiver ---- */
-static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, const char *hook_path) {
+static int run_live(int freq_mhz, int band_sel, int rf_bw, int gain_db, int show_osd, const char *hook_path) {
+    const int auto_band = (band_sel < 0);
+    hdz_band_t band = auto_band ? HDZ_BAND_WIDE : (hdz_band_t)band_sel;
     const char *run_dir = getenv("TG_RUN_DIR");
     if (run_dir && run_dir[0] && !isatty(STDERR_FILENO)) {
         char logp[256];
@@ -599,10 +706,24 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
         if (freopen(logp, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
 
+    char lockp[256];
+    snprintf(lockp, sizeof lockp, "%s/view.lock", (run_dir && run_dir[0]) ? run_dir : "/tmp");
+    int lock_fd = open(lockp, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        fprintf(stderr, "hdzero: another instance is already running\n");
+        close(lock_fd);
+        return 1;
+    }
+
     live_ctx_t lctx = { .show_osd = show_osd, .freq_mhz = freq_mhz, .band = band };
+    pthread_mutex_init(&lctx.screen_mu, NULL);
     keys_start();
     first_in_line(7);
     draw_status_screen(&lctx, "STARTING", HUD_WHITE, "LOADING THE SPARROW2 RECEIVE HOOK", NULL);
+    if (!lctx.screen_ok) {
+        fprintf(stderr, "hdzero: failed to open display\n");
+        goto out_screen;
+    }
 
     char detail[96];
     snprintf(detail, sizeof detail, "%s %d MHz (%s)", hdz_ch_label(freq_mhz), freq_mhz, hdz_band_name(band));
@@ -657,18 +778,47 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
             usleep(2000000);
             break;
         }
-        const int ant = strongest_antenna(freq_mhz);
-        if (radio_start(1 << ant, RADIO_FLAGS_HDZ20) < 0) {
+        int ant = 2;
+        probe_channel(freq_mhz, auto_band, band, &ant, &band);
+        lctx.band = band;
+        snprintf(detail, sizeof detail, "%s %d MHz (%s)", hdz_ch_label(freq_mhz), freq_mhz, hdz_band_name(band));
+        const int eff_bw = (rf_bw == 20 || rf_bw == 30) ? rf_bw : (band == HDZ_BAND_WIDE ? 30 : 20);
+        const uint32_t r_flags = (eff_bw == 20) ? RADIO_FLAGS_HDZ20 : RADIO_FLAGS_HDZ27_CP;
+        if (radio_start(1 << ant, r_flags) < 0) {
             fprintf(stderr, "hdzero: radio_start failed\n");
             draw_status_screen(&lctx, "STREAM FAILED", HUD_RED, "SEE HDZERO LOG", NULL);
             usleep(2000000);
             break;
         }
 
-        hdz_frontend_t *fe = hdz_frontend_create(RADIO_RATE_HDZ20, 0.0, 8, band);
+        radio_frame_t *first_f = NULL;
+        for (int w = 0; w < 8 && !g_stop && !first_f; w++) {
+            first_f = radio_next(250);
+            if (!first_f) {
+                radio_stats_t rst;
+                radio_stats(&rst);
+                if (rst.failed) break;
+            }
+        }
+        if (!first_f) {
+            radio_stop();
+            if (g_stop) break;
+            fprintf(stderr, "hdzero: radio stream failed before first frame\n");
+            draw_status_screen(&lctx, "STREAM LOST", HUD_RED, "PRESS BACK AND START AGAIN", NULL);
+            usleep(2000000);
+            break;
+        }
+        const uint8_t first_fmt = first_f->u.h.fmt & IQP_FMT_MASK;
+        const uint32_t r_rate = (first_fmt == IQP_FMT_IQ44_27M) ? RADIO_RATE_HDZ27 :
+                                (first_fmt == IQP_FMT_IQ44_30M) ? RADIO_RATE_HDZ30 : RADIO_RATE_HDZ20;
+        const char *bw_tag = (first_fmt == IQP_FMT_IQ44_27M) ? "bw5-27M-cp" :
+                             (first_fmt == IQP_FMT_IQ44_30M) ? "bw5-30M" : "bw5-20M";
+
+        hdz_frontend_t *fe = hdz_frontend_create(r_rate, 0.0, 8, band);
         hdz_resampler_t rs;
-        if (!fe || hdz_resampler_init(&rs, RADIO_RATE_HDZ20, 0.0, band) < 0) {
+        if (!fe || hdz_resampler_init(&rs, r_rate, 0.0, band) < 0) {
             if (fe) hdz_frontend_destroy(fe);
+            radio_done();
             radio_stop();
             break;
         }
@@ -688,9 +838,15 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
         pthread_t pic_th;
         pthread_create(&pic_th, NULL, pic_worker_fn, &pic);
 
+        const int direct_iq44 = (rs.up == 1 && rs.down == 1 && rs.cycles_per_sample == 0.0);
+        wk.direct_iq44 = direct_iq44;
+        wk.rs = &rs;
         wk.fe = fe;
         wk.pic = &pic;
-        for (int s = 0; s < FE_Q_SLOTS; s++) wk.buf[s] = (hdz_cf_t *)malloc(wk.cap * sizeof(hdz_cf_t));
+        for (int s = 0; s < FE_Q_SLOTS; s++) {
+            if (direct_iq44) wk.iq_buf[s] = (uint8_t *)malloc(RADIO_FRAME_MAX);
+            else wk.buf[s] = (hdz_cf_t *)malloc(wk.cap * sizeof(hdz_cf_t));
+        }
         pthread_t fe_th;
         pthread_create(&fe_th, NULL, fe_worker_fn, &wk);
 
@@ -701,8 +857,8 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
         static FILE *dump;
         static int dumped;
         if (!dumped && getenv("HDZ_DUMP")) { dump = fopen(getenv("HDZ_DUMP"), "wb"); dumped = 1; }
-        fprintf(stderr, "hdzero: tuned %d MHz (%s, 20.48 MS/s IQ44, gain %d dB, antenna %d)\n",
-                freq_mhz, hdz_band_name(band), cur_gain, ant);
+        fprintf(stderr, "hdzero: tuned %d MHz (%s, %.2f MS/s IQ44, %s, gain %d dB, antenna %d)\n",
+                freq_mhz, hdz_band_name(band), (double)r_rate / 1e6, bw_tag, cur_gain, ant);
 
         while (!g_stop) {
             int delta = __atomic_exchange_n(&g_ch_delta, 0, __ATOMIC_RELAXED);
@@ -711,7 +867,8 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
                 freq_mhz = HDZ_CH[ch_idx].freq_mhz;
                 break; /* retune */
             }
-            radio_frame_t *f = radio_next(250);
+            radio_frame_t *f = first_f ? first_f : radio_next(250);
+            first_f = NULL;
             if (!f) {
                 radio_stats_t rst;
                 radio_stats(&rst);
@@ -737,7 +894,13 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
             unsigned slot = wk.wr % FE_Q_SLOTS;
             pthread_mutex_unlock(&wk.mu);
             if (!full) {
-                wk.len[slot] = hdz_resampler_process_iq44(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf[slot]);
+                if (direct_iq44) {
+                    memcpy(wk.iq_buf[slot], f->u.bytes + sizeof(struct iqp_frame_hdr), n);
+                    wk.len[slot] = n;
+                    wk.iq_shift[slot] = f->u.h.shift;
+                } else {
+                    wk.len[slot] = hdz_resampler_process_iq44(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf[slot]);
+                }
                 radio_done();
                 pthread_mutex_lock(&wk.mu);
                 wk.wr++;
@@ -757,7 +920,7 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
                 hdz_frontend_status(fe, &ast);
                 const int locked = ast.locked;
                 /* locked: down only against clipping, each step is one the equalizer has to follow */
-                if (last_peak > (locked ? 2000u : 1650u) && cur_gain > RADIO_GAIN_MIN) ng = cur_gain - 6;
+                if (last_peak > (locked ? 1500u : 1350u) && cur_gain > RADIO_GAIN_MIN) ng = cur_gain - 6;
                 else if (!locked && last_peak < 180u && cur_gain < 35) ng = cur_gain + 6;
                 if (locked) locked_us = now;
                 else if (now - locked_us > 3000000u) { again = 1; break; }
@@ -773,7 +936,7 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
                 const char *hint = st.locked ? "WAITING FOR A WHOLE FRAME"
                                  : !waited ? "LOOKING FOR AN HDZERO SIGNAL"
                                  : in.sync ? "SIGNAL SEEN, NO LOCK YET"
-                                 : est_dbm(last_peak, cur_gain) > -85 ? "SET THE VTX TO 540P60 NARROWBAND"
+                                 : est_dbm(last_peak, cur_gain) > -85 ? (band == HDZ_BAND_WIDE ? "SIGNAL TOO WEAK OR UNSUPPORTED MODE" : "SET THE VTX TO 540P60 NARROWBAND")
                                  : "NO SIGNAL: CHECK VTX CHANNEL AND POWER";
                 draw_status_screen(&lctx, lctx.shown_frames ? "PICTURE LOST" : st.locked ? "LOCKED" : "SEARCHING",
                                    lctx.shown_frames ? HUD_RED : st.locked ? HUD_GREEN : HUD_AMBER, hint, &in);
@@ -817,7 +980,7 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
         pthread_cond_destroy(&pic.cv);
         lctx.fe = NULL;
         lctx.shown_frames = 0;
-        for (int s = 0; s < FE_Q_SLOTS; s++) free(wk.buf[s]);
+        for (int s = 0; s < FE_Q_SLOTS; s++) { free(wk.buf[s]); free(wk.iq_buf[s]); }
         pthread_mutex_destroy(&wk.mu);
         pthread_cond_destroy(&wk.cv);
         hdz_resampler_free(&rs);
@@ -835,8 +998,10 @@ static int run_live(int freq_mhz, hdz_band_t band, int gain_db, int show_osd, co
 
 out_screen:
     if (lctx.screen_ok) screen_close();
+    pthread_mutex_destroy(&lctx.screen_mu);
     keys_stop();
     write_home_status("grey", "Off", "Stock O4 restored", "Off", 0);
+    if (lock_fd >= 0) close(lock_fd);
     return 0;
 }
 
@@ -867,15 +1032,19 @@ int main(int argc, char **argv) {
     }
 
     int freq_mhz = TG_HDZERO_DEFAULT_FREQ;
-    int gain_db = 12, show_osd = 1;
-    hdz_band_t band = HDZ_BAND_NARROW;
+    int gain_db = 12, show_osd = 1, rf_bw = 0;
+    int band_sel = -1;
     const char *replay_path = NULL, *ppm_path = NULL;
     uint32_t replay_rate = 40000000u;
     double offset_hz = 0.0;
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--freq") == 0) && i + 1 < argc) freq_mhz = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--band") == 0 && i + 1 < argc) band = (strcmp(argv[++i], "wide") == 0) ? HDZ_BAND_WIDE : HDZ_BAND_NARROW;
+        else if (strcmp(argv[i], "--band") == 0 && i + 1 < argc) {
+            const char *b = argv[++i];
+            band_sel = (strcmp(b, "wide") == 0) ? HDZ_BAND_WIDE : (strcmp(b, "narrow") == 0) ? HDZ_BAND_NARROW : -1;
+        }
+        else if (strcmp(argv[i], "--bw") == 0 && i + 1 < argc) rf_bw = atoi(argv[++i]);
         else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) gain_db = atoi(argv[++i]);
         else if (strcmp(argv[i], "--osd") == 0 && i + 1 < argc) show_osd = atoi(argv[++i]);
         else if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
@@ -885,7 +1054,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm_path = argv[++i];
     }
 
-    if (replay_path) return run_replay(replay_path, replay_rate, band, offset_hz, ppm_path);
+    if (replay_path) return run_replay(replay_path, replay_rate, band_sel, offset_hz, ppm_path);
+    if (rf_bw != 0 && rf_bw != 20 && rf_bw != 30) {
+        fprintf(stderr, "hdzero: invalid --bw %d (expected 20 or 30)\n", rf_bw);
+        return 1;
+    }
     if (freq_mhz < TG_HDZERO_MIN_FREQ || freq_mhz > TG_HDZERO_MAX_FREQ) return 1;
-    return run_live(freq_mhz, band, gain_db, show_osd, hook_path);
+    return run_live(freq_mhz, band_sel, rf_bw, gain_db, show_osd, hook_path);
 }

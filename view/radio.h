@@ -18,6 +18,11 @@
 /* HDZero narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s IQ44 */
 #define RADIO_RATE_HDZ20  20480000u
 #define RADIO_FLAGS_HDZ20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ20)
+/* HDZero wideband (27 MS/s): bw=5 tap=1 direct 30.72 MS/s or CP-offloaded 27.00 MS/s IQ44 */
+#define RADIO_RATE_HDZ30     30720000u
+#define RADIO_FLAGS_HDZ30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30)
+#define RADIO_RATE_HDZ27     27000000u
+#define RADIO_FLAGS_HDZ27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP)
 
 typedef struct {
     uint64_t t_us;                      /* when it had arrived */
