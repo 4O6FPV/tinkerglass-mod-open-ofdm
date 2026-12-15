@@ -39,7 +39,7 @@
 #define IQP_FMT_IQ44_30M 6u   /* HDZero wideband: bw=5 tap=1 direct (30.72 MS/s) 4+4-bit I/Q */
 #define IQP_FMT_IQ44_27M 7u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
 #define IQP_FMT_IQ88_27M 8u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 8+8-bit I/Q */
-#define IQP_FMT_IQ66_27M 9u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 6+6-bit packed I/Q */
+#define IQP_FMT_IQ66_27M 9u   /* HDZero wideband: 27.00 MS/s (native RXDFE or CP-resampled) 6+6-bit packed I/Q */
 #define IQP_FMT_MASK     0x0fu
 #define IQP_FMT_ANT(f)   (((f) >> 4) & 3u)   /* in a frame header's fmt: which antenna, with ant mask 0x0f */
 #define IQP_FMT_PAUSE    0x80u   /* in a frame header's fmt: `lost` holds a receiver pause */
@@ -101,13 +101,18 @@ struct iqp_frame_hdr {
                                                                   (0 = 6; at most 6) */
 #define IQP_F_HDZ20         0x00100000u   /* HDZero 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
 #define IQP_F_HDZ30         0x00200000u   /* HDZero 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
-#define IQP_F_HDZ27_CP      0x00400000u   /* HDZero 27.00 MS/s CP-offloaded polyphase IQ44 at bw=5 */
+#define IQP_F_HDZ27_CP      0x00400000u   /* HDZero 27.00 MS/s CP-offloaded polyphase IQ66 at bw=5 */
 #define IQP_F_ANT_SLOW      0x00800000u   /* OFDM 4-antenna switched diversity: long dwell + 3 dB hysteresis */
+#define IQP_F_WIDE_RF       0x10000000u   /* RX-only wideband unlock at bw=5 (RFIC LPF 33 MHz + RXDFE ChFIR bypass) */
+#define IQP_F_NCO_500K      0x20000000u   /* Hardware RXDFE +500 kHz NCO (centers X.5 MHz LO grid on integer-MHz HDZero) */
+#define IQP_F_HDZ27_HW      0x40000000u   /* Native RXDFE hardware 27.000 MS/s fractional resampler at bw=5 (0% CP load) */
 
 #define IQP_STATUS(n, fmt, resumed) ((uint32_t)(n) | ((uint32_t)(fmt) << 16) | ((uint32_t)(resumed) << 24))
+#define IQP_STATUS_HW27_BIT     (1u << 25)
 #define IQP_STATUS_N(st)        ((st) & 0xffffu)
 #define IQP_STATUS_FMT(st)      (((st) >> 16) & 0xffu)
 #define IQP_STATUS_RESUMED(st)  (((st) >> 24) & 1u)
+#define IQP_STATUS_HW27(st)     (((st) >> 25) & 1u)
 
 #define IQP_STATS_MAGIC 0x53505149u   /* "IQPS" */
 struct iqp_stats {
@@ -462,6 +467,14 @@ static inline __attribute__((always_inline)) uint32_t iqp_b44_sat(uint32_t w, ui
     int32_t iv = (int32_t)(int16_t)(w & 0xffffu) >> sh;
     int32_t qv = (int32_t)(int16_t)(w >> 16) >> sh;
     return (iqp_sat4(iv) << 4) | iqp_sat4(qv);
+}
+
+/* Saturating 6+6-bit I/Q pack for native 27.000 MS/s OFDM (12 bits: I6 in [5:0], Q6 in [11:6]). */
+static inline __attribute__((always_inline)) uint32_t iqp_b66_sat(uint32_t w, uint32_t sh)
+{
+    int32_t iv = (int32_t)(int16_t)(w & 0xffffu) >> sh;
+    int32_t qv = (int32_t)(int16_t)(w >> 16) >> sh;
+    return iqp_sat6(iv) | (iqp_sat6(qv) << 6);
 }
 
 #endif /* ODJI_IQ_PACK_H */

@@ -16,14 +16,18 @@
 #define RADIO_FLAGS     (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(4))
 /* 20 MHz: the ring has twice the words, every fourth is a sample's (iq_pack.h, hook.c) */
 #define RADIO_FLAGS_20  (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_STRIDE(4))
-/* HDZero narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s IQ44 */
+/* HDZero narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s IQ44 + HW +500 kHz NCO */
 #define RADIO_RATE_HDZ20  20480000u
-#define RADIO_FLAGS_HDZ20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ20)
-/* HDZero wideband (27 MS/s): bw=5 tap=1 direct 30.72 MS/s or CP-offloaded 27.00 MS/s IQ44 */
+#define RADIO_FLAGS_HDZ20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ20 | IQP_F_NCO_500K)
+/* HDZero wideband (27 MS/s): RX-only wideband RF (33 MHz LPF + ChFIR bypass) + HW +500 kHz NCO.
+ * HDZ27_HW uses Sparrow2's native RXDFE 27.000 MS/s fractional resampler (0% CP load, IQ66) on single-antenna
+ * streams, falling back to CP polyphase (HDZ27_CP) or 30.72 MS/s direct (HDZ30) automatically; with IQP_F_FOUR
+ * (quad MRC4) the hook keeps the 30.72 MS/s ring for ap_mrc4 + CP offload. */
 #define RADIO_RATE_HDZ30     30720000u
-#define RADIO_FLAGS_HDZ30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30)
+#define RADIO_FLAGS_HDZ30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_WIDE_RF | IQP_F_NCO_500K)
 #define RADIO_RATE_HDZ27     27000000u
-#define RADIO_FLAGS_HDZ27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP)
+#define RADIO_FLAGS_HDZ27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP | IQP_F_WIDE_RF | IQP_F_NCO_500K)
+#define RADIO_FLAGS_HDZ27_HW (RADIO_FLAGS_HDZ27_CP | IQP_F_HDZ27_HW)
 
 typedef struct {
     uint64_t t_us;                      /* when it had arrived */
@@ -37,7 +41,7 @@ typedef struct {
     /* from the radio's reports: samples lost to its ring and to its pauses, pauses, gain changes, the packer's
      * cycles, and how long the stream had been silent when it last broke */
     uint64_t ring_lost, paused, pack_cycles, packed, usb_cycles, cp_cycles;
-    uint32_t pauses, gains, silent_ms;
+    uint32_t pauses, gains, silent_ms, hw27;
     uint32_t ant_pwr[4];
 } radio_stats_t;
 

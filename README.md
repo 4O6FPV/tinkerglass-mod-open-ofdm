@@ -6,8 +6,8 @@
 HDZero 5.8 GHz digital FPV receiver for **DJI Goggles 3** (`fw 01.00.1600`), built on the **tinkerglass** mod platform using the goggles' own onboard **Sparrow2 O4 radio** (no external receiver module).
 
 ```
-HDZero VTX ))) Sparrow2 O4 radio (bw=5, 20 MHz, 30.72 MS/s)
-                 └─ Cortex-M7 hook (3:2 shadd16 + saturating IQ44 -> 20.48 MS/s, 20.48 MB/s)
+HDZero VTX ))) Sparrow2 O4 radio (bw=5: narrow 20.48 MS/s IQ44; wide 33 MHz RX LPF + ChFIR bypass + HW +500 kHz NCO)
+                 └─ Cortex-M7 AP/CP hook (single-ant native 27.000 MS/s IQ66 or quad MRC4 27.000 MS/s IQ66)
                       └─ USB bulk ─► hdzero_view (C11 OFDM + Viterbi OSD + DCT -> NV12) ─► VIDEO0
 ```
 
@@ -23,10 +23,12 @@ Status: **alpha** (host-tested end-to-end against `fpvDROID`'s synthetic HDZero 
    - **Video coding**: Variable-length DCT macroblocks (16×8 pixels: two 8×8 luma + two 8×8 chroma halves), decoded directly to **NV12** for the Goggles 3 `VIDEO0` display plane.
 
 2. **Sparrow2 radio & USB link** (from `mods/analog` / `OpenDJI`):
-   - Sparrow2's `bw=5` mode captures **20 MHz** RF at **30.72 MS/s**, while its internal USB bulk link to the goggles' main SoC carries **~25 MB/s**.
-   - `hook/hook.c` adds `IQP_FMT_IQ44_20M` (`IQP_F_HDZ20`): a phase-symmetric 3:2 decimator using Cortex-M7 `shadd16` (`(3*s0+s1)/4` at `t=0.25`, `(s1+3*s2)/4` at `t=1.75`) followed by single-cycle `ssat #4` saturating 4+4-bit I/Q packing.
-   - Output rate is **20.48 MS/s = 20.48 MB/s** (< 25 MB/s USB budget), which captures **100% of HDZero Narrowband (`540p60`, 14.74 MHz)** cleanly.
-   - Wideband 27 MHz modes exceed Sparrow2's known 20 MHz (`bw=5`) RF filter and 25 MB/s USB link, so live Sparrow2 reception targets **540p60 Narrowband**; all wideband modes are supported in the decoder (`--band wide` / `--replay`).
+   - **Narrowband (`540p60`, 14.74 MHz)**: `bw=5` keeps stock RFIC analog LPF + RXDFE ChFIR selectivity and runs a phase-symmetric 3:2 `shadd16` decimator + saturating `IQ44` (`20.48 MS/s = 20.48 MB/s`), with the hardware RXDFE `+500 kHz` NCO centering Sparrow2's X.5 MHz LO grid onto integer-MHz channels.
+   - **Wideband (`720p60`, `540p90`, `1080p30`, 23.41 MHz)**: `hook/hook.c` dynamically unlocks the strictly receive-only wideband path in L1C ITCM (`fw 01.00.1600`, signature-verified with live `rc_cal` bounds checks and restored to stock on exit):
+     - **Door 1 (RFIC analog baseband LPF)**: widens RX-only `bw=5` multiplier (`0x0002127f` → `0x00014000`, `fc ≈ ±16.5 MHz`, `~33 MHz` passband, `-0.87 dB` at `±11.72 MHz`).
+     - **Door 2 (RXDFE Channel FIR bypass)**: sets `desc[+0x18]` bit 3 (`+38.8 dB` at `±11.72 MHz`) while keeping the `/8` Half-Band Decimators.
+     - **Hardware `+500 kHz` NCO** (`--nco 1`, default): shifts the X.5 MHz Band 4 LO onto integer-MHz HDZero channels (`0x0084a9fa` at `f_ADC = 247 MHz`).
+     - **Native `27.000 MS/s` RXDFE fractional resampler** (`--bw 27`, default single-antenna wideband): reprograms L1C's `bw=5` rate literal (`30.72 → 27.00 MS/s`, `RXDFE_STEP = 0x2497b425`) and packs `IQP_FMT_IQ66_27M` (`40.5 MB/s`, `0%` CP load); quad diversity uses 4-antenna `MRC4` + CP polyphase offload (`--bw 27cp` forces CP offload on single-antenna; `--bw 30` selects 30.72 MS/s direct `IQ44`).
 
 ## Using it
 

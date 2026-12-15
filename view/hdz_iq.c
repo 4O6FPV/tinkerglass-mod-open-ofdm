@@ -74,3 +74,18 @@ size_t hdz_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, u
     }
     return n_in;
 }
+
+size_t hdz_pack_iq66_27m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
+    const size_t n_even = n_in & ~(size_t)1u;
+    uint8_t *d = out;
+    for (size_t i = 0; i < n_even; i += 2) {
+        const uint32_t s0 = ((uint32_t)(uint16_t)iq_in[2u * i])      | ((uint32_t)(uint16_t)iq_in[2u * i + 1u] << 16);
+        const uint32_t s1 = ((uint32_t)(uint16_t)iq_in[2u * i + 2u]) | ((uint32_t)(uint16_t)iq_in[2u * i + 3u] << 16);
+        const uint32_t v  = iqp_b66_sat(s0, shift) | (iqp_b66_sat(s1, shift) << 12);
+        d[0] = (uint8_t)(v & 0xffu);
+        d[1] = (uint8_t)((v >> 8) & 0xffu);
+        d[2] = (uint8_t)((v >> 16) & 0xffu);
+        d += 3;
+    }
+    return n_even;
+}

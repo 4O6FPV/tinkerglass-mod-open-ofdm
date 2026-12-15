@@ -343,6 +343,7 @@ static int chunk(const req_t *q, const req_t *next) {
     const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
     const unsigned bytes = iqp_frame_bytes(f, n);
     if (bytes > RADIO_FRAME_MAX || (next && ask(next) < 0)) return -1;
+    __atomic_store_n(&R.st.hw27, IQP_STATUS_HW27(r.status), __ATOMIC_RELAXED);
     for (uint32_t i = 0; i < q->a[0]; i++) if (take_frame(bytes) < 0) return -1;
     const uint32_t data_bytes = q->a[0] * bytes;
     const uint32_t st_len = (r.len >= data_bytes) ? (r.len - data_bytes) : 0u;
@@ -522,7 +523,7 @@ static void *reader(void *arg) {
 int radio_start(int antennas, uint32_t flags) {
     /* IQP_FMT_PH8X2: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
      * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
-    const int hdz20 = (flags & IQP_F_HDZ20) != 0, hdz27 = (flags & IQP_F_HDZ27_CP) != 0, hdz30 = (flags & IQP_F_HDZ30) != 0 && !hdz27;
+    const int hdz20 = (flags & IQP_F_HDZ20) != 0, hdz27 = (flags & (IQP_F_HDZ27_CP | IQP_F_HDZ27_HW)) != 0, hdz30 = (flags & IQP_F_HDZ30) != 0 && !hdz27;
     const int four = !hdz27 && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
@@ -565,6 +566,7 @@ void radio_stats(radio_stats_t *s) {
     *s = R.st;
     s->frames = __atomic_load_n(&R.st.frames, __ATOMIC_RELAXED);
     s->overruns = __atomic_load_n(&R.st.overruns, __ATOMIC_RELAXED);
+    s->hw27 = __atomic_load_n(&R.st.hw27, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&R.mu);
 }
 

@@ -40,6 +40,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define DEV_WRITE        ((dev_write_fn)0x0000e425u)
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+#define REG16(addr) (*(volatile uint16_t *)(uintptr_t)(addr))
 /* What runs once a request or less: small instead of fast, the image has 24 KiB */
 #define COLD __attribute__((noinline, minsize))
 
@@ -129,6 +130,133 @@ static void map_shareram_mpu_r12(void)
     /* XN=1 (bit28), AP=3 full RW (bits26:24), TEX=0 C=0 B=0 S=0, SIZE=21 (4 MiB -> 0x2a), EN=1 */
     REG32(MPU_RASR) = 0x1308002bu;
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+}
+
+/* Map 0x71000000..0x710fffff (1 MiB L1C ITCM) Non-Cacheable RW via unused MPU region R15 */
+COLD static void map_l1c_itcm_mpu_r15(void)
+{
+    REG32(MPU_RNR)  = 15u;
+    REG32(MPU_RBAR) = 0x71000000u | 0x10u | 15u;
+    /* XN=1 (bit28), AP=3 full RW (bits26:24), TEX=1 C=0 B=0 S=0, SIZE=19 (1 MiB -> 0x26), EN=1 */
+    REG32(MPU_RASR) = 0x13080027u;
+    REG32(MPU_RNR)  = 12u;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+}
+
+/* ==== Strictly RX-only volatile L1C ITCM tuning helpers (Goggles 3 fw 01.00.1600 O4 Air Unit Pro) ====
+ * Every helper signature-verifies fixed unchanged anchor words in L1C ITCM before writing anything.
+ * On any mismatched firmware, all checks fail cleanly with zero writes and the hook falls back to stock.
+ *
+ * 1. Wideband RX passband (Door 1 RFIC analog LPF + Door 2 RXDFE ChFIR bypass):
+ *    - Door 1: l1c_bllk @ 0x710129c0 holds the bw=5 RX-only analog baseband LPF multiplier
+ *      (stock 0x0002127f -> fc ~ +/-10.1 MHz; 0x00014000 -> fc ~ +/-16.5 MHz, ~33 MHz RF BW).
+ *      Only read inside L1C's [r1,#2]==1 RX SPI branch; never touches TX LPF registers.
+ *      0x710129e0 low16 (0x2000 -> 0x2001) disables the freq_same && bw_same SPI cache-skip so L1C
+ *      re-commits 0x7700|r7 when toggling narrowband <-> wideband on the same channel.
+ *    - Door 2: l1c_bllk @ 0x71015d44 (`bic #8` 0x0008f020 -> `orr #8` 0x0008f040) sets RXDFE
+ *      descriptor +0x18 bit 3 to bypass the +/-9.5 MHz LTE Channel FIR (+38.8 dB at +/-11.72 MHz)
+ *      while preserving the /8 Half-Band Decimators.
+ * 2. Native RXDFE hardware 27.000 MS/s fractional resampler:
+ *    - l1c_bllk @ 0x71015dbc holds the bw=5 target sample rate literal (stock 30720000 Hz, bracketed
+ *      by 61440000 at 0x71015db8 and 15360000 at 0x71015dc0). Writing 27000000 makes L1C program
+ *      RXDFE_STEP = 0x2497b425 (247 MHz / 8 / 27 MHz * 2^29) for exact 27.000 MS/s straight out of
+ *      hardware at 0% CP/AP resampling cost.
+ * 3. Hardware RXDFE +500 kHz NCO:
+ *    - l1c_bllk @ 0x71016862..0x71016869 computes desc[+0x74] (NCO step). Replacing the 8-byte
+ *      bl; bl with `movw r0, #lo; movt r0, #hi` shifts Sparrow2's X.5 MHz Band 4 LO grid onto
+ *      exact integer-MHz HDZero channels (f_NCO = f_ADC = 247.000 MHz -> +500 kHz = 0x0084a9fa). */
+#define L1C_RFIC_RC_CAL       0x7120109eu  /* uint16_t rc_cal[2] */
+#define L1C_LPF_MULT_ADDR     0x710129c0u
+#define L1C_LPF_MULT_STOCK    0x0002127fu  /* stock bw=5: fc ~ +/-10.1 MHz */
+#define L1C_LPF_MULT_WB33M    0x00014000u  /* wideband 33 MHz: fc ~ +/-16.5 MHz (-0.87 dB @ +/-11.72 MHz) */
+#define L1C_LPF_SKIP_ADDR     0x710129e0u
+#define L1C_CHFIR_ADDR        0x71015d44u
+#define L1C_CHFIR_ON          0x0008f020u  /* bic.w r0, r0, #8 */
+#define L1C_CHFIR_BYPASS      0x0008f040u  /* orr.w r0, r0, #8 */
+#define L1C_RESAMP_BW5_ADDR   0x71015dbcu
+#define L1C_RESAMP_BW5_STOCK  30720000u
+#define L1C_RESAMP_BW5_27M    27000000u
+#define L1C_NCO_PATCH_ADDR    0x71016862u
+#define AFE_PLL_FBDIV_REG     0x48058120u  /* stock 0x25 -> N=38 -> f_ADC = 52*38/8 = 247.000 MHz */
+#define L1C_SEARCH_STATE_REG  0x71248f40u  /* 2=held, writing 1 opens a fresh receive window */
+
+static uint32_t g_pk_rf_cfg;    /* active L1C RXDFE/LPF/NCO config flags for resume validation */
+
+COLD static int l1c_set_rx_wideband(int enable)
+{
+    const uint32_t w_skip = REG32(L1C_LPF_SKIP_ADDR);
+    const uint32_t w_fir  = REG32(L1C_CHFIR_ADDR);
+    if (REG32(0x710129bcu) != 0x2000109eu || REG32(0x710129c4u) != 0x0001c2f0u ||
+        (w_skip >> 16) != 0xf8b1u || (w_fir >> 16) != 0x0008u ||
+        ((w_fir & 0xffffu) != 0xf020u && (w_fir & 0xffffu) != 0xf040u)) {
+        return 0;
+    }
+    const uint32_t mult = enable ? L1C_LPF_MULT_WB33M : L1C_LPF_MULT_STOCK;
+    if (enable) {
+        const uint32_t rc_lo = REG32(L1C_RFIC_RC_CAL & ~3u);
+        const uint32_t rc_hi = REG32((L1C_RFIC_RC_CAL & ~3u) + 4u);
+        const uint32_t rc0   = rc_lo >> 16;
+        const uint32_t rc1   = rc_hi & 0xffffu;
+        if (rc0 > 20000u || rc1 > 20000u) return 0;
+        const int32_t r7_0 = -9 + (int32_t)((mult * (rc0 + 34u)) >> 15);
+        const int32_t r7_1 = -9 + (int32_t)((mult * (rc1 + 34u)) >> 15);
+        if (r7_0 < 48 || r7_0 > 255 || r7_1 < 48 || r7_1 > 255) return 0;
+    }
+    REG32(L1C_LPF_MULT_ADDR) = mult;
+    REG32(L1C_LPF_SKIP_ADDR) = (w_skip & 0xffff0000u) | (enable ? 0x2001u : 0x2000u);
+    REG32(L1C_CHFIR_ADDR)    = enable ? L1C_CHFIR_BYPASS : L1C_CHFIR_ON;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    return 1;
+}
+
+COLD static int l1c_resamp_27m_supported(void)
+{
+    return REG32(0x71015db8u) == 61440000u && REG32(0x71015dc0u) == 15360000u;
+}
+
+COLD static int l1c_set_rx_resamp_27m(int enable)
+{
+    if (!l1c_resamp_27m_supported()) return 0;
+    REG32(L1C_RESAMP_BW5_ADDR) = enable ? L1C_RESAMP_BW5_27M : L1C_RESAMP_BW5_STOCK;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    return 1;
+}
+
+COLD static int l1c_set_rx_nco_500k(int enable)
+{
+    if (REG32(0x7101685cu) != 0x4628221fu || REG16(0x7101686au) != 0x6760u ||
+        REG32(0x7101686cu) != 0x67a06c70u) {
+        return 0;
+    }
+    if (!enable) {
+        /* Restore verbatim stock 8 bytes: bl 0x710466bc; bl 0x7104600c */
+        REG16(L1C_NCO_PATCH_ADDR + 0u) = 0xf02fu;
+        REG16(L1C_NCO_PATCH_ADDR + 2u) = 0xff2bu;
+        REG16(L1C_NCO_PATCH_ADDR + 4u) = 0xf02fu;
+        REG16(L1C_NCO_PATCH_ADDR + 6u) = 0xfbd1u;
+    } else {
+        const uint32_t fbdiv = REG32(AFE_PLL_FBDIV_REG) & 0xffu;
+        uint32_t step;
+        if (fbdiv == 0x25u)      step = 0x0084a9fau; /* +500 kHz @ f_ADC = 247.000 MHz */
+        else if (fbdiv == 0x21u) step = 0x00944581u; /* +500 kHz @ f_ADC = 221.000 MHz */
+        else return 0;
+        const uint32_t lo = step & 0xffffu;
+        const uint32_t hi = step >> 16;
+        REG16(L1C_NCO_PATCH_ADDR + 0u) = (uint16_t)(0xf240u | (((lo >> 11) & 1u) << 10) | ((lo >> 12) & 0xfu));
+        REG16(L1C_NCO_PATCH_ADDR + 2u) = (uint16_t)((((lo >> 8) & 7u) << 12) | (lo & 0xffu));
+        REG16(L1C_NCO_PATCH_ADDR + 4u) = (uint16_t)(0xf2c0u | (((hi >> 11) & 1u) << 10) | ((hi >> 12) & 0xfu));
+        REG16(L1C_NCO_PATCH_ADDR + 6u) = (uint16_t)((((hi >> 8) & 7u) << 12) | (hi & 0xffu));
+    }
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    return 1;
+}
+
+COLD static void l1c_restore_rx_stock(void)
+{
+    (void)l1c_set_rx_wideband(0);
+    (void)l1c_set_rx_resamp_27m(0);
+    (void)l1c_set_rx_nco_500k(0);
+    g_pk_rf_cfg = 0u;
 }
 
 /* Receive only: no writes to the transmitter or to the cores' reset and release registers */
@@ -231,6 +359,7 @@ COLD static uint32_t set_bw_code(uint32_t bw)
 COLD static void restore_digital_stock(void)
 {
     search_release();
+    l1c_restore_rx_stock();
     REG32(G3_SCAN_SLOT0_A)  = 0x00040a00u;
     REG32(G3_SCAN_SLOT1_A)  = 0x08560001u;
     REG32(G3_SCAN_SLOT1_BW) = 0x00000005u;
@@ -280,16 +409,17 @@ COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
  * Hence: the phase table is a constant in ITCM (read in a cycle), output goes out a word
  * at a time, and with IQP_F_CACHED the D-cache is switched on for the duration of the
  * command with the ring and a frame buffer next to it as the only cacheable regions
- * (MPU R13..R15, which stock leaves unused). Stock code keeps running on its own
- * non-cacheable regions and never sees the cache; the ring area is not mapped by any stock
- * region at all.
+ * (MPU R13..R14 for cache, R15 for L1C ITCM; stock leaves R12..R15 unused). Stock code keeps
+ * running on its own non-cacheable regions and never sees the cache; the ring area is not
+ * mapped by any stock region at all.
  */
 /* The ring is a whole number of 1 ms subframes: 122880 bytes at bw=4 (the DMA moves 30.72 M
  * words/s), twice that at bw=5 (measured 2026-12-08: 122.1 and 244.2 MB/s), so at bw=5 the
  * 8 subframe ring laps in 4 ms. L1C drives the dump per subframe; with a 1.5 MiB ring
  * (12.8 subframes) the stream measured 14.54 MSPS instead of 15.36 and
  * the video broke once per lap: a pause and a gain transient at every wrap. */
-#define PK_SUBFRAME   122880u
+#define PK_SUBFRAME     122880u
+#define PK_SUBFRAME_27M 216000u                  /* 27.000 MS/s * 8 B/sample * 1 ms (3 subframes = 648000 B <= PK_RING_MAX) */
 /* Where the ring may live. Measured on the G3 with the capture stopped: stock keeps writing 16-bit I/Q to
  * 0x73200000..0x73277fff at 10 MHz (2026-12-07) and to twice that, 0x73200000..0x732effff, at 20 MHz (2026-12-09), and
  * from 0x733c0000 up, inside the "dump area" 0x731d8000..0x733bffff. A ring across stock's part carries its samples in
@@ -740,6 +870,31 @@ static uint32_t pk_span44_2_hdz30(const uint32_t *src, uint32_t rounds, uint32_t
     }
     return pk;
 }
+
+/* HDZero Wideband native RXDFE 27.000 MS/s direct IQ66 (stride 2 words = 8 bytes/sample, 16 samples -> 24 bytes = 6 words). */
+__attribute__((noinline))
+static uint32_t pk_span66_2_hdz27(const uint32_t *src, uint32_t rounds, uint32_t shift, uint32_t *dst)
+{
+    uint32_t pk = 0u;
+    for (const uint32_t *const end = src + rounds * 32u; src != end;) {
+        const uint32_t w = src[0];
+        IQP_PEAK_UPDATE(pk, w);
+        for (uint32_t j = 0u; j < 2u; j++) {
+            __builtin_prefetch((const uint8_t *)src + 128, 0, 0);
+            __builtin_prefetch((const uint8_t *)src + 160, 0, 0);
+            const uint32_t p0 = iqp_b66_sat(src[0],  shift) | (iqp_b66_sat(src[2],  shift) << 12);
+            const uint32_t p1 = iqp_b66_sat(src[4],  shift) | (iqp_b66_sat(src[6],  shift) << 12);
+            const uint32_t p2 = iqp_b66_sat(src[8],  shift) | (iqp_b66_sat(src[10], shift) << 12);
+            const uint32_t p3 = iqp_b66_sat(src[12], shift) | (iqp_b66_sat(src[14], shift) << 12);
+            src += 16;
+            dst[0] = p0 | (p1 << 24);
+            dst[1] = (p1 >> 8) | (p2 << 16);
+            dst[2] = (p2 >> 16) | (p3 << 8);
+            dst += 3;
+        }
+    }
+    return pk;
+}
 static uint32_t g_pk_peak2[2];  /* unused in HDZero IQ44 hook */
 
 /* Four antennas (IQP_FMT_IQ8X4): the ring's 8-byte records as they are at bw=4 (stride 2), two of them averaged byte by
@@ -801,7 +956,40 @@ static uint32_t pk_span(const uint32_t *src, uint32_t stride, uint32_t n, uint32
         for (uint32_t i = 0; i < n; i += 32u) { const uint32_t p = pk_peak8(src[i * stride], src[i * stride + 1u]); pk = p > pk ? p : pk; }
         return pk;
     }
-    if (fmt == IQP_FMT_IQ44_30M) {
+    if (fmt == IQP_FMT_IQ66_27M) {
+        if (shift > IQP_SHIFT_MAX_IQ66) shift = IQP_SHIFT_MAX_IQ66;
+        uint32_t pk = 0u, k = 0u;
+        uint8_t *d = dst;
+        /* Align d to 4 bytes (at most 3 pairs since gcd(3, 4) == 1) so the fast 16-sample loop runs even after a wrap. */
+        while (k + 1u < n && ((uintptr_t)d & 3u) != 0u) {
+            const uint32_t s0 = src[k * 2u], s1 = src[k * 2u + 2u];
+            if ((k & 15u) == 0u) IQP_PEAK_UPDATE(pk, s0);
+            const uint32_t v = iqp_b66_sat(s0, shift) | (iqp_b66_sat(s1, shift) << 12);
+            d[0] = (uint8_t)(v & 0xffu);
+            d[1] = (uint8_t)((v >> 8) & 0xffu);
+            d[2] = (uint8_t)((v >> 16) & 0xffu);
+            d += 3;
+            k += 2u;
+        }
+        const uint32_t rounds = (n - k) / 16u;
+        if (rounds) {
+            const uint32_t p = pk_span66_2_hdz27(src + k * 2u, rounds, shift, (uint32_t *)(void *)d);
+            if (p > pk) pk = p;
+            k += rounds * 16u;
+            d += rounds * 24u;
+        }
+        for (; k + 1u < n; k += 2u) {
+            const uint32_t s0 = src[k * 2u], s1 = src[k * 2u + 2u];
+            if ((k & 15u) == 0u) IQP_PEAK_UPDATE(pk, s0);
+            const uint32_t v = iqp_b66_sat(s0, shift) | (iqp_b66_sat(s1, shift) << 12);
+            d[0] = (uint8_t)(v & 0xffu);
+            d[1] = (uint8_t)((v >> 8) & 0xffu);
+            d[2] = (uint8_t)((v >> 16) & 0xffu);
+            d += 3;
+        }
+        return pk;
+    }
+    if (fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M) {
         if (shift > IQP_SHIFT_MAX_IQ44) shift = IQP_SHIFT_MAX_IQ44;
         uint32_t pk = 0u, rounds = ((uintptr_t)dst & 3u) ? 0u : n / 16u;
         if (rounds) pk = pk_span44_2_hdz30(src, rounds, shift, (uint32_t *)(void *)dst);
@@ -858,7 +1046,7 @@ static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t stride, uint32_t fmt,
         uint32_t span = (PK_RING_LEN - off) / step;
         if (span == 0u) { off = 0u; continue; }
         if (span > n) span = n;
-        if (fmt == IQP_FMT_IQ44_20M && (span & 1u) && span > 1u) span--;
+        if ((fmt == IQP_FMT_IQ44_20M || fmt == IQP_FMT_IQ66_27M) && (span & 1u) && span > 1u) span--;
         /* the ring's lines in the cache are older than what the DMA wrote: the whole cache, or for a raw frame only the
          * span about to be read (the whole cache would also write back the frame being built, 4 bytes a sample) */
         if (cached && (fmt == IQP_FMT_PH8X2 || fmt == IQP_FMT_IQ8X4)) pk_dcache_invalidate(PK_RING_BASE + off, span * step);
@@ -866,7 +1054,8 @@ static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t stride, uint32_t fmt,
         const uint32_t p = pk_span((const uint32_t *)(uintptr_t)(PK_RING_BASE + off), stride, span,
                                    fmt, shift, dst);
         if (p > pk) pk = p;
-        dst += span * (fmt == IQP_FMT_IQ8X4 ? 8u : fmt == IQP_FMT_PH8X2 ? 2u : 1u);
+        dst += (fmt == IQP_FMT_IQ66_27M) ? ((span >> 1) * 3u)
+             : span * (fmt == IQP_FMT_IQ8X4 ? 8u : fmt == IQP_FMT_PH8X2 ? 2u : 1u);
         n   -= span;
         off += span * step;
         if (off >= PK_RING_LEN) off = 0u;
@@ -953,13 +1142,20 @@ static inline uint32_t hdz27_in_bytes(uint32_t take)
 }
 
 /* Decode the common arguments of the two packed commands */
-COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32_t *fmt, uint32_t *stride, uint32_t *cp_on)
+COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32_t *fmt, uint32_t *stride,
+                         uint32_t *cp_on, uint32_t *hw27)
 {
+    const uint32_t bw = (flags >> 8) & 15u;
     if (*ant_mask == 0u) *ant_mask = 0x04u;
     if (*n == 0u) *n = 32752u;
     if (*n > IQP_FRAME_MAX) *n = IQP_FRAME_MAX;
-    *cp_on = ((flags & IQP_F_HDZ27_CP) && cp_is_ready()) ? 1u : 0u;
-    if (*cp_on) {
+    /* Quad MRC4 (IQP_F_FOUR + 0x0f) uses 30.72 MS/s ring + ap_mrc4 + CP polyphase; single-antenna
+     * (or AP-only fallback when CP is absent) uses Sparrow2's native RXDFE 27.000 MS/s resampler. */
+    const uint32_t want_mrc4 = ((flags & IQP_F_FOUR) && *ant_mask == 0x0fu &&
+                                (flags & IQP_F_HDZ27_CP) && cp_is_ready()) ? 1u : 0u;
+    *hw27  = (bw == 5u && !want_mrc4 && (flags & IQP_F_HDZ27_HW) && l1c_resamp_27m_supported()) ? 1u : 0u;
+    *cp_on = (!*hw27 && (flags & IQP_F_HDZ27_CP) && cp_is_ready()) ? 1u : 0u;
+    if (*hw27 || *cp_on) {
         *fmt = IQP_FMT_IQ66_27M;
         uint32_t max_n = (((CP_OUT_SLOT_MAX - (uint32_t)sizeof(struct iqp_frame_hdr)) / 3u) * 2u) & ~1u;
         if (*n > max_n) *n = max_n;
@@ -981,23 +1177,41 @@ COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32
     if (*stride != 1u && *stride != 3u && *stride != 4u) *stride = 2u;
 }
 
-COLD static uint32_t pk_ring_len(uint32_t flags)
+COLD static uint32_t pk_ring_len(uint32_t flags, uint32_t hw27)
 {
+    if (hw27) return 3u * PK_SUBFRAME_27M;
     const uint32_t ms = (flags >> 16) & 15u;
     return (ms >= 1u && ms <= PK_RING_MS) ? ms * PK_SUBFRAME : PK_RING_MAX;
 }
 
 /* A fresh start: the ring stopped, then the bw code if one was asked for, then armed.
  * Only 4 (10 MHz) and 5 (20 MHz) are accepted by L1C; bw=3 and bw=6 crash/halt L1C. */
-COLD static void pk_start(uint32_t base, uint32_t ant_mask, uint32_t flags)
+COLD static void pk_start(uint32_t base, uint32_t ant_mask, uint32_t flags, uint32_t hw27, uint32_t rf_changed)
 {
     const uint32_t bw = (flags >> 8) & 15u;
     pk_ring_stop(base);
+    if (bw == 5u) {
+        (void)l1c_set_rx_wideband((flags & IQP_F_WIDE_RF) != 0u);
+        (void)l1c_set_rx_resamp_27m(hw27 != 0u);
+        (void)l1c_set_rx_nco_500k((flags & IQP_F_NCO_500K) != 0u);
+    } else if (bw == 4u) {
+        l1c_restore_rx_stock();
+    }
     if (bw == 4u || bw == 5u) {
-        if (REG32(G3_SCAN_SLOT0_A) >> 16 != bw) g_win_old = WIN_PREPARED;
+        if (REG32(G3_SCAN_SLOT0_A) >> 16 != bw || rf_changed) g_win_old = WIN_PREPARED;
+        /* If already parked at bw=5 and LPF/ChFIR/resampler/NCO changed (e.g. probe_channel -> wideband),
+         * bounce bw=4 -> bw=5 so L1C is guaranteed to rebuild RXDFE descriptors and re-commit RFIC SPI. */
+        if (bw == 5u && rf_changed && (((REG32(L1C_RF_CUR_NF) >> 16) & 0xffu) == 5u)) {
+            (void)set_bw_code(4u);
+            VTASK_DELAY(25);
+        }
         (void)set_bw_code(bw);
         if (bw == 5u ? code_swap(L1C_RX_COUNT, L1C_RX_COUNT_STOCK, L1C_RX_COUNT_ALL)
                      : code_swap(L1C_RX_COUNT, L1C_RX_COUNT_ALL, L1C_RX_COUNT_STOCK)) g_win_old = WIN_PREPARED;
+        if (bw == 5u && REG32(L1C_SEARCH_STATE_REG) == 2u) {
+            REG32(L1C_SEARCH_STATE_REG) = 1u;
+            __asm__ volatile("dsb sy\n\t" ::: "memory");
+        }
         g_win.on = g_win.still = 0u;
         for (uint32_t i = 0; i < (bw == 5u ? 60u : 20u); i++) { VTASK_DELAY(1); win_watch(); }
     }
@@ -1102,8 +1316,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
                                       uint32_t flags)
 {
     const uint32_t base = get_live_dump_base();
-    uint32_t fmt, stride, cp_on;
-    pk_args(&ant_mask, &n, flags, &fmt, &stride, &cp_on);
+    uint32_t fmt, stride, cp_on, hw27;
+    pk_args(&ant_mask, &n, flags, &fmt, &stride, &cp_on, &hw27);
     if (frames == 0u) frames = 256u;
     uint32_t cached;
     uint8_t *const buf0 = pk_buffers(flags, &cached);
@@ -1111,11 +1325,12 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
     const uint32_t mrc4 = (cp_on && (flags & IQP_F_FOUR) && ant_mask == 0x0fu) ? 1u : 0u;
     if (cp_on && frame_bytes > CP_OUT_SLOT_MAX) cp_on = 0u;
     uint8_t *const buf_base = cp_on ? (uint8_t *)(uintptr_t)CP_OUT_SLOT0
-                            : (g_pk_fast && (flags & (IQP_F_COMBINE | IQP_F_FOUR | IQP_F_HDZ20 | IQP_F_HDZ30)) && frame_bytes <= PK_FAST_LEN) ? g_pk_fast : buf0;
+                            : (g_pk_fast && (flags & (IQP_F_COMBINE | IQP_F_FOUR | IQP_F_HDZ20 | IQP_F_HDZ30 | IQP_F_HDZ27_HW)) && frame_bytes <= PK_FAST_LEN) ? g_pk_fast : buf0;
     const uint32_t buf_cached = (!cp_on && cached && buf_base == buf0 && !(flags & IQP_F_SLOWBUF)) ? 1u : 0u;
+    const uint32_t rf_cfg = (flags & (IQP_F_WIDE_RF | IQP_F_NCO_500K)) | (hw27 ? IQP_F_HDZ27_HW : 0u);
 
-    const uint32_t resumed = ((flags & IQP_F_CONTINUE) && g_pk_len == pk_ring_len(flags) &&
-                              pk_ring_is_ours(base) && g_pk_stride == stride) ? 1u : 0u;
+    const uint32_t resumed = ((flags & IQP_F_CONTINUE) && g_pk_len == pk_ring_len(flags, hw27) &&
+                              pk_ring_is_ours(base) && g_pk_stride == stride && g_pk_rf_cfg == rf_cfg) ? 1u : 0u;
     pk_cycle_counter_start();
     if (g_pk_gw.cpt == 0u) {
         /* once, and before the ring is armed: this takes 8 ms, a whole lap */
@@ -1127,9 +1342,12 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         const uint32_t bw = (flags >> 8) & 15u;
         /* two antennas of the same path mode come as [a b] in the bytes of one, at bw=4 and bw=5 (measured 2026-12-09) */
         g_pk_ant.comb = fmt == IQP_FMT_PH8X2 && ((bw == 4u && stride == 2u) || (bw == 5u && stride == 4u));
-        if (bw == 4u || bw == 5u || g_pk_sub == 0u) g_pk_sub = (bw == 5u) ? 2u * PK_SUBFRAME : PK_SUBFRAME;
-        g_pk_gw.c4k = g_pk_gw.cpt / (g_pk_sub / 4096u);
-        g_pk_len = pk_ring_len(flags);
+        if (hw27) g_pk_sub = PK_SUBFRAME_27M;
+        else if (bw == 4u || bw == 5u || g_pk_sub == 0u) g_pk_sub = (bw == 5u) ? 2u * PK_SUBFRAME : PK_SUBFRAME;
+        g_pk_gw.c4k = (g_pk_gw.cpt * 64u) / (g_pk_sub / 64u);
+        const uint32_t rf_changed = (g_pk_rf_cfg != rf_cfg) ? 1u : 0u;
+        g_pk_len = pk_ring_len(flags, hw27);
+        g_pk_rf_cfg = rf_cfg;
         g_pk_ant.on = (!mrc4 && ant_mask == 0x0fu && fmt != IQP_FMT_IQ8X4) ? 1u : 0u;
         g_pk_ant.slow_hdz = (g_pk_ant.on && (flags & IQP_F_ANT_SLOW)) ? 1u : 0u;
         if (fmt == IQP_FMT_IQ8X4 || mrc4) pk_cal_align(); /* all four in one mode: the records clean */
@@ -1140,7 +1358,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
             ap_mrc4_reset(&g_mrc4);
             g_mrc_ph = 0u;
         }
-        pk_start(base, g_pk_ant.on ? pk_antenna_start() : ant_mask, flags);
+        pk_start(base, g_pk_ant.on ? pk_antenna_start() : ant_mask, flags, hw27, rf_changed);
         g_pk_rd = 0u;
         g_pk_shift = 99u;
         g_pk_shift_b = 99u;
@@ -1156,7 +1374,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
     struct iqp_stats st;
     pk_stats_init(&st);
     const uint32_t t0 = XTASK_GET_TICK();
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED, IQP_STATUS(n, fmt, resumed),
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED,
+                            IQP_STATUS(n, fmt, resumed) | (hw27 ? IQP_STATUS_HW27_BIT : 0u),
                             frames * frame_bytes + (uint32_t)sizeof(st) };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) {
         if (cp_on && !g_cp_pending_seq) ((cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR)->active_hint = 0u;
@@ -1238,7 +1457,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
                     } else {
                         take = cp_on ? ((d / 8u > 4u) ? ((d / 8u - 4u) * 225u) / 256u : 0u) : (d / (4u * stride));
                     }
-                    if (cp_on) {
+                    if (cp_on || fmt == IQP_FMT_IQ66_27M) {
                         take &= ~1u;
                         if (take == 0u) {
                             if (avail >= d && !g_pk_gw.open) {
@@ -1258,7 +1477,8 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
             else {
                 const uint32_t lim = cp_on ? ((d / 8u > 4u) ? (((d / 8u - 4u) * 225u) / 256u) & ~1u : 0u) : (d / (4u * stride));
                 if (lim < take) take = lim;
-                if (cp_on && take == 0u) {
+                if (fmt == IQP_FMT_IQ66_27M) take &= ~1u;
+                if ((cp_on || fmt == IQP_FMT_IQ66_27M) && take == 0u) {
                     if (avail >= d) {
                         rd = g_pk_ant.at;
                         lost += d / 8u;
@@ -1270,7 +1490,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
                 }
             }
         }
-        if (cp_on) take &= ~1u;
+        if (cp_on || fmt == IQP_FMT_IQ66_27M) take &= ~1u;
         if (stride == 3u) take &= ~1u;
         const uint32_t mrc_adv = mrc4 ? (take + (g_mrc_ph + 31u * take) / 225u) : 0u;
         const uint32_t need_take = mrc4 ? ((mrc_adv + 4u) * 8u) : cp_on ? hdz27_in_bytes(take) : (take * 4u * stride);
@@ -1594,10 +1814,10 @@ static void raw_test(void *dev, uint32_t windows, uint32_t ant_mask, uint32_t fl
     const uint32_t bw = (flags >> 8) & 15u;
     if (bw == 4u || bw == 5u || g_pk_sub == 0u) g_pk_sub = (bw == 5u) ? 2u * PK_SUBFRAME : PK_SUBFRAME;
     g_pk_gw.c4k = g_pk_gw.cpt / (g_pk_sub / 4096u);
-    g_pk_len = pk_ring_len(flags);
+    g_pk_len = pk_ring_len(flags, 0u);
     win &= ~1023u;
     if (win < 4096u || win > 0x10000u) win = 0x10000u;
-    pk_start(base, ant_mask, flags);
+    pk_start(base, ant_mask, flags, 0u, 0u);
     g_pk_armed = 1u;
     const uint32_t cached = (flags & IQP_F_CACHED) ? 1u : 0u;       /* the ring read through the D-cache (MPU R13) */
     const uint32_t nap = ((flags >> 24) & 15u) ? ((flags >> 24) & 15u) : 16u;   /* windows between sleeps */
@@ -1804,8 +2024,9 @@ COLD static void odji_sdr_task(void *arg)
 __attribute__((section(".text.entry")))
 int odji_omc_hook(void)
 {
-    /* Map SHARERAM 0x73000000..0x733fffff RW via unused MPU region R12 */
+    /* Map SHARERAM 0x73000000..0x733fffff RW via R12 and L1C ITCM 0x71000000..0x710fffff RW via R15 */
     map_shareram_mpu_r12();
+    map_l1c_itcm_mpu_r15();
 
     /* Zero .bss in already-RW former LK SRAM (0x61180000, MPU R4) */
     extern uint32_t __bss_start, __bss_end;

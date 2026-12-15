@@ -985,6 +985,138 @@ static int run_sparrow2_mrc4_e2e_test(const char *label, bool clip_ant0) {
     return pass ? 0 : 1;
 }
 
+/* 8-tap sinc resampler 40 -> 27.000 MS/s (simulates Sparrow2 native RXDFE 27.000 MS/s fractional resampler) */
+static void resample_40_to_2700_hq(const std::vector<int16_t> &in40, std::vector<int16_t> &out27) {
+    const size_t n_in = in40.size() / 2;
+    const size_t n_out = size_t(double(n_in) * 27.0 / 40.0) - 8;
+    out27.resize(n_out * 2);
+    const double step = 40.0 / 27.0;
+    for (size_t i = 0; i < n_out; i++) {
+        double pos = double(i) * step;
+        long c = std::lround(std::floor(pos));
+        if (c < 4 || size_t(c + 4) >= n_in) { out27[2 * i] = out27[2 * i + 1] = 0; continue; }
+        double frac = pos - double(c), sr = 0.0, si = 0.0, ws = 0.0;
+        for (int k = -3; k <= 4; k++) {
+            double x = frac - double(k);
+            double sc = (std::abs(x) < 1e-9) ? 1.0 : std::sin(M_PI * 0.67 * x) / (M_PI * 0.67 * x);
+            double w = 0.5 * (1.0 + std::cos(M_PI * x / 4.0)) * sc;
+            sr += in40[2 * size_t(c + k)] * w;
+            si += in40[2 * size_t(c + k) + 1] * w;
+            ws += w;
+        }
+        out27[2 * i]     = int16_t(std::clamp(std::lround(sr / ws), -32768L, 32767L));
+        out27[2 * i + 1] = int16_t(std::clamp(std::lround(si / ws), -32768L, 32767L));
+    }
+}
+
+/* Simulate Sparrow2 native RXDFE 27.000 MS/s + HW +500 kHz NCO -> direct IQ66 -> 1:1 bypass + streaming row IDCT */
+static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+                                       uint8_t exp_status, double cfo_hz, bool mirror_iq = false) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    /* Band 4 LO sits on X.5 MHz (-500 kHz offset); hardware RXDFE +500 kHz NCO cancels it to cfo_hz. */
+    opt.offset_hz = cfo_hz - 500000.0;
+    opt.status = exp_status;
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+
+    /* Apply exact hardware RXDFE +500 kHz NCO rotation (step 0x0084a9fa @ 247 MHz -> +500000.0126 Hz) */
+    const double nco_hz = (double(0x0084a9fau) / double(1ULL << 32)) * 247000000.0;
+    const double dph = 2.0 * M_PI * nco_hz / 40000000.0;
+    for (size_t i = 0; i < n40; i++) {
+        const double c = std::cos(dph * double(i)), s = std::sin(dph * double(i));
+        const double re = double(iq40[2 * i]), im = double(iq40[2 * i + 1]);
+        const double nr = re * c - im * s;
+        const double ni = re * s + im * c;
+        iq40[2 * i]     = int16_t(std::clamp(std::lround(nr), -32768L, 32767L));
+        iq40[2 * i + 1] = int16_t(std::clamp(std::lround(mirror_iq ? -ni : ni), -32768L, 32767L));
+    }
+
+    std::vector<int16_t> iq27;
+    resample_40_to_2700_hq(iq40, iq27);
+
+    /* Cross-check pk_span66_2_hdz27's 8-sample -> 3-word little-endian bit packing against hdz_pack_iq66_27m_ref */
+    {
+        uint8_t ref_b[24] = {}, w_b[24] = {};
+        uint32_t w_u[6] = {};
+        const uint8_t test_sh = 7u;
+        hdz_pack_iq66_27m_ref(iq27.data() + 2048, 16, test_sh, ref_b);
+        for (int j = 0; j < 2; j++) {
+            const int16_t *s = iq27.data() + 2048 + j * 16;
+            auto packw = [&](int k) {
+                return uint32_t(uint16_t(s[2 * k])) | (uint32_t(uint16_t(s[2 * k + 1])) << 16);
+            };
+            const uint32_t p0 = iqp_b66_sat(packw(0), test_sh) | (iqp_b66_sat(packw(1), test_sh) << 12);
+            const uint32_t p1 = iqp_b66_sat(packw(2), test_sh) | (iqp_b66_sat(packw(3), test_sh) << 12);
+            const uint32_t p2 = iqp_b66_sat(packw(4), test_sh) | (iqp_b66_sat(packw(5), test_sh) << 12);
+            const uint32_t p3 = iqp_b66_sat(packw(6), test_sh) | (iqp_b66_sat(packw(7), test_sh) << 12);
+            w_u[j * 3 + 0] = p0 | (p1 << 24);
+            w_u[j * 3 + 1] = (p1 >> 8) | (p2 << 16);
+            w_u[j * 3 + 2] = (p2 >> 16) | (p3 << 8);
+        }
+        std::memcpy(w_b, w_u, sizeof w_b);
+        if (std::memcmp(ref_b, w_b, sizeof ref_b) != 0) {
+            std::printf("[%s] FAIL: IQ66 word-packer mismatch vs ref\n", label);
+            return 1;
+        }
+    }
+
+    const size_t n27 = iq27.size() / 2;
+    const uint32_t FR27 = 21152u;
+    uint32_t peak = 0;
+    for (size_t i = 0; i < iq27.size(); i += 32) {
+        uint32_t a = uint32_t(std::abs(int(iq27[i])));
+        if (a > peak) peak = a;
+    }
+    uint32_t shift = iqp_pick_shift(IQP_FMT_IQ66_27M, peak, 99u);
+
+    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
+    hdz_resampler_t rs;
+    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
+    if (hdz_frontend_start_thread(fe) < 0) return 1;
+
+    CheckCtx ctx;
+    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    std::vector<uint8_t> pkt(iqp_payload_bytes(IQP_FMT_IQ66_27M, FR27) + 4u);
+    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+    for (size_t off = 0; off + FR27 <= n27; off += FR27) {
+        uint32_t fpk = 0;
+        for (size_t i = off; i < off + FR27; i += 16) {
+            uint32_t ai = uint32_t(std::abs(int(iq27[2 * i])));
+            uint32_t aq = uint32_t(std::abs(int(iq27[2 * i + 1])));
+            if (ai > fpk) fpk = ai;
+            if (aq > fpk) fpk = aq;
+        }
+        const uint32_t frame_shift = shift;
+        hdz_pack_iq66_27m_ref(iq27.data() + 2 * off, FR27, uint8_t(frame_shift), pkt.data());
+        shift = iqp_pick_shift(IQP_FMT_IQ66_27M, fpk, frame_shift);
+        size_t got = hdz_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
+        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+    }
+    hdz_frontend_drain(fe);
+
+    hdz_status_t st;
+    hdz_frontend_status(fe, &st);
+    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    const uint64_t max_drop = (&tx_mode == &hdz::k720p60) ? 0u : 2u; /* non-default modes switch after 2 status packets */
+    const bool pass = st.locked && st.conj == (mirror_iq ? 1 : 0) && st.dropped <= max_drop &&
+                      std::abs(st.acq_d) <= 2 && st.acq_hole <= 0.03f &&
+                      ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
+                      st.evm_db <= -22.0 && osd->have_status && osd->status[0] == exp_status;
+    std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d row_mis=%d %s\n",
+                label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
+                st.mode ? st.mode->name : "?",
+                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
+                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0,
+                ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
+    hdz_resampler_free(&rs);
+    hdz_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     hdz_blocks_init();
     if (argc >= 3 && std::strcmp(argv[1], "--gen-iq66") == 0) {
@@ -1032,6 +1164,10 @@ int main(int argc, char **argv) {
     fail |= run_cp_s4_continuity_test();
     fail |= run_sparrow2_mrc4_e2e_test("Sparrow2 MRC4 + CP S4 720p60 Wide", false);
     fail |= run_sparrow2_mrc4_e2e_test("Sparrow2 MRC4 + CP S4 1-Ant Clip",  true);
+    /* Sparrow2 native RXDFE 27.000 MS/s + HW +500 kHz NCO -> direct IQ66 (0% CP load) */
+    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 +NCO",   hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, false);
+    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 Mirror", hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, true);
+    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 540p90 +NCO",   hdz::k540p90, HDZ_BAND_WIDE, 0xEE, -15500.0, false);
     std::printf("RESULT: %s\n", fail ? "FAIL" : "ALL PASS");
     return fail;
 }

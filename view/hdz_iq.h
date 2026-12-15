@@ -24,4 +24,8 @@ size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, u
  * Returns number of packed bytes written (n_in). */
 size_t hdz_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out);
 
+/* Host reference of the Cortex-M7 direct IQ66 packer (native RXDFE 27.000 MS/s, 3 bytes / 2 samples).
+ * Returns number of samples packed (n_in & ~1u); writes (n_out / 2) * 3 bytes to out. */
+size_t hdz_pack_iq66_27m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out);
+
 #endif /* HDZ_IQ_H */

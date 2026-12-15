@@ -866,7 +866,7 @@ static void *fe_worker_fn(void *arg) {
 }
 
 /* ---- Live receiver ---- */
-static int run_live(int freq_mhz, int band_sel, int rf_bw, int gain_db, int show_osd, const char *hook_path) {
+static int run_live(int freq_mhz, int band_sel, int rf_bw, int use_nco, int gain_db, int show_osd, const char *hook_path) {
     const int auto_band = (band_sel < 0);
     hdz_band_t band = auto_band ? HDZ_BAND_WIDE : (hdz_band_t)band_sel;
     const char *run_dir = getenv("TG_RUN_DIR");
@@ -964,9 +964,14 @@ static int run_live(int freq_mhz, int band_sel, int rf_bw, int gain_db, int show
         if (auto_band || !cur_div) probe_channel(freq_mhz, auto_band, band, &ant, &band);
         lctx.band = band;
         snprintf(detail, sizeof detail, "%s %d MHz (%s)", hdz_ch_label(freq_mhz), freq_mhz, hdz_band_name(band));
-        const int eff_bw = (rf_bw == 20 || rf_bw == 30) ? rf_bw : (band == HDZ_BAND_WIDE ? 30 : 20);
-        const uint32_t r_flags = (eff_bw == 20) ? RADIO_FLAGS_HDZ20 : RADIO_FLAGS_HDZ27_CP;
-        const uint32_t div_flag = (eff_bw == 20) ? IQP_F_ANT_SLOW : IQP_F_FOUR;
+        const int eff_bw = (rf_bw == 20 || rf_bw == 27 || rf_bw == 270 || rf_bw == 30) ? rf_bw : (band == HDZ_BAND_WIDE ? 27 : 20);
+        uint32_t r_flags = (eff_bw == 20) ? RADIO_FLAGS_HDZ20 :
+                           (eff_bw == 30) ? RADIO_FLAGS_HDZ30 :
+                           (eff_bw == 270) ? RADIO_FLAGS_HDZ27_CP : RADIO_FLAGS_HDZ27_HW;
+        if (!use_nco) r_flags &= ~IQP_F_NCO_500K;
+        /* Wideband quad diversity uses MRC4 (IQP_F_FOUR) when CP is active, with IQP_F_ANT_SLOW as
+         * graceful fallback if CP is absent and HW 27M runs on a single-antenna ring. */
+        const uint32_t div_flag = (eff_bw == 20 || eff_bw == 30) ? IQP_F_ANT_SLOW : (IQP_F_FOUR | IQP_F_ANT_SLOW);
         if (radio_start(cur_div ? RADIO_ALL : (1 << ant), cur_div ? (r_flags | div_flag) : r_flags) < 0) {
             fprintf(stderr, "hdzero: radio_start failed\n");
             draw_status_screen(&lctx, "STREAM FAILED", HUD_RED, "SEE HDZERO LOG", NULL);
@@ -992,12 +997,16 @@ static int run_live(int freq_mhz, int band_sel, int rf_bw, int gain_db, int show
             break;
         }
         const uint8_t first_fmt = first_f->u.h.fmt & IQP_FMT_MASK;
+        radio_stats_t first_st;
+        radio_stats(&first_st);
         const uint32_t r_rate = (first_fmt == IQP_FMT_IQ88_27M || first_fmt == IQP_FMT_IQ66_27M || first_fmt == IQP_FMT_IQ44_27M) ? RADIO_RATE_HDZ27 :
                                 (first_fmt == IQP_FMT_IQ44_30M) ? RADIO_RATE_HDZ30 : RADIO_RATE_HDZ20;
+        const int is_hw27 = (first_st.hw27 != 0u);
         const char *bw_tag = (first_fmt == IQP_FMT_IQ88_27M) ? "bw5-27M-cp88" :
+                             (first_fmt == IQP_FMT_IQ66_27M && is_hw27) ? "bw5-27M-hw66" :
                              (first_fmt == IQP_FMT_IQ66_27M && cur_div) ? "bw5-27M-mrc4" :
                              (first_fmt == IQP_FMT_IQ66_27M) ? "bw5-27M-cp66" :
-                             (first_fmt == IQP_FMT_IQ44_27M) ? "bw5-27M-cp" :
+                             (first_fmt == IQP_FMT_IQ44_27M) ? (is_hw27 ? "bw5-27M-hw" : "bw5-27M-cp") :
                              (first_fmt == IQP_FMT_IQ44_30M) ? "bw5-30M" : "bw5-20M";
         const char *fmt_tag = (first_fmt == IQP_FMT_IQ88_27M) ? "IQ88" :
                               (first_fmt == IQP_FMT_IQ66_27M) ? "IQ66" : "IQ44";
@@ -1067,9 +1076,10 @@ static int run_live(int freq_mhz, int band_sel, int rf_bw, int gain_db, int show
         int cur_ant = cur_div ? (int)((first_f->u.h.fmt >> 4) & 3u) : ant;
         ant = cur_ant;
         int pending_ant_sw = 0, div_restart = 0;
-        fprintf(stderr, "hdzero: tuned %d MHz (%s, %.2f MS/s %s, %s, gain %d dB, %s antenna %d)\n",
-                freq_mhz, hdz_band_name(band), (double)r_rate / 1e6, fmt_tag, bw_tag, cur_gain,
-                cur_div ? "quad" : "single", ant);
+        fprintf(stderr, "hdzero: tuned %d MHz (%s, %.2f MS/s %s, %s, nco=%d, gain %d dB, %s antenna %d)\n",
+                freq_mhz, hdz_band_name(band), (double)r_rate / 1e6, fmt_tag, bw_tag,
+                (r_flags & IQP_F_NCO_500K) ? 1 : 0, cur_gain,
+                cur_div ? (is_hw27 || eff_bw == 20 || eff_bw == 30 ? "div" : "quad") : "single", ant);
 
         while (!g_stop) {
             int delta = __atomic_exchange_n(&g_ch_delta, 0, __ATOMIC_RELAXED);
@@ -1112,9 +1122,10 @@ static int run_live(int freq_mhz, int band_sel, int rf_bw, int gain_db, int show
             if (cur_div) {
                 const int new_ant = (int)((f->u.h.fmt >> 4) & 3u);
                 if (new_ant != cur_ant) {
+                    const int old_ant = cur_ant;
                     cur_ant = ant = new_ant;
-                    if (first_fmt != IQP_FMT_IQ66_27M) {
-                        fprintf(stderr, "hdzero: antenna switch %d -> %d\n", cur_ant, new_ant);
+                    if (first_fmt != IQP_FMT_IQ66_27M || is_hw27) {
+                        fprintf(stderr, "hdzero: antenna switch %d -> %d\n", old_ant, new_ant);
                         hdz_resampler_reset_dc(&rs);
                         pending_ant_sw = 1;
                     }
@@ -1338,7 +1349,7 @@ int main(int argc, char **argv) {
     }
 
     int freq_mhz = TG_HDZERO_DEFAULT_FREQ;
-    int gain_db = 12, show_osd = 1, rf_bw = 0;
+    int gain_db = 12, show_osd = 1, rf_bw = 0, use_nco = 1;
     int band_sel = -1;
     const char *replay_path = NULL, *ppm_path = NULL;
     int bench_nv12 = 0;
@@ -1351,7 +1362,11 @@ int main(int argc, char **argv) {
             const char *b = argv[++i];
             band_sel = (strcmp(b, "wide") == 0) ? HDZ_BAND_WIDE : (strcmp(b, "narrow") == 0) ? HDZ_BAND_NARROW : -1;
         }
-        else if (strcmp(argv[i], "--bw") == 0 && i + 1 < argc) rf_bw = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bw") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            rf_bw = (strcmp(v, "27cp") == 0) ? 270 : atoi(v);
+        }
+        else if (strcmp(argv[i], "--nco") == 0 && i + 1 < argc) use_nco = atoi(argv[++i]) ? 1 : 0;
         else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) gain_db = atoi(argv[++i]);
         else if (strcmp(argv[i], "--osd") == 0 && i + 1 < argc) show_osd = atoi(argv[++i]);
         else if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
@@ -1363,10 +1378,10 @@ int main(int argc, char **argv) {
     }
 
     if (replay_path) return run_replay(replay_path, replay_rate, band_sel, offset_hz, ppm_path, bench_nv12);
-    if (rf_bw != 0 && rf_bw != 20 && rf_bw != 30) {
-        fprintf(stderr, "hdzero: invalid --bw %d (expected 20 or 30)\n", rf_bw);
+    if (rf_bw != 0 && rf_bw != 20 && rf_bw != 27 && rf_bw != 270 && rf_bw != 30) {
+        fprintf(stderr, "hdzero: invalid --bw %d (expected 20, 27, 27cp, or 30)\n", rf_bw);
         return 1;
     }
     if (freq_mhz < TG_HDZERO_MIN_FREQ || freq_mhz > TG_HDZERO_MAX_FREQ) return 1;
-    return run_live(freq_mhz, band_sel, rf_bw, gain_db, show_osd, hook_path);
+    return run_live(freq_mhz, band_sel, rf_bw, use_nco, gain_db, show_osd, hook_path);
 }
