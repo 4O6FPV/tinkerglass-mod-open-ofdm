@@ -151,3 +151,12 @@ lock; two empty-channel recordings from the goggles lock on nothing).
 
 - **HDZero OFDM / DataLink / Block decoder & synthetic TX**: [Auburn/fpvDROID](https://github.com/Auburn/fpvDROID) and [gilankpam/kepyur](https://github.com/gilankpam/kepyur) (GPL-2.0).
 - **Sparrow2 Cortex-M7 receive hook, radio loader & Goggles 3 display**: [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) (`mods/analog`) and [OpenDJI](https://github.com/LAP87/OpenDJI).
+
+## HDZERO in Select Aircraft
+
+Like the Analog mod's ANALOG row, the stock Select Aircraft menu gets an **HDZERO** row (`aircraft.c`). A press on it closes the
+menus and opens this mod's channel list. The three pointers that the menu library gives the list are those the Analog mod's
+RE-aircraft-switch.md describes (firmware 01.00.1600 only); what was there is called through, so the stock rows, the
+Analog mod's row and other mods' wrappers keep working, and the row comes after theirs. Both mods take the radio: with analog on, a
+press on HDZERO only closes the menus. The row has no picture yet. Not tried on the goggles.
+

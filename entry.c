@@ -20,6 +20,7 @@
 #include "tg_hdzero_contract.h"
 #include "clip_poll.h"
 #include "stock_ui.h"
+#include "aircraft.h"
 
 TG_MOD("hdzero");
 
@@ -77,6 +78,7 @@ int tg_mod_init(const tg_host *h) {
         snprintf(g_status, sizeof g_status, "%s/status", run);
     }
     hdz_clip_poll_start(h);
+    hdz_aircraft_start(h);
 
     char band[32] = "", gain[16] = "";
     h->cfg_get(NULL, "band", band, sizeof band);

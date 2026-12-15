@@ -23,11 +23,12 @@
     "shows a configurable reception HUD (top-center strip by default) of active antenna, channel, signal level, mode, link bars, and goggles battery via core.display's overlay card",
     "hides O4 link clutter and connection messages, keeps the goggles awake, and caches O4 background-clip polls while HDZero runs",
     "renders decoded NV12 video frames directly to the goggles' VIDEO0 display plane",
+    "adds an HDZERO row to the stock Select Aircraft menu, which opens the channel list",
     "adds an HDZero FPV channel selector to the tinkerglass console's Apps and a status row on Home"
   ],
   "assets": ["assets/icon.rgba"],
   "build": {
-    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c"] },
+    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c"] },
     "bins": {
       "channels": { "src": ["channels.c"], "use": ["ui"] },
       "hdzero_view": {
