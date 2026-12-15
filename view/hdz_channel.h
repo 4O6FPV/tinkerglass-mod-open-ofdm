@@ -6,7 +6,7 @@
 #include "hdz_mode.h"
 
 void hdz_channel_gain(const float *h2r, const float *h2i, const float *cnt,
-                      float dc, hdz_band_t band,
+                      float dc, hdz_band_t band, float noise_pw,
                       float *amp, float *ur, float *ui,
                       float *g_re, float *g_im, float *a2);
 

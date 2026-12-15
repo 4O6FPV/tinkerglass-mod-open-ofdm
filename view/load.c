@@ -61,9 +61,12 @@ static const uint32_t LK_AFTER_DATA[] = { 0x6110bcca, 0x6110bccb, 0x6110bccc, 0x
 /* The band table: the calibrated 5725-5875 MHz entry made to cover 5470-5970, all analog channels */
 static const struct { uint32_t addr, stock, ours; } BAND[] = {
     { 0x71047078, 0x09ea08ec, 0x00000000 }, { 0x71047084, 0x0a8009eb, 0x0adf08ec },
-    { 0x71047088, 0x00575d3c, 0x00537924 }, { 0x71047090, 0x0ab30a81, 0x00000000 },
+    { 0x71047088, 0x00575d3c, 0x00537730 }, { 0x71047090, 0x0ab30a81, 0x00000000 },
     { 0x710493f4, 0x08ec0888, 0x00000888 }, { 0x710493f8, 0x0a8109eb, 0x000008ec },
     { 0x71049408, 0x009600ff, 0x01f40000 }, { 0x7104940c, 0x02270032, 0x02270000 },
+    /* Wideband bw=5 passband: widen RFIC analog LPF (bw=5->6), bypass RXDFE HB0 (r5=3->2) & enable Q29 2:1 resampler */
+    { 0x710127c0, 0x391e0606, 0x391e1e06 }, { 0x71015c08, 0xe0242503, 0xe0242502 },
+    { 0x71015d44, 0x0008f020, 0x0008f040 },
 };
 #define BANDS (sizeof BAND / sizeof *BAND)
 

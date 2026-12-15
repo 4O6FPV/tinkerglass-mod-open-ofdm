@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* 225-phase 4-tap Kaiser-sinc (beta=2.5, fc=12.9 MHz) Q14 polyphase resampler: 30.72 MS/s -> 27.00 MS/s IQ44. */
+/* 225-phase 4-tap Kaiser-sinc (beta=2.5, fc=12.9 MHz) Q14 polyphase resampler: 30.72 MS/s -> 27.00 MS/s IQ88 / IQ44. */
 #ifndef TG_HDZERO_CP_HDZ27_H
 #define TG_HDZERO_CP_HDZ27_H
 
@@ -8,7 +8,13 @@
 #endif
 #include "../view/iq_pack.h"
 
-/* Auto-generated exact Q14 phases matching hdz_resample.c (up=225, down=256, each phase sums to 16384) */
+#if defined(__clang__)
+#define CP_HDZ27_OPT_SIZE __attribute__((minsize))
+#else
+#define CP_HDZ27_OPT_SIZE __attribute__((optimize("Os")))
+#endif
+
+/* Auto-generated exact Q14 phases matching hdz_resample.c (up=225, down=256, beta=2.5, fc=12.9 MHz, each phase sums to 16384) */
 static const uint32_t g_hdz27_taps[225][2] = {
     {0x33cb0744u, 0xfd780779u}, {0x33d20711u, 0xfd6d07b0u}, {0x33da06deu, 0xfd6107e7u}, {0x33e006abu, 0xfd56081fu},
     {0x33e50679u, 0xfd4b0857u}, {0x33ea0647u, 0xfd40088fu}, {0x33ef0615u, 0xfd3408c8u}, {0x33f305e3u, 0xfd290901u},
@@ -121,6 +127,84 @@ static inline __attribute__((always_inline)) uint32_t cp_hdz27_sample(
 #endif
 }
 
+static inline __attribute__((always_inline)) uint16_t cp_hdz27_sample_iq88(
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    uint32_t t01, uint32_t t23, uint32_t sh)
+{
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+    int32_t ai, aq, si, sq;
+    __asm__(
+        "smulbb %[ai], %[w0], %[t01]\n\t"
+        "smlabt %[ai], %[w1], %[t01], %[ai]\n\t"
+        "smlabb %[ai], %[w2], %[t23], %[ai]\n\t"
+        "smlabt %[ai], %[w3], %[t23], %[ai]\n\t"
+        "asr    %[ai], %[ai], %[sh]\n\t"
+        "ssat   %[si], #8, %[ai]\n\t"
+        "smultb %[aq], %[w0], %[t01]\n\t"
+        "smlatt %[aq], %[w1], %[t01], %[aq]\n\t"
+        "smlatb %[aq], %[w2], %[t23], %[aq]\n\t"
+        "smlatt %[aq], %[w3], %[t23], %[aq]\n\t"
+        "asr    %[aq], %[aq], %[sh]\n\t"
+        "ssat   %[sq], #8, %[aq]"
+        : [ai] "=&r"(ai), [aq] "=&r"(aq), [si] "=&r"(si), [sq] "=r"(sq)
+        : [w0] "r"(w0), [w1] "r"(w1), [w2] "r"(w2), [w3] "r"(w3),
+          [t01] "r"(t01), [t23] "r"(t23), [sh] "r"(sh)
+    );
+    return (uint16_t)(((uint32_t)si & 0xffu) | (((uint32_t)sq & 0xffu) << 8));
+#else
+    const int32_t c0 = (int16_t)(t01 & 0xffffu), c1 = (int16_t)(t01 >> 16);
+    const int32_t c2 = (int16_t)(t23 & 0xffffu), c3 = (int16_t)(t23 >> 16);
+    const int32_t ai = ((int32_t)(int16_t)(w0 & 0xffffu) * c0 +
+                        (int32_t)(int16_t)(w1 & 0xffffu) * c1 +
+                        (int32_t)(int16_t)(w2 & 0xffffu) * c2 +
+                        (int32_t)(int16_t)(w3 & 0xffffu) * c3) >> sh;
+    const int32_t aq = ((int32_t)(int16_t)(w0 >> 16) * c0 +
+                        (int32_t)(int16_t)(w1 >> 16) * c1 +
+                        (int32_t)(int16_t)(w2 >> 16) * c2 +
+                        (int32_t)(int16_t)(w3 >> 16) * c3) >> sh;
+    return (uint16_t)(iqp_sat8(ai) | (iqp_sat8(aq) << 8));
+#endif
+}
+
+static inline __attribute__((always_inline)) uint32_t cp_hdz27_sample_iq66(
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    uint32_t t01, uint32_t t23, uint32_t sh)
+{
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+    int32_t ai, aq, si, sq;
+    __asm__(
+        "smulbb %[ai], %[w0], %[t01]\n\t"
+        "smlabt %[ai], %[w1], %[t01], %[ai]\n\t"
+        "smlabb %[ai], %[w2], %[t23], %[ai]\n\t"
+        "smlabt %[ai], %[w3], %[t23], %[ai]\n\t"
+        "asr    %[ai], %[ai], %[sh]\n\t"
+        "ssat   %[si], #6, %[ai]\n\t"
+        "smultb %[aq], %[w0], %[t01]\n\t"
+        "smlatt %[aq], %[w1], %[t01], %[aq]\n\t"
+        "smlatb %[aq], %[w2], %[t23], %[aq]\n\t"
+        "smlatt %[aq], %[w3], %[t23], %[aq]\n\t"
+        "asr    %[aq], %[aq], %[sh]\n\t"
+        "ssat   %[sq], #6, %[aq]"
+        : [ai] "=&r"(ai), [aq] "=&r"(aq), [si] "=&r"(si), [sq] "=r"(sq)
+        : [w0] "r"(w0), [w1] "r"(w1), [w2] "r"(w2), [w3] "r"(w3),
+          [t01] "r"(t01), [t23] "r"(t23), [sh] "r"(sh)
+    );
+    return ((uint32_t)si & 63u) | (((uint32_t)sq & 63u) << 6);
+#else
+    const int32_t c0 = (int16_t)(t01 & 0xffffu), c1 = (int16_t)(t01 >> 16);
+    const int32_t c2 = (int16_t)(t23 & 0xffffu), c3 = (int16_t)(t23 >> 16);
+    const int32_t ai = ((int32_t)(int16_t)(w0 & 0xffffu) * c0 +
+                        (int32_t)(int16_t)(w1 & 0xffffu) * c1 +
+                        (int32_t)(int16_t)(w2 & 0xffffu) * c2 +
+                        (int32_t)(int16_t)(w3 & 0xffffu) * c3) >> sh;
+    const int32_t aq = ((int32_t)(int16_t)(w0 >> 16) * c0 +
+                        (int32_t)(int16_t)(w1 >> 16) * c1 +
+                        (int32_t)(int16_t)(w2 >> 16) * c2 +
+                        (int32_t)(int16_t)(w3 >> 16) * c3) >> sh;
+    return iqp_sat6(ai) | (iqp_sat6(aq) << 6);
+#endif
+}
+
 #if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
 typedef struct {
     const uint32_t *rp;       /* +0x00 -> r0 */
@@ -135,7 +219,12 @@ typedef struct {
 #define CP_HDZ27_STR_(x) #x
 #define CP_HDZ27_STR(x)  CP_HDZ27_STR_(x)
 
-#define CP_HDZ27_ASM_FN(NAME, SH)                                              \
+#ifdef CP_HDZ27_NEED_S8
+/* IQ66 4-state dual-MAC assembly loop (S0_even, S1_odd, S0_odd, S1_even):
+ * packs 2 samples (12 bits each) per 3 little-endian bytes via unaligned str [r1], #3.
+ * Caller passes shift_bits = (14 + shift) in ctx->state, guarantees entry at state 0,
+ * even m >= 2, and end = dst + (m / 2) * 3; on return ctx->state holds exit state 0/1. */
+#define CP_HDZ27_IQ66_ASM_FN(NAME, INC_BYTES)                                  \
 __attribute__((noinline, naked))                                               \
 static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
                  uint8_t *dst __attribute__((unused)),                         \
@@ -143,16 +232,17 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
                  const uint32_t (*taps)[2] __attribute__((unused)))            \
 {                                                                              \
     __asm__ volatile(                                                          \
-        "push    {r0, r4-r11, lr}\n\t"                                         \
-        "mov     lr, r2\n\t"                                                   \
+        "push    {r4-r11, lr}\n\t"                                             \
+        "ldr     r4, [r0, #24]\n\t"                                            \
+        "push    {r0, r2, r4}\n\t"                                             \
         "mov     r12, r0\n\t"                                                  \
         "ldmia   r12, {r0, r4, r5, r6, r7, r8}\n\t"                            \
-        "cmp     r1, lr\n\t"                                                   \
+        "cmp     r1, r2\n\t"                                                   \
         "bhs     9f\n\t"                                                       \
-        "1:\n\t"                                                               \
+        "1:\n\t" /* S0_even */                                                 \
         "pld     [r0, #128]\n\t"                                               \
         "add     r11, r3, r7\n\t"                                              \
-        "ldr     r2, [r0], #8\n\t"                                             \
+        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
         "ldrd    r9, r10, [r11]\n\t"                                           \
         "adds    r7, r7, #248\n\t"                                             \
         "cmp     r7, #1800\n\t"                                                \
@@ -162,18 +252,19 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pkhbt   r4, r5, r4\n\t"                                               \
         "smlad   r12, r8, r10, r12\n\t"                                        \
         "pkhbt   r6, r8, r6\n\t"                                               \
-        "ssat    r11, #4, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
         "pkhbt   r5, r2, r5\n\t"                                               \
-        "ssat    r12, #4, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
         "pkhtb   r8, r8, r2, asr #16\n\t"                                      \
-        "bfi     r12, r11, #4, #4\n\t"                                         \
-        "strb    r12, [r1], #1\n\t"                                            \
+        "ldr     r2, [sp, #8]\n\t"                                             \
+        "asr.w   r11, r11, r2\n\t"                                             \
+        "ssat    r11, #6, r11\n\t"                                             \
+        "asr.w   r12, r12, r2\n\t"                                             \
+        "ssat    r12, #6, r12\n\t"                                             \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "ubfx    lr, r11, #0, #12\n\t"                                         \
         "bge     2f\n\t"                                                       \
-        "cmp     r1, lr\n\t"                                                   \
-        "bhs     8f\n\t"                                                       \
-        "3:\n\t"                                                               \
+        "3:\n\t" /* S1_odd */                                                  \
         "add     r11, r3, r7\n\t"                                              \
-        "ldr     r2, [r0], #8\n\t"                                             \
+        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
         "ldrd    r9, r10, [r11]\n\t"                                           \
         "adds    r7, r7, #248\n\t"                                             \
         "cmp     r7, #1800\n\t"                                                \
@@ -183,72 +274,313 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pkhbt   r4, r4, r5\n\t"                                               \
         "smladx  r12, r8, r10, r12\n\t"                                        \
         "pkhbt   r6, r6, r8\n\t"                                               \
-        "ssat    r11, #4, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
         "pkhbt   r5, r5, r2, lsl #16\n\t"                                      \
-        "ssat    r12, #4, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
         "pkhbt   r8, r8, r2\n\t"                                               \
-        "bfi     r12, r11, #4, #4\n\t"                                         \
-        "strb    r12, [r1], #1\n\t"                                            \
+        "ldr     r2, [sp, #8]\n\t"                                             \
+        "asr.w   r11, r11, r2\n\t"                                             \
+        "ssat    r11, #6, r11\n\t"                                             \
+        "asr.w   r12, r12, r2\n\t"                                             \
+        "ssat    r12, #6, r12\n\t"                                             \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "orr     r11, lr, r11, lsl #12\n\t"                                    \
+        "str     r11, [r1], #3\n\t"                                            \
         "bge     4f\n\t"                                                       \
-        "cmp     r1, lr\n\t"                                                   \
+        "ldr     r2, [sp, #4]\n\t"                                             \
+        "cmp     r1, r2\n\t"                                                   \
         "blo     1b\n\t"                                                       \
         "9:\n\t"                                                               \
         "movs    r2, #0\n\t"                                                   \
         "b       7f\n\t"                                                       \
+        "5:\n\t" /* S0_odd */                                                  \
+        "add     r11, r3, r7\n\t"                                              \
+        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldrd    r9, r10, [r11]\n\t"                                           \
+        "adds    r7, r7, #248\n\t"                                             \
+        "cmp     r7, #1800\n\t"                                                \
+        "smuad   r11, r4, r9\n\t"                                              \
+        "smuad   r12, r6, r9\n\t"                                              \
+        "smlad   r11, r5, r10, r11\n\t"                                        \
+        "pkhbt   r4, r5, r4\n\t"                                               \
+        "smlad   r12, r8, r10, r12\n\t"                                        \
+        "pkhbt   r6, r8, r6\n\t"                                               \
+        "pkhbt   r5, r2, r5\n\t"                                               \
+        "pkhtb   r8, r8, r2, asr #16\n\t"                                      \
+        "ldr     r2, [sp, #8]\n\t"                                             \
+        "asr.w   r11, r11, r2\n\t"                                             \
+        "ssat    r11, #6, r11\n\t"                                             \
+        "asr.w   r12, r12, r2\n\t"                                             \
+        "ssat    r12, #6, r12\n\t"                                             \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "orr     r11, lr, r11, lsl #12\n\t"                                    \
+        "str     r11, [r1], #3\n\t"                                            \
+        "bge     20f\n\t"                                                      \
+        "ldr     r2, [sp, #4]\n\t"                                             \
+        "cmp     r1, r2\n\t"                                                   \
+        "bhs     8f\n\t"                                                       \
+        "6:\n\t" /* S1_even */                                                 \
+        "pld     [r0, #128]\n\t"                                               \
+        "add     r11, r3, r7\n\t"                                              \
+        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldrd    r9, r10, [r11]\n\t"                                           \
+        "adds    r7, r7, #248\n\t"                                             \
+        "cmp     r7, #1800\n\t"                                                \
+        "smuadx  r11, r4, r9\n\t"                                              \
+        "smuadx  r12, r6, r9\n\t"                                              \
+        "smladx  r11, r5, r10, r11\n\t"                                        \
+        "pkhbt   r4, r4, r5\n\t"                                               \
+        "smladx  r12, r8, r10, r12\n\t"                                        \
+        "pkhbt   r6, r6, r8\n\t"                                               \
+        "pkhbt   r5, r5, r2, lsl #16\n\t"                                      \
+        "pkhbt   r8, r8, r2\n\t"                                               \
+        "ldr     r2, [sp, #8]\n\t"                                             \
+        "asr.w   r11, r11, r2\n\t"                                             \
+        "ssat    r11, #6, r11\n\t"                                             \
+        "asr.w   r12, r12, r2\n\t"                                             \
+        "ssat    r12, #6, r12\n\t"                                             \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "ubfx    lr, r11, #0, #12\n\t"                                         \
+        "bge     40f\n\t"                                                      \
+        "b       5b\n\t"                                                       \
         "8:\n\t"                                                               \
         "movs    r2, #1\n\t"                                                   \
         "7:\n\t"                                                               \
         "ldr     r12, [sp, #0]\n\t"                                            \
         "stmia   r12, {r0, r4, r5, r6, r7, r8}\n\t"                            \
         "str     r2, [r12, #24]\n\t"                                           \
-        "add     sp, sp, #4\n\t"                                               \
+        "add     sp, sp, #12\n\t"                                              \
         "pop     {r4-r11, pc}\n\t"                                             \
-        "2:\n\t"                                                               \
+        "2:\n\t" /* wrap after S0_even -> advance to S0_odd */                 \
         "sub     r7, r7, #1800\n\t"                                            \
-        "ldr     r9, [r0], #8\n\t"                                             \
+        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
         "pkhbt   r4, r4, r5\n\t"                                               \
         "pkhbt   r5, r5, r9, lsl #16\n\t"                                      \
         "pkhbt   r6, r6, r8\n\t"                                               \
         "pkhbt   r8, r8, r9\n\t"                                               \
-        "cmp     r1, lr\n\t"                                                   \
+        "b       5b\n\t"                                                       \
+        "20:\n\t" /* wrap after S0_odd -> advance to S0_even or exit_s0 */     \
+        "sub     r7, r7, #1800\n\t"                                            \
+        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "pkhbt   r4, r4, r5\n\t"                                               \
+        "pkhbt   r5, r5, r9, lsl #16\n\t"                                      \
+        "pkhbt   r6, r6, r8\n\t"                                               \
+        "pkhbt   r8, r8, r9\n\t"                                               \
+        "ldr     r2, [sp, #4]\n\t"                                             \
+        "cmp     r1, r2\n\t"                                                   \
         "blo     1b\n\t"                                                       \
         "b       9b\n\t"                                                       \
-        "4:\n\t"                                                               \
+        "4:\n\t" /* wrap after S1_odd -> advance to S1_even or exit_s1 */      \
         "sub     r7, r7, #1800\n\t"                                            \
-        "ldr     r9, [r0], #8\n\t"                                             \
+        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
         "pkhbt   r4, r5, r4\n\t"                                               \
         "pkhbt   r5, r9, r5\n\t"                                               \
         "pkhbt   r6, r8, r6\n\t"                                               \
         "pkhtb   r8, r8, r9, asr #16\n\t"                                      \
-        "cmp     r1, lr\n\t"                                                   \
-        "blo     3b\n\t"                                                       \
+        "ldr     r2, [sp, #4]\n\t"                                             \
+        "cmp     r1, r2\n\t"                                                   \
+        "blo     6b\n\t"                                                       \
         "b       8b\n\t"                                                       \
+        "40:\n\t" /* wrap after S1_even -> advance to S1_odd */                \
+        "sub     r7, r7, #1800\n\t"                                            \
+        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "pkhbt   r4, r5, r4\n\t"                                               \
+        "pkhbt   r5, r9, r5\n\t"                                               \
+        "pkhbt   r6, r8, r6\n\t"                                               \
+        "pkhtb   r8, r8, r9, asr #16\n\t"                                      \
+        "b       3b\n\t"                                                       \
     );                                                                         \
 }
 
-CP_HDZ27_ASM_FN(cp_hdz27_asm_14, 14)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_15, 15)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_16, 16)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_17, 17)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_18, 18)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_19, 19)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_20, 20)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_21, 21)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_22, 22)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_23, 23)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_24, 24)
-CP_HDZ27_ASM_FN(cp_hdz27_asm_25, 25)
+CP_HDZ27_IQ66_ASM_FN(cp_hdz27_iq66_s8_asm, 8)
 #endif
 
-/* Resample `n_out` 27.00 MS/s IQ44 samples from stride-2 30.72 MS/s SHARERAM ring starting at `rd_bytes`,
- * using the supplied tap table (may reside in L1D-cached RAM).
- * Returns max(|I|, |Q|) scanned every 256th sample; writes updated ring byte offset to `*out_rd_bytes`. */
-static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
-                                         uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
-                                         uint8_t *dst, uint32_t *out_rd_bytes,
-                                         const uint32_t (*taps)[2])
+/* Immediate-shift 4-byte-stride IQ66 assembly loop for hot DTCM / L1D tiles:
+ * fused ssat #6, asr #SH (no variable shift load, no SHARERAM pld). */
+#define CP_HDZ27_IQ66_S4_SH_ASM(NAME, SH)                                      \
+__attribute__((noinline, naked))                                               \
+static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
+                 uint8_t *dst __attribute__((unused)),                         \
+                 uint8_t *end __attribute__((unused)),                         \
+                 const uint32_t (*taps)[2] __attribute__((unused)))            \
+{                                                                              \
+    __asm__ volatile(                                                          \
+        "push    {r4-r11, lr}\n\t"                                             \
+        "push    {r0, r2}\n\t"                                                 \
+        "mov     r12, r0\n\t"                                                  \
+        "ldmia   r12, {r0, r4, r5, r6, r7, r8}\n\t"                            \
+        "cmp     r1, r2\n\t"                                                   \
+        "bhs     9f\n\t"                                                       \
+        "1:\n\t" /* S0_even */                                                 \
+        "add     r11, r3, r7\n\t"                                              \
+        "ldr     r2, [r0], #4\n\t"                                             \
+        "ldrd    r9, r10, [r11]\n\t"                                           \
+        "adds    r7, r7, #248\n\t"                                             \
+        "cmp     r7, #1800\n\t"                                                \
+        "smuad   r11, r4, r9\n\t"                                              \
+        "smuad   r12, r6, r9\n\t"                                              \
+        "smlad   r11, r5, r10, r11\n\t"                                        \
+        "pkhbt   r4, r5, r4\n\t"                                               \
+        "smlad   r12, r8, r10, r12\n\t"                                        \
+        "pkhbt   r6, r8, r6\n\t"                                               \
+        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhbt   r5, r2, r5\n\t"                                               \
+        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhtb   r8, r8, r2, asr #16\n\t"                                      \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "ubfx    lr, r11, #0, #12\n\t"                                         \
+        "bge     2f\n\t"                                                       \
+        "3:\n\t" /* S1_odd */                                                  \
+        "add     r11, r3, r7\n\t"                                              \
+        "ldr     r2, [r0], #4\n\t"                                             \
+        "ldrd    r9, r10, [r11]\n\t"                                           \
+        "adds    r7, r7, #248\n\t"                                             \
+        "cmp     r7, #1800\n\t"                                                \
+        "smuadx  r11, r4, r9\n\t"                                              \
+        "smuadx  r12, r6, r9\n\t"                                              \
+        "smladx  r11, r5, r10, r11\n\t"                                        \
+        "pkhbt   r4, r4, r5\n\t"                                               \
+        "smladx  r12, r8, r10, r12\n\t"                                        \
+        "pkhbt   r6, r6, r8\n\t"                                               \
+        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhbt   r5, r5, r2, lsl #16\n\t"                                      \
+        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhbt   r8, r8, r2\n\t"                                               \
+        "ldr     r2, [sp, #4]\n\t"                                             \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "orr     r11, lr, r11, lsl #12\n\t"                                    \
+        "str     r11, [r1], #3\n\t"                                            \
+        "bge     4f\n\t"                                                       \
+        "cmp     r1, r2\n\t"                                                   \
+        "blo     1b\n\t"                                                       \
+        "9:\n\t"                                                               \
+        "movs    r2, #0\n\t"                                                   \
+        "b       7f\n\t"                                                       \
+        "5:\n\t" /* S0_odd */                                                  \
+        "add     r11, r3, r7\n\t"                                              \
+        "ldr     r2, [r0], #4\n\t"                                             \
+        "ldrd    r9, r10, [r11]\n\t"                                           \
+        "adds    r7, r7, #248\n\t"                                             \
+        "cmp     r7, #1800\n\t"                                                \
+        "smuad   r11, r4, r9\n\t"                                              \
+        "smuad   r12, r6, r9\n\t"                                              \
+        "smlad   r11, r5, r10, r11\n\t"                                        \
+        "pkhbt   r4, r5, r4\n\t"                                               \
+        "smlad   r12, r8, r10, r12\n\t"                                        \
+        "pkhbt   r6, r8, r6\n\t"                                               \
+        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhbt   r5, r2, r5\n\t"                                               \
+        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhtb   r8, r8, r2, asr #16\n\t"                                      \
+        "ldr     r2, [sp, #4]\n\t"                                             \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "orr     r11, lr, r11, lsl #12\n\t"                                    \
+        "str     r11, [r1], #3\n\t"                                            \
+        "bge     20f\n\t"                                                      \
+        "cmp     r1, r2\n\t"                                                   \
+        "bhs     8f\n\t"                                                       \
+        "6:\n\t" /* S1_even */                                                 \
+        "add     r11, r3, r7\n\t"                                              \
+        "ldr     r2, [r0], #4\n\t"                                             \
+        "ldrd    r9, r10, [r11]\n\t"                                           \
+        "adds    r7, r7, #248\n\t"                                             \
+        "cmp     r7, #1800\n\t"                                                \
+        "smuadx  r11, r4, r9\n\t"                                              \
+        "smuadx  r12, r6, r9\n\t"                                              \
+        "smladx  r11, r5, r10, r11\n\t"                                        \
+        "pkhbt   r4, r4, r5\n\t"                                               \
+        "smladx  r12, r8, r10, r12\n\t"                                        \
+        "pkhbt   r6, r6, r8\n\t"                                               \
+        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhbt   r5, r5, r2, lsl #16\n\t"                                      \
+        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "pkhbt   r8, r8, r2\n\t"                                               \
+        "bfi     r11, r12, #6, #6\n\t"                                         \
+        "ubfx    lr, r11, #0, #12\n\t"                                         \
+        "bge     40f\n\t"                                                      \
+        "b       5b\n\t"                                                       \
+        "8:\n\t"                                                               \
+        "movs    r2, #1\n\t"                                                   \
+        "7:\n\t"                                                               \
+        "ldr     r12, [sp, #0]\n\t"                                            \
+        "stmia   r12, {r0, r4, r5, r6, r7, r8}\n\t"                            \
+        "str     r2, [r12, #24]\n\t"                                           \
+        "add     sp, sp, #8\n\t"                                               \
+        "pop     {r4-r11, pc}\n\t"                                             \
+        "2:\n\t" /* wrap after S0_even -> advance to S0_odd */                 \
+        "sub     r7, r7, #1800\n\t"                                            \
+        "ldr     r9, [r0], #4\n\t"                                             \
+        "pkhbt   r4, r4, r5\n\t"                                               \
+        "pkhbt   r5, r5, r9, lsl #16\n\t"                                      \
+        "pkhbt   r6, r6, r8\n\t"                                               \
+        "pkhbt   r8, r8, r9\n\t"                                               \
+        "b       5b\n\t"                                                       \
+        "20:\n\t" /* wrap after S0_odd -> advance to S0_even or exit_s0 */     \
+        "sub     r7, r7, #1800\n\t"                                            \
+        "ldr     r9, [r0], #4\n\t"                                             \
+        "pkhbt   r4, r4, r5\n\t"                                               \
+        "pkhbt   r5, r5, r9, lsl #16\n\t"                                      \
+        "pkhbt   r6, r6, r8\n\t"                                               \
+        "pkhbt   r8, r8, r9\n\t"                                               \
+        "cmp     r1, r2\n\t"                                                   \
+        "blo     1b\n\t"                                                       \
+        "b       9b\n\t"                                                       \
+        "4:\n\t" /* wrap after S1_odd -> advance to S1_even or exit_s1 */      \
+        "sub     r7, r7, #1800\n\t"                                            \
+        "ldr     r9, [r0], #4\n\t"                                             \
+        "pkhbt   r4, r5, r4\n\t"                                               \
+        "pkhbt   r5, r9, r5\n\t"                                               \
+        "pkhbt   r6, r8, r6\n\t"                                               \
+        "pkhtb   r8, r8, r9, asr #16\n\t"                                      \
+        "cmp     r1, r2\n\t"                                                   \
+        "blo     6b\n\t"                                                       \
+        "b       8b\n\t"                                                       \
+        "40:\n\t" /* wrap after S1_even -> advance to S1_odd */                \
+        "sub     r7, r7, #1800\n\t"                                            \
+        "ldr     r9, [r0], #4\n\t"                                             \
+        "pkhbt   r4, r5, r4\n\t"                                               \
+        "pkhbt   r5, r9, r5\n\t"                                               \
+        "pkhbt   r6, r8, r6\n\t"                                               \
+        "pkhtb   r8, r8, r9, asr #16\n\t"                                      \
+        "b       3b\n\t"                                                       \
+    );                                                                         \
+}
+
+CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh20_asm, 20)
+CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh21_asm, 21)
+CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh22_asm, 22)
+CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh23_asm, 23)
+CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh24_asm, 24)
+
+__attribute__((noinline, naked))
+static void cp_copy16_asm(const uint32_t *src __attribute__((unused)),
+                          uint32_t *dst __attribute__((unused)),
+                          uint32_t n_bytes __attribute__((unused)))
 {
-    if (shift > IQP_SHIFT_MAX_IQ44) shift = IQP_SHIFT_MAX_IQ44;
+    __asm__ volatile(
+        "push    {r4, r5}\n\t"
+        "add     r2, r0, r2\n\t"
+        "1:\n\t"
+        "ldmia   r0!, {r3, r4, r5, r12}\n\t"
+        "stmia   r1!, {r3, r4, r5, r12}\n\t"
+        "cmp     r0, r2\n\t"
+        "blo     1b\n\t"
+        "pop     {r4, r5}\n\t"
+        "bx      lr\n\t"
+    );
+}
+#endif
+
+#ifdef CP_HDZ27_NEED_S8
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+static inline CP_HDZ27_OPT_SIZE uint32_t cp_hdz27_run_iq66_taps(
+#else
+static inline uint32_t cp_hdz27_run_iq66_taps(
+#endif
+                                               cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+                                               uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
+                                               uint8_t *dst, uint32_t *out_rd_bytes,
+                                               const uint32_t (*taps)[2])
+{
+    if (shift > IQP_SHIFT_MAX_IQ66) shift = IQP_SHIFT_MAX_IQ66;
     const uint32_t sh = 14u + shift;
     uint32_t off = rd_bytes;
     uint32_t w0, w1, w2;
@@ -267,9 +599,10 @@ static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_ba
     while (k < n_out) {
 #if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
         const uint32_t rem_in = (ring_len_bytes - off) >> 3;
-        if (rem_in >= 8u && shift <= 11u) {
+        if (rem_in >= 8u && (k & 1u) == 0u) {
             uint32_t m = ((rem_in - 4u) * 225u) >> 8;
             if (m > n_out - k) m = n_out - k;
+            m &= ~1u;
             if (m >= 2u) {
                 const uint32_t w3 = ring_base[off >> 2];
                 cp_hdz27_ctx_t ctx = {
@@ -279,25 +612,11 @@ static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_ba
                     (w0 >> 16) | (w1 & 0xffff0000u),
                     ph * 8u,
                     (w2 >> 16) | (w3 & 0xffff0000u),
-                    0u
+                    sh
                 };
-                uint8_t *const d0 = dst + k;
-                uint8_t *const d1 = d0 + m;
-                switch (shift) {
-                    case 0u:  cp_hdz27_asm_14(&ctx, d0, d1, taps); break;
-                    case 1u:  cp_hdz27_asm_15(&ctx, d0, d1, taps); break;
-                    case 2u:  cp_hdz27_asm_16(&ctx, d0, d1, taps); break;
-                    case 3u:  cp_hdz27_asm_17(&ctx, d0, d1, taps); break;
-                    case 4u:  cp_hdz27_asm_18(&ctx, d0, d1, taps); break;
-                    case 5u:  cp_hdz27_asm_19(&ctx, d0, d1, taps); break;
-                    case 6u:  cp_hdz27_asm_20(&ctx, d0, d1, taps); break;
-                    case 7u:  cp_hdz27_asm_21(&ctx, d0, d1, taps); break;
-                    case 8u:  cp_hdz27_asm_22(&ctx, d0, d1, taps); break;
-                    case 9u:  cp_hdz27_asm_23(&ctx, d0, d1, taps); break;
-                    case 10u: cp_hdz27_asm_24(&ctx, d0, d1, taps); break;
-                    case 11u: cp_hdz27_asm_25(&ctx, d0, d1, taps); break;
-                    default:  break;
-                }
+                uint8_t *const d0 = dst + (k >> 1) * 3u;
+                uint8_t *const d1 = d0 + (m >> 1) * 3u;
+                cp_hdz27_iq66_s8_asm(&ctx, d0, d1, taps);
                 off = (uint32_t)((const uint8_t *)ctx.rp - (const uint8_t *)ring_base) - 8u;
                 if (off >= ring_len_bytes) off = 0u;
                 if (ctx.state == 0u) {
@@ -318,6 +637,348 @@ static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_ba
         const uint32_t w3 = ring_base[off >> 2];
         off += 8u; if (off >= ring_len_bytes) off = 0u;
         const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
+        const uint32_t s0 = cp_hdz27_sample_iq66(w0, w1, w2, w3, t01, t23, sh);
+        ph += 31u;
+        if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3; }
+        else { ph -= 225u; w0 = w2; w1 = w3; w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u; }
+
+        uint32_t s1 = 0u;
+        if (k + 1u < n_out) {
+            const uint32_t w3b = ring_base[off >> 2];
+            off += 8u; if (off >= ring_len_bytes) off = 0u;
+            const uint32_t t01b = taps[ph][0], t23b = taps[ph][1];
+            s1 = cp_hdz27_sample_iq66(w0, w1, w2, w3b, t01b, t23b, sh);
+            ph += 31u;
+            if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3b; }
+            else { ph -= 225u; w0 = w2; w1 = w3b; w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u; }
+            k += 2u;
+        } else {
+            k += 1u;
+        }
+        uint8_t *const p3 = dst + ((k - 1u) >> 1) * 3u;
+        const uint32_t v = s0 | (s1 << 12);
+        p3[0] = (uint8_t)(v & 0xffu);
+        p3[1] = (uint8_t)((v >> 8) & 0xffu);
+        p3[2] = (uint8_t)((v >> 16) & 0xffu);
+    }
+
+    uint32_t off_pk = rd_bytes;
+    for (uint32_t i = 0u; i < n_out; i += 128u) {
+        const uint32_t w = ring_base[off_pk >> 2];
+        IQP_PEAK_UPDATE(pk, w);
+        off_pk += 1024u;
+        while (off_pk >= ring_len_bytes) off_pk -= ring_len_bytes;
+    }
+
+    st->ph = ph;
+    st->h0 = w0; st->h1 = w1; st->h2 = w2;
+    *out_rd_bytes = off;
+    return pk;
+}
+
+static inline uint32_t cp_hdz27_run_iq66(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+                                          uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
+                                          uint8_t *dst, uint32_t *out_rd_bytes)
+{
+    return cp_hdz27_run_iq66_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
+                                  g_hdz27_taps);
+}
+#endif /* CP_HDZ27_NEED_S8 */
+
+/* Linear 4-byte-stride [Q:i16|I:i16] -> IQ66 27.00 MS/s resampler (for hot MRC4 tiles). */
+static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t *src_linear,
+                                                  uint32_t n_out, uint32_t shift,
+                                                  uint8_t *dst, const uint32_t (*taps)[2])
+{
+    if (shift > IQP_SHIFT_MAX_IQ66) shift = IQP_SHIFT_MAX_IQ66;
+    uint32_t sh = 14u + shift;
+    uint32_t off = 0u;
+    uint32_t w0, w1, w2;
+    if (!st->have_hist) {
+        w0 = src_linear[off++];
+        w1 = src_linear[off++];
+        w2 = src_linear[off++];
+        st->have_hist = 1u;
+    } else {
+        w0 = st->h0; w1 = st->h1; w2 = st->h2;
+    }
+
+    uint32_t ph = st->ph;
+
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+    if (n_out >= 2u) {
+        if (sh < 20u) sh = 20u;
+        else if (sh > 24u) sh = 24u;
+        const uint32_t m = n_out & ~1u;
+        const uint32_t w3 = src_linear[off];
+        cp_hdz27_ctx_t ctx = {
+            src_linear + off + 1u,
+            (w0 & 0xffffu) | ((w1 & 0xffffu) << 16),
+            (w2 & 0xffffu) | ((w3 & 0xffffu) << 16),
+            (w0 >> 16) | (w1 & 0xffff0000u),
+            ph * 8u,
+            (w2 >> 16) | (w3 & 0xffff0000u),
+            sh
+        };
+        uint8_t *const d0 = dst;
+        uint8_t *const d1 = d0 + (m >> 1) * 3u;
+        switch (sh) {
+        case 20u: cp_hdz27_iq66_s4_sh20_asm(&ctx, d0, d1, taps); break;
+        case 21u: cp_hdz27_iq66_s4_sh21_asm(&ctx, d0, d1, taps); break;
+        case 22u: cp_hdz27_iq66_s4_sh22_asm(&ctx, d0, d1, taps); break;
+        case 23u: cp_hdz27_iq66_s4_sh23_asm(&ctx, d0, d1, taps); break;
+        default:  cp_hdz27_iq66_s4_sh24_asm(&ctx, d0, d1, taps); break;
+        }
+        if (ctx.state == 0u) {
+            w0 = (ctx.i01 & 0xffffu) | ((ctx.q01 & 0xffffu) << 16);
+            w1 = (ctx.i01 >> 16) | (ctx.q01 & 0xffff0000u);
+            w2 = (ctx.i23 & 0xffffu) | ((ctx.q23 & 0xffffu) << 16);
+        } else {
+            w0 = (ctx.i01 >> 16) | (ctx.q01 & 0xffff0000u);
+            w1 = (ctx.i01 & 0xffffu) | ((ctx.q01 & 0xffffu) << 16);
+            w2 = (ctx.i23 >> 16) | (ctx.q23 & 0xffff0000u);
+        }
+        ph = ctx.ph_bytes >> 3;
+    }
+#else
+    uint32_t k = 0u;
+    while (k < n_out) {
+        const uint32_t w3 = src_linear[off++];
+        const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
+        const uint32_t s0 = cp_hdz27_sample_iq66(w0, w1, w2, w3, t01, t23, sh);
+        ph += 31u;
+        if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3; }
+        else { ph -= 225u; w0 = w2; w1 = w3; w2 = src_linear[off++]; }
+
+        uint32_t s1 = 0u;
+        if (k + 1u < n_out) {
+            const uint32_t w3b = src_linear[off++];
+            const uint32_t t01b = taps[ph][0], t23b = taps[ph][1];
+            s1 = cp_hdz27_sample_iq66(w0, w1, w2, w3b, t01b, t23b, sh);
+            ph += 31u;
+            if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3b; }
+            else { ph -= 225u; w0 = w2; w1 = w3b; w2 = src_linear[off++]; }
+            k += 2u;
+        } else {
+            k += 1u;
+        }
+        uint8_t *const p3 = dst + ((k - 1u) >> 1) * 3u;
+        const uint32_t v = s0 | (s1 << 12);
+        p3[0] = (uint8_t)(v & 0xffu);
+        p3[1] = (uint8_t)((v >> 8) & 0xffu);
+        p3[2] = (uint8_t)((v >> 16) & 0xffu);
+    }
+#endif
+
+    st->ph = ph;
+    st->h0 = w0; st->h1 = w1; st->h2 = w2;
+    return 0u;
+}
+
+static inline uint32_t cp_hdz27_run_iq66_s4(cp_hdz27_t *st, const uint32_t *src_linear,
+                                             uint32_t n_out, uint32_t shift, uint8_t *dst)
+{
+    return cp_hdz27_run_iq66_s4_taps(st, src_linear, n_out, shift, dst, g_hdz27_taps);
+}
+
+#ifdef TG_HDZERO_AP_MRC4_H
+/* Tiled 4-antenna MRC4 + 27 MS/s IQ66 resampler shared identically by AP and CP.
+ * Processes <=256 output samples (<=296 input samples) per tile in DTCM/L1D-hot SRAM
+ * so no intermediate LK SRAM buffer is ever touched. Returns 12-bit peak (pk >> 4). */
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+static inline CP_HDZ27_OPT_SIZE uint32_t cp_hdz27_mrc4_iq66_tiled(
+#else
+static inline uint32_t cp_hdz27_mrc4_iq66_tiled(
+#endif
+    const uint32_t *w, const uint32_t *ring_base, uint32_t ring_len,
+    uint32_t rd_bytes, uint32_t ph0, uint32_t n_out, uint32_t shift_s4,
+    uint8_t *dst, uint32_t *tile, uint32_t *out_tile)
+{
+    cp_hdz27_t st;
+    st.ph        = ph0;
+    st.have_hist = 0u;
+    st.h0 = st.h1 = st.h2 = 0u;
+
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+    typedef void (*cp_s4_fn_t)(cp_hdz27_ctx_t *, uint8_t *, uint8_t *, const uint32_t (*)[2]);
+    static const cp_s4_fn_t s4_fns[5] = {
+        cp_hdz27_iq66_s4_sh20_asm,
+        cp_hdz27_iq66_s4_sh21_asm,
+        cp_hdz27_iq66_s4_sh22_asm,
+        cp_hdz27_iq66_s4_sh23_asm,
+        cp_hdz27_iq66_s4_sh24_asm
+    };
+    uint32_t sh = 14u + (shift_s4 > IQP_SHIFT_MAX_IQ66 ? IQP_SHIFT_MAX_IQ66 : shift_s4);
+    if (sh < 20u) sh = 20u;
+    else if (sh > 24u) sh = 24u;
+    const cp_s4_fn_t s4_fn = s4_fns[sh - 20u];
+#endif
+
+    uint32_t off = rd_bytes;
+    uint32_t rem = n_out;
+    uint32_t pk  = 0u;
+
+    while (rem > 0u) {
+        const uint32_t m    = (rem > 256u) ? 256u : rem;
+        const uint32_t adv  = m + (st.ph + 31u * m) / 225u;
+        const uint32_t hist = st.have_hist ? 0u : 3u;
+        const uint32_t need = hist + adv + 1u;
+
+        ap_mrc4_combine_span_ring(w, ring_base, ring_len, off, need, tile);
+        {
+            const uint32_t x = tile[hist];
+            IQP_PEAK_UPDATE(pk, x);
+        }
+        const uint32_t out_bytes = (m >> 1) * 3u;
+
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+        uint32_t w0, w1, w2, soff = 0u;
+        if (!st.have_hist) {
+            w0 = tile[0]; w1 = tile[1]; w2 = tile[2];
+            soff = 3u;
+            st.have_hist = 1u;
+        } else {
+            w0 = st.h0; w1 = st.h1; w2 = st.h2;
+        }
+        const uint32_t w3 = tile[soff];
+        cp_hdz27_ctx_t ctx = {
+            tile + soff + 1u,
+            (w0 & 0xffffu) | ((w1 & 0xffffu) << 16),
+            (w2 & 0xffffu) | ((w3 & 0xffffu) << 16),
+            (w0 >> 16) | (w1 & 0xffff0000u),
+            st.ph * 8u,
+            (w2 >> 16) | (w3 & 0xffff0000u),
+            sh
+        };
+        uint8_t *const od0 = out_tile ? (uint8_t *)out_tile : dst;
+        s4_fn(&ctx, od0, od0 + out_bytes, g_hdz27_taps);
+        if (ctx.state == 0u) {
+            st.h0 = (ctx.i01 & 0xffffu) | ((ctx.q01 & 0xffffu) << 16);
+            st.h1 = (ctx.i01 >> 16) | (ctx.q01 & 0xffff0000u);
+            st.h2 = (ctx.i23 & 0xffffu) | ((ctx.q23 & 0xffffu) << 16);
+        } else {
+            st.h0 = (ctx.i01 >> 16) | (ctx.q01 & 0xffff0000u);
+            st.h1 = (ctx.i01 & 0xffffu) | ((ctx.q01 & 0xffffu) << 16);
+            st.h2 = (ctx.i23 >> 16) | (ctx.q23 & 0xffff0000u);
+        }
+        st.ph = ctx.ph_bytes >> 3;
+
+        if (out_tile) {
+            if ((out_bytes & 15u) == 0u && ((uintptr_t)dst & 3u) == 0u) {
+                cp_copy16_asm(out_tile, (uint32_t *)(void *)dst, out_bytes);
+            } else {
+                const uint8_t *const s = (const uint8_t *)out_tile;
+                for (uint32_t i = 0u; i < out_bytes; i++) dst[i] = s[i];
+            }
+        }
+#else
+        uint8_t *const od0 = out_tile ? (uint8_t *)out_tile : dst;
+        (void)cp_hdz27_run_iq66_s4(&st, tile, m, shift_s4, od0);
+        if (out_tile) {
+            if ((out_bytes & 7u) == 0u && ((uintptr_t)dst & 3u) == 0u) {
+                uint32_t *const d = (uint32_t *)(void *)dst;
+                const uint32_t nw = out_bytes >> 2;
+                for (uint32_t i = 0u; i < nw; i += 2u) {
+                    d[i]      = out_tile[i];
+                    d[i + 1u] = out_tile[i + 1u];
+                }
+            } else {
+                const uint8_t *const s = (const uint8_t *)out_tile;
+                for (uint32_t i = 0u; i < out_bytes; i++) dst[i] = s[i];
+            }
+        }
+#endif
+
+        dst += out_bytes;
+        rem -= m;
+        off += (hist + adv) << 3;
+        while (off >= ring_len) off -= ring_len;
+    }
+    return pk >> 4;
+}
+#endif /* TG_HDZERO_AP_MRC4_H */
+
+/* Host IQ88 C reference */
+static inline uint32_t cp_hdz27_run_iq88_taps(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+                                               uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
+                                               uint8_t *dst, uint32_t *out_rd_bytes,
+                                               const uint32_t (*taps)[2])
+{
+    if (shift > IQP_SHIFT_MAX_IQ88) shift = IQP_SHIFT_MAX_IQ88;
+    const uint32_t sh = 14u + shift;
+    uint32_t off = rd_bytes;
+    uint32_t w0, w1, w2;
+    if (!st->have_hist) {
+        w0 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u;
+        w1 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u;
+        w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u;
+        st->have_hist = 1u;
+    } else {
+        w0 = st->h0; w1 = st->h1; w2 = st->h2;
+    }
+
+    uint32_t ph = st->ph;
+    uint32_t pk = 0u, k = 0u;
+    while (k < n_out) {
+        const uint32_t w3 = ring_base[off >> 2];
+        off += 8u; if (off >= ring_len_bytes) off = 0u;
+        const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
+        const uint16_t v = cp_hdz27_sample_iq88(w0, w1, w2, w3, t01, t23, sh);
+        dst[2u * k]      = (uint8_t)(v & 0xffu);
+        dst[2u * k + 1u] = (uint8_t)(v >> 8);
+        k++;
+        ph += 31u;
+        if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3; }
+        else { ph -= 225u; w0 = w2; w1 = w3; w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u; }
+    }
+
+    uint32_t off_pk = rd_bytes;
+    for (uint32_t i = 0u; i < n_out; i += 32u) {
+        const uint32_t w = ring_base[off_pk >> 2];
+        IQP_PEAK_UPDATE(pk, w);
+        off_pk += 256u;
+        while (off_pk >= ring_len_bytes) off_pk -= ring_len_bytes;
+    }
+
+    st->ph = ph;
+    st->h0 = w0; st->h1 = w1; st->h2 = w2;
+    *out_rd_bytes = off;
+    return pk;
+}
+
+static inline uint32_t cp_hdz27_run_iq88(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+                                          uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
+                                          uint8_t *dst, uint32_t *out_rd_bytes)
+{
+    return cp_hdz27_run_iq88_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
+                                  g_hdz27_taps);
+}
+
+/* Host reference / legacy IQ44 27.00 MS/s CP resampler */
+static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+                                         uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
+                                         uint8_t *dst, uint32_t *out_rd_bytes,
+                                         const uint32_t (*taps)[2])
+{
+    if (shift > IQP_SHIFT_MAX_IQ44) shift = IQP_SHIFT_MAX_IQ44;
+    const uint32_t sh = 14u + shift;
+    uint32_t off = rd_bytes;
+    uint32_t w0, w1, w2;
+    if (!st->have_hist) {
+        w0 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u;
+        w1 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u;
+        w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u;
+        st->have_hist = 1u;
+    } else {
+        w0 = st->h0; w1 = st->h1; w2 = st->h2;
+    }
+
+    uint32_t ph = st->ph;
+    uint32_t pk = 0u, k = 0u;
+    while (k < n_out) {
+        const uint32_t w3 = ring_base[off >> 2];
+        off += 8u; if (off >= ring_len_bytes) off = 0u;
+        const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
         dst[k++] = (uint8_t)cp_hdz27_sample(w0, w1, w2, w3, t01, t23, sh);
         ph += 31u;
         if (ph < 225u) {
@@ -331,10 +992,10 @@ static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_ba
     }
 
     uint32_t off_pk = rd_bytes;
-    for (uint32_t i = 0u; i < n_out; i += 256u) {
+    for (uint32_t i = 0u; i < n_out; i += 32u) {
         const uint32_t w = ring_base[off_pk >> 2];
         IQP_PEAK_UPDATE(pk, w);
-        off_pk += 2048u;
+        off_pk += 256u;
         while (off_pk >= ring_len_bytes) off_pk -= ring_len_bytes;
     }
 

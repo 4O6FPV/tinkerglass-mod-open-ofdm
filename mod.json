@@ -17,15 +17,17 @@
   "maturity": "alpha",
   "capabilities": [
     "restarts the goggles' O4 radio with a receive-only Cortex-M7 hook in RAM while HDZero is active, and restores DJI's stock firmware on exit",
-    "streams 20.48 MS/s 4+4-bit I/Q samples from the 20 MHz Sparrow2 receiver over USB and decodes HDZero OFDM video in real time on the goggles' CPU",
-    "decodes HDZero Narrowband (540p60, 17 MS/s) natively and supports all HDZero modes (720p60, 540p90, 1080p30) in replay/wideband mode",
-    "decodes the HDZero data link and Betaflight MSP DisplayPort OSD",
+    "streams 27.00 MS/s IQ66 (Sparrow2 CP offload) or 20.48 MS/s IQ44 samples over USB and decodes HDZero OFDM video in real time on the goggles' CPU",
+    "supports quad-antenna OFDM switched diversity (monitors all 4 receivers on Sparrow2 with hysteresis)",
+    "decodes HDZero 720p60, 540p60, 540p90, and 1080p30 video with live MSP DisplayPort OSD",
+    "shows a configurable reception HUD (top-center strip by default) of active antenna, channel, signal level, mode, link bars, and goggles battery via core.display's overlay card",
+    "hides O4 link clutter and connection messages, keeps the goggles awake, and caches O4 background-clip polls while HDZero runs",
     "renders decoded NV12 video frames directly to the goggles' VIDEO0 display plane",
     "adds an HDZero FPV channel selector to the tinkerglass console's Apps and a status row on Home"
   ],
   "assets": ["assets/icon.rgba"],
   "build": {
-    "preload": { "src": ["entry.c"] },
+    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c"] },
     "bins": {
       "channels": { "src": ["channels.c"], "use": ["ui"] },
       "hdzero_view": {
@@ -65,6 +67,38 @@
       "unit": " dB",
       "live": true,
       "help": "Receiver gain in dB (0 = automatic/low, 12 = typical bench, up to 35 dB for weak signals)."
+    },
+    "diversity": {
+      "type": "enum",
+      "label": "Antennas",
+      "default": "Quad (4 antennas)",
+      "options": ["Quad (4 antennas)", "Single (strongest)"],
+      "live": true,
+      "help": "Quad monitors all four antennas and switches with OFDM-safe hysteresis when another antenna is stronger; Single locks onto the strongest antenna at tune time."
+    },
+    "hud_side": {
+      "type": "enum",
+      "label": "Reception HUD",
+      "default": "Center",
+      "options": ["Center", "Right", "Left", "Off"],
+      "live": true,
+      "help": "Active antenna, channel, signal level, mode, and goggles battery. Center draws a slim single-row strip at the top or bottom edge (top center by default); hides under DJI menus."
+    },
+    "hud_vpos": {
+      "type": "enum",
+      "label": "HUD position",
+      "default": "Top",
+      "options": ["Top", "Middle", "Bottom"],
+      "live": true,
+      "help": "Top, Middle or Bottom when on the Left or Right side; with Center, Bottom moves the strip to the bottom edge."
+    },
+    "hud_size": {
+      "type": "enum",
+      "label": "HUD size",
+      "default": "Medium",
+      "options": ["Small", "Medium", "Large", "Extra large"],
+      "live": true,
+      "help": "The reception HUD's size."
     }
   },
   "menu": [

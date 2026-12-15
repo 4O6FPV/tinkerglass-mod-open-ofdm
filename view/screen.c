@@ -132,8 +132,9 @@ static int lease_take(void) {
         if (fstat(fd, &a) || stat(g_lease_path, &b) || a.st_ino != b.st_ino || a.st_dev != b.st_dev) { close(fd); continue; }
         char line[64];
         memset(line, ' ', sizeof line);
-        /* Full-screen video plane: hide DJI's UI completely while hdzero_view runs */
-        int n = snprintf(line, sizeof line, "%d alpha=0", (int)getpid());
+        /* Overlay mode: keep GUI plane transparent except active popups/overlay HUD, and claim BACK/UP/DOWN */
+        int n = snprintf(line, sizeof line, "%d alpha=255 keys=%d,%d,%d",
+                         (int)getpid(), TG_KEY_BACK_CODE, TG_KEY_UP_CODE, TG_KEY_DOWN_CODE);
         line[n] = ' '; line[sizeof line - 1] = '\n';
         if (ftruncate(fd, 0) < 0 || pwrite(fd, line, sizeof line, 0) < 0) { close(fd); return -1; }
         for (int i = 0; i < 50; i++) {
@@ -237,21 +238,23 @@ static void timing_open(void) {
     uint32_t w[64] = { 0 };
     S.h = S.v = 0;
     S.mode = H.mode_get(S.disp, w) || w[0] == MODE_OWN ? MODE_PANEL : w[0];
+    if (w[0] == MODE_OWN) {
+        fprintf(stderr, "screen: resetting panel from MODE_OWN to 100 Hz: %d\n", mode_set(MODE_PANEL));
+        usleep(200000);
+        return;
+    }
     memset(w, 0, sizeof w);
     if (H.timing_get(S.disp, w)) return;
     if (!w[T_H]) {
         fprintf(stderr, "screen: the panel stands still: started again, %d\n", mode_set(MODE_PANEL));
         usleep(200000);
-        if (H.timing_get(S.disp, w)) return;
-    }
-    if (w[0] != NTSC[0] || w[1] != NTSC[1] || w[6] != NTSC[6]) {
-        fprintf(stderr, "screen: unknown timing: %u kHz, %u of %u, %u of %u\n", w[0], w[1], w[T_H], w[6], w[T_V]);
         return;
     }
-    /* near 59.94 Hz: DJI's, or ours from a run that was killed; 50 Hz with our blanking: ours. Else 100 Hz, the panel's own */
-    const double hz = NTSC[0] * 1e3 / ((double)w[T_H] * w[T_V]);
-    if ((fabs(hz - 59.94) < 0.6 || fabs(hz - 50) < 0.5) && w[T_VSYNC] + 16 == w[T_V]) { S.h = (int)w[T_H]; S.v = (int)w[T_V]; return; }
-    timing_set((int)NTSC[T_H], (int)NTSC[T_V]);
+    /* Keep the OLED panel at its native 100 Hz (10 ms vsync instead of 16.7 ms NTSC) for lower display latency. */
+    if (w[0] == NTSC[0] && w[1] == NTSC[1] && w[6] == NTSC[6]) {
+        const double hz = NTSC[0] * 1e3 / ((double)w[T_H] * w[T_V]);
+        if (hz < 95.0) (void)mode_set(MODE_PANEL);
+    }
 }
 
 int screen_timing(int *h, int *v) { *h = S.h; *v = S.v; return S.h ? 0 : -1; }

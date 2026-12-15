@@ -178,7 +178,9 @@ static void draw(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH]) {
     const int ty = (BAR_H - tg_ui_line_height(ui, TG_FONT_BODY)) / 2;
     snprintf(s, sizeof s, "RF: HDZero %s", hdz_ch_label(v->saved_freq));
     tg_ui_text(ui, TG_FONT_BODY, 420, ty, s, C_WHITE);
-    snprintf(s, sizeof s, "Mode: %s", strcmp(v->band, "wide") == 0 ? "Wide 27M" : "540p60 Narrow");
+    snprintf(s, sizeof s, "Mode: %s",
+             strcmp(v->band, "wide") == 0 ? "Wide 27M" :
+             strcmp(v->band, "narrow") == 0 ? "540p60 Narrow" : "Auto");
     tg_ui_text(ui, TG_FONT_BODY, 860, ty, s, C_WHITE);
     snprintf(s, sizeof s, "Gain: %d dB", v->gain);
     tg_ui_text(ui, TG_FONT_BODY, 1340, ty, s, C_WHITE);
@@ -279,7 +281,7 @@ static void do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *sca
     for (int i = 0; i < NUM_CH; i++)
         if (rows[i].hit) { found++; if (best < 0 || rows[i].dbm > rows[best].dbm) best = i; }
     if (!got) snprintf(v->status, sizeof v->status, "Scan stopped");
-    else if (!found) snprintf(v->status, sizeof v->status, "Scanning done: no HDZero (VTX on 540p60 narrow?)");
+    else if (!found) snprintf(v->status, sizeof v->status, "Scanning done: no HDZero signal found");
     else snprintf(v->status, sizeof v->status, "Scanning done: %d HDZero found", found);
     if (best >= 0) grid_to_channel(v, best);
 }

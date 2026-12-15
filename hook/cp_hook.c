@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "cp_offload.h"
+#include "ap_mrc4.h"
+#define CP_HDZ27_NEED_S8
 #include "cp_hdz27.h"
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
@@ -23,9 +25,10 @@
 #define DWT_LAR       0xe0001fb0u
 
 static cp_hdz27_t g_hdz27 __attribute__((aligned(32)));
+static uint32_t   g_cp_tile[304] __attribute__((aligned(32)));
 
 /* Clean+invalidate entire 8 KiB L1D (64 sets x 4 ways = 256 ops) */
-static __attribute__((noinline, minsize)) void cp_dcache_flush_all(void)
+static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_dcache_flush_all(void)
 {
     __asm__ volatile("dsb sy" ::: "memory");
     for (uint32_t w = 0u; w < 4u; w++)
@@ -34,7 +37,7 @@ static __attribute__((noinline, minsize)) void cp_dcache_flush_all(void)
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 }
 
-static __attribute__((noinline, minsize)) void cp_mpu_r10_set(int enable)
+static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_mpu_r10_set(int enable)
 {
     REG32(MPU_RNR) = 10u;
     if (enable) {
@@ -46,7 +49,7 @@ static __attribute__((noinline, minsize)) void cp_mpu_r10_set(int enable)
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 }
 
-static __attribute__((noinline, minsize)) void cp_init_mpu_dwt(void)
+static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_init_mpu_dwt(void)
 {
     cp_dcache_flush_all();
     cp_mpu_r10_set(0);
@@ -68,7 +71,7 @@ static __attribute__((noinline, minsize)) void cp_init_mpu_dwt(void)
     REG32(DWT_CTRL)      |= 1u;
 }
 
-__attribute__((section(".text.entry"), noreturn, used))
+__attribute__((section(".text.entry"), noreturn, used)) CP_HDZ27_OPT_SIZE
 void cp_hook_idle(void)
 {
     extern uint32_t __cp_bss_start, __cp_bss_end;
@@ -98,7 +101,7 @@ void cp_hook_idle(void)
                 const uint32_t op = c->op;
                 if (op == CP_OP_RESET) {
                     cp_hdz27_reset(&g_hdz27);
-                } else if (op == CP_OP_HDZ27_IQ44) {
+                } else if (op == CP_OP_HDZ27_IQ66) {
                     const uint32_t *ring_base = (const uint32_t *)(uintptr_t)c->ring_base;
                     uint8_t *dst              = (uint8_t *)(uintptr_t)c->dst_addr;
                     const uint32_t ring_len   = c->ring_len;
@@ -106,13 +109,34 @@ void cp_hook_idle(void)
                     if (ring_base && dst && ring_len > 0u && n_out > 0u) {
                         uint32_t out_rd = c->in_rd;
                         cp_mpu_r10_set(1);
-                        const uint32_t pk = cp_hdz27_run(&g_hdz27, ring_base, ring_len, c->in_rd, n_out,
-                                                         c->shift, dst, &out_rd);
+                        const uint32_t pk = cp_hdz27_run_iq66(&g_hdz27, ring_base, ring_len, c->in_rd, n_out,
+                                                              c->shift, dst, &out_rd);
                         cp_mpu_r10_set(0);
                         /* Clean dirty Write-Back dst lines to LK SRAM + invalidate R10 for next frame */
                         cp_dcache_flush_all();
                         c->out_peak = pk;
                         c->out_rd   = out_rd;
+                    }
+                } else if (op == CP_OP_HDZ27_MRC4_IQ66) {
+                    const uint32_t *const ring_base = (const uint32_t *)(uintptr_t)c->ring_base;
+                    uint8_t *const dst              = (uint8_t *)(uintptr_t)c->dst_addr;
+                    const uint32_t ring_len         = c->ring_len;
+                    const uint32_t n_out            = c->n_out;
+                    if (ring_base && dst && ring_len > 0u && n_out > 0u) {
+                        uint32_t w[6];
+                        for (uint32_t i = 0u; i < 6u; i++) w[i] = c->mrc_w[i];
+                        uint32_t touch = 0u;
+                        for (uint32_t i = 0u; i < 304u; i += 8u) touch ^= g_cp_tile[i];
+                        __asm__ volatile("" :: "r"(touch));
+                        cp_mpu_r10_set(1);
+                        const uint32_t pk = cp_hdz27_mrc4_iq66_tiled(w, ring_base, ring_len, c->in_rd,
+                                                                     c->mrc_ph, n_out, c->shift, dst,
+                                                                     g_cp_tile, (uint32_t *)0);
+                        cp_mpu_r10_set(0);
+                        /* Clean dirty Write-Back dst lines to LK SRAM + invalidate R12/R10 lines */
+                        cp_dcache_flush_all();
+                        c->out_peak = pk;
+                        c->out_rd   = 0u;
                     }
                 }
                 c->last_cycles = REG32(DWT_CYCCNT) - t0;

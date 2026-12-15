@@ -27,10 +27,11 @@ typedef struct {
     uint64_t          held;
     float             snr_db;
     const hdz_mode_t *mode;
-    uint64_t          track_us, eq_us, wait_us;
+    uint64_t          track_us, rot_us, eq_us, wait_us;
 } hdz_status_t;
 
 typedef void (*hdz_frame_cb_t)(void *ctx, const uint8_t *cells, size_t n_cells, const hdz_mode_t *mode);
+typedef void (*hdz_row_cb_t)(void *ctx, int row, const uint8_t *row_cells, size_t n_cells, const hdz_mode_t *mode);
 
 typedef struct hdz_frontend hdz_frontend_t;
 
@@ -40,12 +41,25 @@ void            hdz_frontend_push(hdz_frontend_t *fe, const int16_t *iq, size_t 
                                   hdz_frame_cb_t on_frame, void *ctx);
 void            hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t n,
                                             hdz_frame_cb_t on_frame, void *ctx);
+#if defined(__aarch64__)
+void            hdz_frontend_push_resampled_f16(hdz_frontend_t *fe, const hdz_cf16_t *y, size_t n,
+                                                hdz_frame_cb_t on_frame, void *ctx);
+#endif
 void            hdz_frontend_push_iq44_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
                                               const uint8_t *iq44, size_t pairs, unsigned shift,
                                               hdz_frame_cb_t on_frame, void *ctx);
+void            hdz_frontend_push_iq88_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                              const uint8_t *iq88, size_t pairs, unsigned shift,
+                                              hdz_frame_cb_t on_frame, void *ctx);
+void            hdz_frontend_push_iq66_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                              const uint8_t *iq66, size_t pairs, unsigned shift,
+                                              hdz_frame_cb_t on_frame, void *ctx);
+/* Optional streaming per-row callback fired from the equalizer thread as each macroblock row completes. */
+void            hdz_frontend_set_row_cb(hdz_frontend_t *fe, hdz_row_cb_t on_row, void *ctx);
 /* The equalizer on a thread of its own (frames are then delivered on it); drain waits until it has caught up. */
 int             hdz_frontend_start_thread(hdz_frontend_t *fe);
 void            hdz_frontend_drain(hdz_frontend_t *fe);
+void            hdz_frontend_antenna_changed(hdz_frontend_t *fe);
 void            hdz_frontend_status(const hdz_frontend_t *fe, hdz_status_t *out);
 const hdz_osd_t *hdz_frontend_osd(const hdz_frontend_t *fe);
 

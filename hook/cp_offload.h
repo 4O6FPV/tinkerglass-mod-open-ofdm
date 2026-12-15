@@ -21,11 +21,11 @@
 #define CP_IDLE_ORIG_WORD    ((0xe7fdu << 16) | 0xbf30u) /* Thumb: wfi (0xbf30); b.n .-2 (0xe7fd) */
 #define CP_IDLE_BRANCH_WORD  0xb9f2f06au   /* b.w 0x6e500 */
 
-#define CP_OUT_ADDR          0x611f0000u   /* 56 KiB shared output buffer (2 x 16 KiB double-buffer slots) */
-#define CP_OUT_SLOT0         0x611f0000u
-#define CP_OUT_SLOT1         0x611f4000u
-#define CP_OUT_SLOT_MAX      0x4000u
-#define CP_OUT_MAX           0xe000u
+#define CP_OUT_ADDR          0x611d0000u   /* 128 KiB shared output buffer (2 x 64 KiB double-buffer slots) */
+#define CP_OUT_SLOT0         0x611d0000u
+#define CP_OUT_SLOT1         0x611e0000u
+#define CP_OUT_SLOT_MAX      0x10000u
+#define CP_OUT_MAX           0x20000u
 #define CP_CTRL_ADDR         0x611ff000u   /* 4 KiB Non-Cacheable control page */
 #define CP_CTRL_MAGIC        0x31485043u   /* "CPH1" */
 #define CP_READY_MAGIC       0x59445243u   /* "CRDY" */
@@ -34,6 +34,10 @@
 #define CP_OP_NOP            0u
 #define CP_OP_RESET          1u            /* reset 27 MS/s resampler history/phase */
 #define CP_OP_HDZ27_IQ44     2u            /* 30.72 MS/s ring -> 27.00 MS/s IQ44 */
+#define CP_OP_HDZ27_IQ88     3u            /* 30.72 MS/s ring -> 27.00 MS/s IQ88 (2 bytes/sample) */
+#define CP_OP_HDZ27_IQ66     4u            /* 30.72 MS/s ring -> 27.00 MS/s IQ66 (3 bytes / 2 samples) */
+#define CP_OP_HDZ27_MRC4_IQ66 5u           /* 30.72 MS/s 4-ant SHARERAM -> tiled MRC4 -> 27.00 MS/s IQ66 */
+#define CP_OP_HDZ27_IQ66_S4  CP_OP_HDZ27_MRC4_IQ66
 
 typedef struct {
     /* CP-owned status (0x00..0x3f) */
@@ -45,7 +49,7 @@ typedef struct {
     volatile uint32_t out_rd;              /* +0x14: updated ring byte offset after run */
     volatile uint32_t rsv_cp[10];          /* +0x18..0x3f */
 
-    /* AP-owned request (0x40..0x7f) */
+    /* AP-owned request (0x40..0x87) */
     volatile uint32_t magic;               /* +0x40: CP_CTRL_MAGIC */
     volatile uint32_t req_seq;             /* +0x44: bump != done_seq to start job */
     volatile uint32_t op;                  /* +0x48: CP_OP_* */
@@ -54,9 +58,11 @@ typedef struct {
     volatile uint32_t ring_len;            /* +0x54: SHARERAM ring length in bytes */
     volatile uint32_t in_rd;               /* +0x58: starting byte offset inside ring */
     volatile uint32_t dst_addr;            /* +0x5c: LK-SRAM output buffer pointer */
-    volatile uint32_t n_out;               /* +0x60: output IQ44 samples (bytes) to produce */
-    volatile uint32_t shift;               /* +0x64: IQ44 bit shift (0..12) */
+    volatile uint32_t n_out;               /* +0x60: output IQ44/IQ66 samples to produce */
+    volatile uint32_t shift;               /* +0x64: packer bit shift (0..12) */
     volatile uint32_t active_hint;         /* +0x68: 1 while AP is streaming */
+    volatile uint32_t mrc_ph;              /* +0x6c: initial polyphase phase (0..224) for CP slice */
+    volatile uint32_t mrc_w[6];            /* +0x70..0x87: packed {wr01,wr23,wi01,wi23,nwi01,nwi23} */
 } cp_ctrl_t;
 
 #endif /* TG_HDZERO_CP_OFFLOAD_H */

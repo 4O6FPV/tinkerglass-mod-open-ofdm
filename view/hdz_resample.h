@@ -11,6 +11,12 @@
 #define HDZ_RS_TAPS  4
 #define HDZ_RS_BLOCK 4096
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define HDZ_RING_F16_SCALE 16.0f
+typedef struct { float16_t re, im; } hdz_cf16_t;
+#endif
+
 typedef struct { float re, im; } hdz_cf_t;
 
 typedef struct {
@@ -37,9 +43,17 @@ typedef struct {
 void   hdz_ramp(float *cr, float *ci, int n, double a, double b);
 int    hdz_resampler_init(hdz_resampler_t *rs, uint32_t in_hz, double offset_hz, hdz_band_t band);
 void   hdz_resampler_free(hdz_resampler_t *rs);
+void   hdz_resampler_reset_dc(hdz_resampler_t *rs);
 size_t hdz_resampler_capacity(const hdz_resampler_t *rs, size_t pairs);
 size_t hdz_resampler_process(hdz_resampler_t *rs, const int16_t *iq, size_t pairs, hdz_cf_t *out);
-/* iq44: one radio frame's bytes; shift: its header's (iqp_frame_hdr.shift) */
+/* iq44/iq66/iq88: one radio frame's bytes; shift: its header's (iqp_frame_hdr.shift) */
 size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf_t *out);
+size_t hdz_resampler_process_iq66(hdz_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, hdz_cf_t *out);
+size_t hdz_resampler_process_iq88(hdz_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, hdz_cf_t *out);
+#if defined(__aarch64__)
+size_t hdz_resampler_process_iq44_f16(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf16_t *out);
+size_t hdz_resampler_process_iq66_f16(hdz_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, hdz_cf16_t *out);
+size_t hdz_resampler_process_iq88_f16(hdz_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, hdz_cf16_t *out);
+#endif
 
 #endif /* HDZ_RESAMPLE_H */

@@ -9,8 +9,9 @@
 
 #define RADIO_RATE      15360000u
 #define RADIO_FRAME_2   16384u          /* two antennas (IQP_FMT_PH8X2): 8182 samples, 0.53 ms like a phase frame */
-#define RADIO_FRAME_MAX 32768u          /* four antennas (IQP_FMT_IQ8X4): 3966 samples (31 KiB: a frame of the radio pool's whole 32 KiB lost 78 %); half that took 7500 frames a second,
-                                           and their overhead left the radio's core 22 % short at 20 MHz */
+#define RADIO_FRAME_24K 24576u          /* legacy HDZero 27 MS/s IQ66 frame size */
+#define RADIO_FRAME_31K 31744u          /* HDZero 27 MS/s IQ66 CP offload frame: 21152 samples, 0.783 ms (< 32 KiB pool node) */
+#define RADIO_FRAME_MAX 32768u          /* four antennas (IQP_FMT_IQ8X4): 3966 samples */
 #define RADIO_FRAME     8192u           /* header + samples, 0.53 ms; with half of it the goggles' cores are too busy to be on time */
 #define RADIO_FLAGS     (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(4))
 /* 20 MHz: the ring has twice the words, every fourth is a sample's (iq_pack.h, hook.c) */
@@ -35,8 +36,9 @@ typedef struct {
     uint32_t frames, overruns, restarts; int failed;
     /* from the radio's reports: samples lost to its ring and to its pauses, pauses, gain changes, the packer's
      * cycles, and how long the stream had been silent when it last broke */
-    uint64_t ring_lost, paused, pack_cycles, packed, usb_cycles;
+    uint64_t ring_lost, paused, pack_cycles, packed, usb_cycles, cp_cycles;
     uint32_t pauses, gains, silent_ms;
+    uint32_t ant_pwr[4];
 } radio_stats_t;
 
 int  radio_open(void);                  /* 0, or -1: no radio, or no hook in it */

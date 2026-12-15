@@ -16,6 +16,43 @@ void hdz_unpack_iq44(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) 
     }
 }
 
+void hdz_unpack_iq88(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
+    /* Reconstruct cell center (2*v + 1) * 64 into int16 headroom (max 255*64 = 16320). */
+    (void)shift;
+    for (size_t i = 0; i < n; i++) {
+        int32_t iv = (int32_t)(int8_t)src[2u * i];
+        int32_t qv = (int32_t)(int8_t)src[2u * i + 1u];
+        dst[2u * i]      = (int16_t)((2 * iv + 1) * 64);
+        dst[2u * i + 1u] = (int16_t)((2 * qv + 1) * 64);
+    }
+}
+
+void hdz_unpack_iq66(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
+    /* Reconstruct cell center (2*v + 1) * 256 into int16 headroom (max 63*256 = 16128). */
+    (void)shift;
+    size_t i = 0;
+    for (; i + 1 < n; i += 2) {
+        const uint8_t *p = src + (i >> 1) * 3u;
+        const uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        const int32_t i0 = (int32_t)(int8_t)((w & 0x3fu) << 2) >> 2;
+        const int32_t q0 = (int32_t)(int8_t)(((w >> 6) & 0x3fu) << 2) >> 2;
+        const int32_t i1 = (int32_t)(int8_t)(((w >> 12) & 0x3fu) << 2) >> 2;
+        const int32_t q1 = (int32_t)(int8_t)(((w >> 18) & 0x3fu) << 2) >> 2;
+        dst[2u * i]      = (int16_t)((2 * i0 + 1) * 256);
+        dst[2u * i + 1u] = (int16_t)((2 * q0 + 1) * 256);
+        dst[2u * i + 2u] = (int16_t)((2 * i1 + 1) * 256);
+        dst[2u * i + 3u] = (int16_t)((2 * q1 + 1) * 256);
+    }
+    if (i < n) {
+        const uint8_t *p = src + (i >> 1) * 3u;
+        const uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+        const int32_t i0 = (int32_t)(int8_t)((w & 0x3fu) << 2) >> 2;
+        const int32_t q0 = (int32_t)(int8_t)(((w >> 6) & 0x3fu) << 2) >> 2;
+        dst[2u * i]      = (int16_t)((2 * i0 + 1) * 256);
+        dst[2u * i + 1u] = (int16_t)((2 * q0 + 1) * 256);
+    }
+}
+
 size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
     size_t n_out = 0;
     for (size_t i = 0; i + 2 < n_in; i += 3) {

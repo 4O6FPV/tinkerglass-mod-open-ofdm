@@ -158,6 +158,15 @@ void hdz_resampler_free(hdz_resampler_t *rs) {
     rs->h = rs->hs = NULL; rs->s_ph = rs->s_off = rs->jof = NULL;
 }
 
+void hdz_resampler_reset_dc(hdz_resampler_t *rs) {
+    if (!rs) return;
+    rs->sum_i = 0;
+    rs->sum_q = 0;
+    rs->dc_blocks = 0;
+    rs->mean_i = 0.0;
+    rs->mean_q = 0.0;
+}
+
 size_t hdz_resampler_capacity(const hdz_resampler_t *rs, size_t pairs) {
     return (size_t)(((uint64_t)pairs * (uint64_t)rs->up) / (uint64_t)rs->down) + 4u;
 }
@@ -241,66 +250,159 @@ static inline void rs_dot(const float *h, const float *xr, const float *xi, hdz_
 #endif
 }
 
+static inline void rs_update_dc(hdz_resampler_t *rs, size_t at) {
+    if (at == 0 && rs->n > 0) {
+        const int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
+        rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / k;
+        rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / k;
+        rs->sum_i = rs->sum_q = 0;
+        rs->dc_blocks = k;
+    }
+}
+
+static size_t rs_polyphase_flush(hdz_resampler_t *rs, hdz_cf_t *out, size_t n_out) {
+    const int up = rs->up, down = rs->down;
+    const float *restrict HS = rs->hs;
+    const float *restrict XR = rs->re - (HDZ_RS_TAPS - 1), *restrict XI = rs->im - (HDZ_RS_TAPS - 1);
+    const uint16_t *restrict SOFF = rs->s_off;
+    const int fill = rs->fill;
+    hdz_cf_t *restrict o = out + n_out;
+    int j = rs->jof[(int)(rs->t % up)];
+    int b0 = (int)(rs->t / up) - SOFF[j];
 #if defined(__aarch64__)
-/* 16 nibbles v (-8..7) as the samples (2v+1)*1024 less the mean: v*2048 + off */
-static inline void iq44_store16(float *d, int8x16_t v, float32x4_t off, float k) {
+    for (;;) {
+        const int o3 = b0 + SOFF[j + 3];
+        if (o3 >= fill) break;
+        const int o0 = b0 + SOFF[j], o1 = b0 + SOFF[j + 1], o2 = b0 + SOFF[j + 2];
+        const float32x4x4_t h = vld1q_f32_x4(&HS[(size_t)j * HDZ_RS_TAPS]);
+        const float32x4_t p0 = vpaddq_f32(vmulq_f32(h.val[0], vld1q_f32(XR + o0)), vmulq_f32(h.val[0], vld1q_f32(XI + o0)));
+        const float32x4_t p1 = vpaddq_f32(vmulq_f32(h.val[1], vld1q_f32(XR + o1)), vmulq_f32(h.val[1], vld1q_f32(XI + o1)));
+        const float32x4_t p2 = vpaddq_f32(vmulq_f32(h.val[2], vld1q_f32(XR + o2)), vmulq_f32(h.val[2], vld1q_f32(XI + o2)));
+        const float32x4_t p3 = vpaddq_f32(vmulq_f32(h.val[3], vld1q_f32(XR + o3)), vmulq_f32(h.val[3], vld1q_f32(XI + o3)));
+        vst1q_f32(&o[0].re, vpaddq_f32(p0, p1));
+        vst1q_f32(&o[2].re, vpaddq_f32(p2, p3));
+        o += 4;
+        j += 4;
+        if (j >= up) { j -= up; b0 += down; }
+    }
+#endif
+    for (;;) {
+        const int b = b0 + SOFF[j];
+        if (b >= fill) break;
+        rs_dot(&HS[(size_t)j * HDZ_RS_TAPS], &XR[b], &XI[b], o++);
+        if (++j == up) { j = 0; b0 += down; }
+    }
+    n_out = (size_t)(o - out);
+    rs->t = (int64_t)(b0 + SOFF[j]) * up + rs->s_ph[j];
+
+    if (rs->fill == HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK) {
+        memmove(rs->re, rs->re + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
+        memmove(rs->im, rs->im + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
+        rs->t -= (int64_t)up * HDZ_RS_BLOCK;
+        rs->fill = HDZ_RS_TAPS - 1;
+    }
+    return n_out;
+}
+
+#if defined(__aarch64__)
+#define HDZ_RS_FP16 __attribute__((target("fullfp16")))
+static inline void iq_unpack16_s8(const uint8_t *src, size_t i, int mode, int8x16_t *vi, int8x16_t *vq) {
+    if (mode == 2) {
+        const int8x16x2_t v = vld2q_s8((const int8_t *)(src + 2u * i));
+        *vi = v.val[0]; *vq = v.val[1];
+    } else if (mode == 3) {
+        const uint8x8x3_t t = vld3_u8(src + (i >> 1) * 3u);
+        const int8x8_t i0 = vshr_n_s8(vshl_n_s8(vreinterpret_s8_u8(t.val[0]), 2), 2);
+        const int8x8_t q0 = vshr_n_s8(vshl_n_s8(vreinterpret_s8_u8(vorr_u8(vshr_n_u8(t.val[0], 6), vshl_n_u8(t.val[1], 2))), 2), 2);
+        const int8x8_t i1 = vshr_n_s8(vshl_n_s8(vreinterpret_s8_u8(vorr_u8(vshr_n_u8(t.val[1], 4), vshl_n_u8(t.val[2], 4))), 2), 2);
+        const int8x8_t q1 = vshr_n_s8(vreinterpret_s8_u8(t.val[2]), 2);
+        const uint8x8x2_t zi = vzip_u8(vreinterpret_u8_s8(i0), vreinterpret_u8_s8(i1));
+        const uint8x8x2_t zq = vzip_u8(vreinterpret_u8_s8(q0), vreinterpret_u8_s8(q1));
+        *vi = vreinterpretq_s8_u8(vcombine_u8(zi.val[0], zi.val[1]));
+        *vq = vreinterpretq_s8_u8(vcombine_u8(zq.val[0], zq.val[1]));
+    } else {
+        const int8x16_t b = vreinterpretq_s8_u8(vld1q_u8(src + i));
+        *vi = vshrq_n_s8(b, 4); *vq = vshrq_n_s8(vshlq_n_s8(b, 4), 4);
+    }
+}
+
+HDZ_RS_FP16 static inline void iq_store16_interleaved_f16(hdz_cf16_t *restrict o, int8x16_t vi, int8x16_t vq,
+                                                          float16x8_t oi, float16x8_t oq, float16_t k) {
+    float16x8x2_t v0, v1;
+    v0.val[0] = vfmaq_n_f16(oi, vcvtq_f16_s16(vmovl_s8(vget_low_s8(vi))), k);
+    v0.val[1] = vfmaq_n_f16(oq, vcvtq_f16_s16(vmovl_s8(vget_low_s8(vq))), k);
+    v1.val[0] = vfmaq_n_f16(oi, vcvtq_f16_s16(vmovl_high_s8(vi)), k);
+    v1.val[1] = vfmaq_n_f16(oq, vcvtq_f16_s16(vmovl_high_s8(vq)), k);
+    vst2q_f16((float16_t *)&o[0].re, v0);
+    vst2q_f16((float16_t *)&o[8].re, v1);
+}
+
+/* 16 int8 samples v (-128..127 or -8..7) scaled to float split array: (2*v+1)*h - mean = v*(2*h) + off */
+static inline void iq_store16_f32(float *d, int8x16_t v, float32x4_t off, float k) {
     const int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
     vst1q_f32(d,      vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), k));
     vst1q_f32(d + 4,  vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_high_s16(lo)), k));
     vst1q_f32(d + 8,  vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), k));
     vst1q_f32(d + 12, vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_high_s16(hi)), k));
 }
+
+static inline void iq_store16_interleaved_f32(hdz_cf_t *restrict o, int8x16_t vi, int8x16_t vq,
+                                              float32x4_t oi, float32x4_t oq, float k) {
+    const int16x8_t ilo = vmovl_s8(vget_low_s8(vi)), ihi = vmovl_high_s8(vi);
+    const int16x8_t qlo = vmovl_s8(vget_low_s8(vq)), qhi = vmovl_high_s8(vq);
+    float32x4x2_t v0, v1, v2, v3;
+    v0.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_s16(vget_low_s16(ilo))), k);
+    v0.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_s16(vget_low_s16(qlo))), k);
+    v1.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_high_s16(ilo)), k);
+    v1.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_high_s16(qlo)), k);
+    v2.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_s16(vget_low_s16(ihi))), k);
+    v2.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_s16(vget_low_s16(qhi))), k);
+    v3.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_high_s16(ihi)), k);
+    v3.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_high_s16(qhi)), k);
+    vst2q_f32(&o[0].re, v0);
+    vst2q_f32(&o[4].re, v1);
+    vst2q_f32(&o[8].re, v2);
+    vst2q_f32(&o[12].re, v3);
+}
 #endif
 
-size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf_t *out) {
-    /* a nibble v at `shift` stands for the int16 sample (v + 0.5) << shift: the radio picks the shift frame by frame
-     * as the level moves, so without it the signal stepped by 6 dB at frame boundaries and the pilots never agreed */
-    if (shift > 12u) shift = 12u;
+static size_t rs_process_packed(hdz_resampler_t *rs, const uint8_t *src, size_t pairs,
+                                unsigned shift, unsigned max_shift, int mode, hdz_cf_t *out) {
+    /* a signed value v at `shift` stands for int16 sample (v + 0.5) << shift. mode: 1=IQ44, 2=IQ88, 3=IQ66 */
+    if (shift > max_shift) shift = max_shift;
     const float h = ldexpf(1.0f, (int)shift - 1);   /* half a step */
-    const int up = rs->up, down = rs->down;
-    if (up == 1 && down == 1 && rs->cycles_per_sample == 0.0) {
-        size_t n_out = 0;
-        const float inv = 1.0f / 32768.0f;
-        const float k = 2.0f * h * inv;
-        while (pairs > 0) {
-            const size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
-            size_t m = pairs;
-            if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
-            if (at == 0 && rs->n > 0) {
-                const int dck = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
-                rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / dck;
-                rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / dck;
-                rs->sum_i = rs->sum_q = 0;
-                rs->dc_blocks = dck;
-            }
-            const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
+    const int direct = (rs->up == 1 && rs->down == 1 && rs->cycles_per_sample == 0.0);
+    const float inv = 1.0f / 32768.0f;
+    const float k = 2.0f * h * (direct ? inv : 1.0f);
+    size_t n_out = 0;
+
+    while (pairs > 0) {
+        const size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        size_t m = pairs;
+        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+        if (!direct) {
+            const size_t room = (size_t)(HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK - rs->fill);
+            if (room < m) m = room;
+        }
+        if (mode == 3 && m < pairs && (m & 1u)) m &= ~1u;
+        if (m == 0) m = pairs;
+        rs_update_dc(rs, at);
+        const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
+        int32_t si = 0, sq = 0;
+        size_t i = 0;
+
+        if (direct) {
             hdz_cf_t *restrict o = out + n_out;
-            int32_t si = 0, sq = 0;
-            size_t i = 0;
 #if defined(__aarch64__)
             {
                 const float32x4_t oi = vdupq_n_f32((h - mi) * inv), oq = vdupq_n_f32((h - mq) * inv);
                 int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
                 for (; i + 16 <= m; i += 16) {
-                    const int8x16_t b = vreinterpretq_s8_u8(vld1q_u8(iq44 + i));
-                    const int8x16_t vi = vshrq_n_s8(b, 4), vq = vshrq_n_s8(vshlq_n_s8(b, 4), 4);
+                    int8x16_t vi, vq;
+                    iq_unpack16_s8(src, i, mode, &vi, &vq);
                     ai = vpadalq_s16(ai, vpaddlq_s8(vi));
                     aq = vpadalq_s16(aq, vpaddlq_s8(vq));
-                    const int16x8_t ilo = vmovl_s8(vget_low_s8(vi)), ihi = vmovl_high_s8(vi);
-                    const int16x8_t qlo = vmovl_s8(vget_low_s8(vq)), qhi = vmovl_high_s8(vq);
-                    float32x4x2_t v0, v1, v2, v3;
-                    v0.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_s16(vget_low_s16(ilo))), k);
-                    v0.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_s16(vget_low_s16(qlo))), k);
-                    v1.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_high_s16(ilo)), k);
-                    v1.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_high_s16(qlo)), k);
-                    v2.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_s16(vget_low_s16(ihi))), k);
-                    v2.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_s16(vget_low_s16(qhi))), k);
-                    v3.val[0] = vfmaq_n_f32(oi, vcvtq_f32_s32(vmovl_high_s16(ihi)), k);
-                    v3.val[1] = vfmaq_n_f32(oq, vcvtq_f32_s32(vmovl_high_s16(qhi)), k);
-                    vst2q_f32(&o[i].re, v0);
-                    vst2q_f32(&o[i + 4].re, v1);
-                    vst2q_f32(&o[i + 8].re, v2);
-                    vst2q_f32(&o[i + 12].re, v3);
+                    iq_store16_interleaved_f32(o + i, vi, vq, oi, oq, k);
                 }
                 si = 2 * vaddvq_s32(ai) + (int32_t)i;
                 sq = 2 * vaddvq_s32(aq) + (int32_t)i;
@@ -308,116 +410,185 @@ size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size
 #else
             (void)k;
 #endif
-            for (; i < m; i++) {
-                const int vi = 2 * ((int8_t)iq44[i] >> 4) + 1, vq = 2 * ((int8_t)(iq44[i] << 4) >> 4) + 1;
-                si += vi;
-                sq += vq;
-                o[i].re = ((float)vi * h - mi) * inv;
-                o[i].im = ((float)vq * h - mq) * inv;
+            if (mode == 3) {
+                for (; i < m; i++) {
+                    const uint8_t *p = src + (i >> 1) * 3u;
+                    const uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                    const int s = (i & 1u) ? 12 : 0;
+                    const int vi = 2 * ((int8_t)(((w >> s) & 0x3fu) << 2) >> 2) + 1;
+                    const int vq = 2 * ((int8_t)(((w >> (s + 6)) & 0x3fu) << 2) >> 2) + 1;
+                    si += vi; sq += vq;
+                    o[i].re = ((float)vi * h - mi) * inv;
+                    o[i].im = ((float)vq * h - mq) * inv;
+                }
+            } else {
+                for (; i < m; i++) {
+                    const int vi = 2 * (mode == 2 ? (int8_t)src[2u * i] : ((int8_t)src[i] >> 4)) + 1;
+                    const int vq = 2 * (mode == 2 ? (int8_t)src[2u * i + 1u] : ((int8_t)(src[i] << 4) >> 4)) + 1;
+                    si += vi; sq += vq;
+                    o[i].re = ((float)vi * h - mi) * inv;
+                    o[i].im = ((float)vq * h - mq) * inv;
+                }
             }
-            rs->sum_i += si * (1 << shift) / 2;
-            rs->sum_q += sq * (1 << shift) / 2;
-            rs->n += m;
-            iq44 += m;
             n_out += m;
-            pairs -= m;
-        }
-        return n_out;
-    }
-    size_t n_out = 0;
-    while (pairs > 0) {
-        size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
-        size_t m = pairs;
-        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
-        size_t room = (size_t)(HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK - rs->fill);
-        if (room < m) m = room;
-
-        /* the receiver's DC offset (its LO leakage) out, as the int16 path does: left in, it fills the carriers
-         * around the centre that acquisition needs empty, and nothing locks */
-        if (at == 0 && rs->n > 0) {
-            int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
-            rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / k;
-            rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / k;
-            rs->sum_i = rs->sum_q = 0;
-            rs->dc_blocks = k;
-        }
-        const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
-        float *restrict dr = &rs->re[rs->fill];
-        float *restrict di = &rs->im[rs->fill];
-        int32_t si = 0, sq = 0;
-        size_t i = 0;
+        } else {
+            float *restrict dr = &rs->re[rs->fill];
+            float *restrict di = &rs->im[rs->fill];
 #if defined(__aarch64__)
-        {
-            const float32x4_t oi = vdupq_n_f32(h - mi), oq = vdupq_n_f32(h - mq);
-            int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
-            for (; i + 16 <= m; i += 16) {
-                const int8x16_t b = vreinterpretq_s8_u8(vld1q_u8(iq44 + i));
-                const int8x16_t vi = vshrq_n_s8(b, 4), vq = vshrq_n_s8(vshlq_n_s8(b, 4), 4);
-                ai = vpadalq_s16(ai, vpaddlq_s8(vi));
-                aq = vpadalq_s16(aq, vpaddlq_s8(vq));
-                iq44_store16(dr + i, vi, oi, 2.0f * h);
-                iq44_store16(di + i, vq, oq, 2.0f * h);
+            {
+                const float32x4_t oi = vdupq_n_f32(h - mi), oq = vdupq_n_f32(h - mq);
+                int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
+                for (; i + 16 <= m; i += 16) {
+                    int8x16_t vi, vq;
+                    iq_unpack16_s8(src, i, mode, &vi, &vq);
+                    ai = vpadalq_s16(ai, vpaddlq_s8(vi));
+                    aq = vpadalq_s16(aq, vpaddlq_s8(vq));
+                    iq_store16_f32(dr + i, vi, oi, 2.0f * h);
+                    iq_store16_f32(di + i, vq, oq, 2.0f * h);
+                }
+                si = 2 * vaddvq_s32(ai) + (int32_t)i;
+                sq = 2 * vaddvq_s32(aq) + (int32_t)i;
             }
-            si = 2 * vaddvq_s32(ai) + (int32_t)i;
-            sq = 2 * vaddvq_s32(aq) + (int32_t)i;
-        }
 #endif
-        for (; i < m; i++) {
-            const int vi = 2 * ((int8_t)iq44[i] >> 4) + 1, vq = 2 * ((int8_t)(iq44[i] << 4) >> 4) + 1;
-            si += vi;
-            sq += vq;
-            dr[i] = (float)vi * h - mi;
-            di[i] = (float)vq * h - mq;
+            if (mode == 3) {
+                for (; i < m; i++) {
+                    const uint8_t *p = src + (i >> 1) * 3u;
+                    const uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                    const int s = (i & 1u) ? 12 : 0;
+                    const int vi = 2 * ((int8_t)(((w >> s) & 0x3fu) << 2) >> 2) + 1;
+                    const int vq = 2 * ((int8_t)(((w >> (s + 6)) & 0x3fu) << 2) >> 2) + 1;
+                    si += vi; sq += vq;
+                    dr[i] = (float)vi * h - mi;
+                    di[i] = (float)vq * h - mq;
+                }
+            } else {
+                for (; i < m; i++) {
+                    const int vi = 2 * (mode == 2 ? (int8_t)src[2u * i] : ((int8_t)src[i] >> 4)) + 1;
+                    const int vq = 2 * (mode == 2 ? (int8_t)src[2u * i + 1u] : ((int8_t)(src[i] << 4) >> 4)) + 1;
+                    si += vi; sq += vq;
+                    dr[i] = (float)vi * h - mi;
+                    di[i] = (float)vq * h - mq;
+                }
+            }
+            rs->fill += (int)m;
         }
         /* in half steps: int16 units */
-        rs->sum_i += si * (1 << shift) / 2;
-        rs->sum_q += sq * (1 << shift) / 2;
-        rs->fill += (int)m;
+        rs->sum_i += (int32_t)(((int64_t)si << shift) / 2);
+        rs->sum_q += (int32_t)(((int64_t)sq << shift) / 2);
         rs->n += m;
-        iq44 += m;
+        src += (mode == 3) ? ((m >> 1) * 3u) : (m * (size_t)mode);
         pairs -= m;
-
-        /* where the schedule stands: output j of a period whose first output reads input b0. Everything in locals:
-         * with the struct's fields read through rs, each store to out made the in-order core reload them */
-        const float *restrict HS = rs->hs;
-        const float *restrict XR = rs->re - (HDZ_RS_TAPS - 1), *restrict XI = rs->im - (HDZ_RS_TAPS - 1);
-        const uint16_t *restrict SOFF = rs->s_off;
-        const int fill = rs->fill;
-        hdz_cf_t *restrict o = out + n_out;
-        int j = rs->jof[(int)(rs->t % up)];
-        int b0 = (int)(rs->t / up) - SOFF[j];
-#if defined(__aarch64__)
-        for (;;) {
-            const int o3 = b0 + SOFF[j + 3];
-            if (o3 >= fill) break;
-            const int o0 = b0 + SOFF[j], o1 = b0 + SOFF[j + 1], o2 = b0 + SOFF[j + 2];
-            const float32x4x4_t h = vld1q_f32_x4(&HS[(size_t)j * HDZ_RS_TAPS]);
-            const float32x4_t p0 = vpaddq_f32(vmulq_f32(h.val[0], vld1q_f32(XR + o0)), vmulq_f32(h.val[0], vld1q_f32(XI + o0)));
-            const float32x4_t p1 = vpaddq_f32(vmulq_f32(h.val[1], vld1q_f32(XR + o1)), vmulq_f32(h.val[1], vld1q_f32(XI + o1)));
-            const float32x4_t p2 = vpaddq_f32(vmulq_f32(h.val[2], vld1q_f32(XR + o2)), vmulq_f32(h.val[2], vld1q_f32(XI + o2)));
-            const float32x4_t p3 = vpaddq_f32(vmulq_f32(h.val[3], vld1q_f32(XR + o3)), vmulq_f32(h.val[3], vld1q_f32(XI + o3)));
-            vst1q_f32(&o[0].re, vpaddq_f32(p0, p1));
-            vst1q_f32(&o[2].re, vpaddq_f32(p2, p3));
-            o += 4;
-            j += 4;
-            if (j >= up) { j -= up; b0 += down; }
-        }
-#endif
-        for (;;) {
-            const int b = b0 + SOFF[j];
-            if (b >= fill) break;
-            rs_dot(&HS[(size_t)j * HDZ_RS_TAPS], &XR[b], &XI[b], o++);
-            if (++j == up) { j = 0; b0 += down; }
-        }
-        n_out = (size_t)(o - out);
-        rs->t = (int64_t)(b0 + SOFF[j]) * up + rs->s_ph[j];
-
-        if (rs->fill == HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK) {
-            memmove(rs->re, rs->re + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
-            memmove(rs->im, rs->im + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
-            rs->t -= (int64_t)up * HDZ_RS_BLOCK;
-            rs->fill = HDZ_RS_TAPS - 1;
-        }
+        if (!direct) n_out = rs_polyphase_flush(rs, out, n_out);
     }
     return n_out;
 }
+
+size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf_t *out) {
+    return rs_process_packed(rs, iq44, pairs, shift, 12u, 1, out);
+}
+
+size_t hdz_resampler_process_iq66(hdz_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, hdz_cf_t *out) {
+    return rs_process_packed(rs, iq66, pairs, shift, 10u, 3, out);
+}
+
+size_t hdz_resampler_process_iq88(hdz_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, hdz_cf_t *out) {
+    return rs_process_packed(rs, iq88, pairs, shift, 8u, 2, out);
+}
+
+#if defined(__aarch64__)
+HDZ_RS_FP16 static size_t rs_process_packed_f16(hdz_resampler_t *rs, const uint8_t *src, size_t pairs,
+                                                unsigned shift, unsigned max_shift, int mode, hdz_cf16_t *out) {
+    if (!(rs->up == 1 && rs->down == 1 && rs->cycles_per_sample == 0.0)) {
+        size_t n_out = 0;
+        hdz_cf_t tmp[512];
+        const float32x4_t sc = vdupq_n_f32(HDZ_RING_F16_SCALE);
+        while (pairs > 0) {
+            size_t n = pairs < 512u ? pairs : 512u;
+            if (mode == 3 && n < pairs && (n & 1u)) n &= ~1u;
+            const size_t got = rs_process_packed(rs, src, n, shift, max_shift, mode, tmp);
+            size_t k = 0;
+            for (; k + 4 <= got; k += 4)
+                vst1q_f16((float16_t *)(out + n_out + k), vcombine_f16(vcvt_f16_f32(vmulq_f32(vld1q_f32(&tmp[k].re), sc)),
+                                                                        vcvt_f16_f32(vmulq_f32(vld1q_f32(&tmp[k + 2].re), sc))));
+            for (; k < got; k++) {
+                out[n_out + k].re = (float16_t)(tmp[k].re * HDZ_RING_F16_SCALE);
+                out[n_out + k].im = (float16_t)(tmp[k].im * HDZ_RING_F16_SCALE);
+            }
+            n_out += got;
+            src += (mode == 3) ? ((n >> 1) * 3u) : (n * (size_t)mode);
+            pairs -= n;
+        }
+        return n_out;
+    }
+
+    if (shift > max_shift) shift = max_shift;
+    const float h = ldexpf(1.0f, (int)shift - 1);
+    const float inv = HDZ_RING_F16_SCALE / 32768.0f;
+    const float16_t k_h = (float16_t)(2.0f * h * inv);
+    size_t n_out = 0;
+
+    while (pairs > 0) {
+        const size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        size_t m = pairs;
+        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+        if (mode == 3 && m < pairs && (m & 1u)) m &= ~1u;
+        if (m == 0) m = pairs;
+        rs_update_dc(rs, at);
+        const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
+        int32_t si = 0, sq = 0;
+        size_t i = 0;
+        hdz_cf16_t *restrict o = out + n_out;
+        const float16x8_t oi = vdupq_n_f16((float16_t)((h - mi) * inv));
+        const float16x8_t oq = vdupq_n_f16((float16_t)((h - mq) * inv));
+        int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
+        for (; i + 16 <= m; i += 16) {
+            int8x16_t vi, vq;
+            iq_unpack16_s8(src, i, mode, &vi, &vq);
+            ai = vpadalq_s16(ai, vpaddlq_s8(vi));
+            aq = vpadalq_s16(aq, vpaddlq_s8(vq));
+            iq_store16_interleaved_f16(o + i, vi, vq, oi, oq, k_h);
+        }
+        si = 2 * vaddvq_s32(ai) + (int32_t)i;
+        sq = 2 * vaddvq_s32(aq) + (int32_t)i;
+        if (mode == 3) {
+            for (; i < m; i++) {
+                const uint8_t *p = src + (i >> 1) * 3u;
+                const uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                const int s = (i & 1u) ? 12 : 0;
+                const int vi = 2 * ((int8_t)(((w >> s) & 0x3fu) << 2) >> 2) + 1;
+                const int vq = 2 * ((int8_t)(((w >> (s + 6)) & 0x3fu) << 2) >> 2) + 1;
+                si += vi; sq += vq;
+                o[i].re = (float16_t)(((float)vi * h - mi) * inv);
+                o[i].im = (float16_t)(((float)vq * h - mq) * inv);
+            }
+        } else {
+            for (; i < m; i++) {
+                const int vi = 2 * (mode == 2 ? (int8_t)src[2u * i] : ((int8_t)src[i] >> 4)) + 1;
+                const int vq = 2 * (mode == 2 ? (int8_t)src[2u * i + 1u] : ((int8_t)(src[i] << 4) >> 4)) + 1;
+                si += vi; sq += vq;
+                o[i].re = (float16_t)(((float)vi * h - mi) * inv);
+                o[i].im = (float16_t)(((float)vq * h - mq) * inv);
+            }
+        }
+        n_out += m;
+        rs->sum_i += (int32_t)(((int64_t)si << shift) / 2);
+        rs->sum_q += (int32_t)(((int64_t)sq << shift) / 2);
+        rs->n += m;
+        src += (mode == 3) ? ((m >> 1) * 3u) : (m * (size_t)mode);
+        pairs -= m;
+    }
+    return n_out;
+}
+
+size_t hdz_resampler_process_iq44_f16(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf16_t *out) {
+    return rs_process_packed_f16(rs, iq44, pairs, shift, 12u, 1, out);
+}
+
+size_t hdz_resampler_process_iq66_f16(hdz_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, hdz_cf16_t *out) {
+    return rs_process_packed_f16(rs, iq66, pairs, shift, 10u, 3, out);
+}
+
+size_t hdz_resampler_process_iq88_f16(hdz_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, hdz_cf16_t *out) {
+    return rs_process_packed_f16(rs, iq88, pairs, shift, 8u, 2, out);
+}
+#endif

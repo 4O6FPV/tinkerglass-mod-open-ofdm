@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "radio.h"
 #include "tg_contract.h"
 #include <dirent.h>
@@ -8,6 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,10 +28,10 @@ typedef struct { uint32_t magic, cmd, status, len; } rsp_t;
 
 /* The kernel keeps receiving into these while the thread is not scheduled (70 ms) */
 #define PARK (2284u + 5633u - 5470u)    /* no analog channel, and away from O4's (5746 and 5200 MHz) */
-#define URBS 128
-#define CHUNK 64u                       /* frames per request, 34 ms; the next one is sent ahead */
+#define URBS 96
+#define CHUNK 48u                       /* frames per request, ~38 ms; the next one is sent ahead */
 #define APPLIED 8u                      /* frames after a gapless change's write by which its gain is in the samples (2 to 7 measured) */
-#define RING 128u                       /* frames the decoder may lag behind */
+#define RING 96u                        /* frames the decoder may lag behind */
 
 static struct usbdevfs_urb g_out;
 static struct {
@@ -43,7 +47,10 @@ static struct {
     int stop;                           /* atomic */
     req_t first;
     pthread_mutex_t mu; pthread_cond_t cv;
-    radio_frame_t *ring; unsigned wr, rd;
+    radio_frame_t *ring;
+    _Alignas(64) unsigned wr;
+    _Alignas(64) unsigned rd;
+    _Alignas(64) int waiters;
     int gain_want, gain_now, gain_ok;
     uint32_t epoch, epoch_wait;         /* radio_frame_t.gain_epoch; frames until it counts the last change */
     int hasty;                          /* only looking: the stock firmware never answers */
@@ -299,21 +306,31 @@ static int read_exact(void *dst, unsigned n) {
 
 static int take_frame(unsigned bytes) {
     static radio_frame_t spare;
-    pthread_mutex_lock(&R.mu);
-    const int full = R.wr - R.rd >= RING;
-    pthread_mutex_unlock(&R.mu);
-    radio_frame_t *f = full ? &spare : &R.ring[R.wr % RING];
+    const unsigned wr = R.wr;
+    const unsigned rd = __atomic_load_n(&R.rd, __ATOMIC_ACQUIRE);
+    const int full = (wr - rd) >= RING;
+    radio_frame_t *f = full ? &spare : &R.ring[wr % RING];
     if (read_exact(f->u.bytes, bytes) < 0) return -1;
-    if (f->u.h.magic != IQP_MAGIC || f->u.h.n + sizeof f->u.h > bytes) return -1;
+    const unsigned fmt = f->u.h.fmt & IQP_FMT_MASK;
+    if (f->u.h.magic != IQP_MAGIC || iqp_payload_bytes(fmt, f->u.h.n) + sizeof f->u.h > bytes) return -1;
     if (R.epoch_wait && --R.epoch_wait == 0) R.epoch++;
     f->gain_epoch = R.epoch;
-    if (full) R.carry += f->u.h.n + f->u.h.lost;
-    else { f->u.h.lost += R.carry; R.carry = 0; f->t_us = now_us(); }
-    pthread_mutex_lock(&R.mu);
-    R.st.frames++;
-    if (full) R.st.overruns++;
-    else { R.wr++; pthread_cond_signal(&R.cv); }
-    pthread_mutex_unlock(&R.mu);
+    if (full) {
+        R.carry += f->u.h.n + f->u.h.lost;
+        __atomic_fetch_add(&R.st.frames, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&R.st.overruns, 1u, __ATOMIC_RELAXED);
+    } else {
+        f->u.h.lost += R.carry;
+        R.carry = 0;
+        f->t_us = now_us();
+        __atomic_fetch_add(&R.st.frames, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&R.wr, wr + 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&R.waiters, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&R.mu);
+            pthread_cond_signal(&R.cv);
+            pthread_mutex_unlock(&R.mu);
+        }
+    }
     return 0;
 }
 
@@ -324,13 +341,26 @@ static int chunk(const req_t *q, const req_t *next) {
     struct iqp_stats st;
     if (read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) return -1;
     const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
-    const unsigned bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE : n) + (unsigned)sizeof(struct iqp_frame_hdr);
+    const unsigned bytes = iqp_frame_bytes(f, n);
     if (bytes > RADIO_FRAME_MAX || (next && ask(next) < 0)) return -1;
     for (uint32_t i = 0; i < q->a[0]; i++) if (take_frame(bytes) < 0) return -1;
-    if (read_exact(&st, sizeof st) < 0 || st.magic != IQP_STATS_MAGIC) return -1;
+    const uint32_t data_bytes = q->a[0] * bytes;
+    const uint32_t st_len = (r.len >= data_bytes) ? (r.len - data_bytes) : 0u;
+    memset(&st, 0, sizeof st);
+    const uint32_t take = st_len < (uint32_t)sizeof st ? st_len : (uint32_t)sizeof st;
+    if (take < (uint32_t)offsetof(struct iqp_stats, ant_pwr) || read_exact(&st, take) < 0 || st.magic != IQP_STATS_MAGIC)
+        return -1;
+    for (uint32_t rem = st_len - take; rem > 0;) {
+        uint8_t skip[256];
+        const uint32_t c = rem < (uint32_t)sizeof skip ? rem : (uint32_t)sizeof skip;
+        if (read_exact(skip, c) < 0) return -1;
+        rem -= c;
+    }
     pthread_mutex_lock(&R.mu);
     R.st.ring_lost += st.lost; R.st.paused += st.paused; R.st.pauses += st.pauses;
     R.st.pack_cycles += (uint64_t)st.pack_cycles_hi << 32 | st.pack_cycles_lo; R.st.packed += st.samples; R.st.usb_cycles += (uint64_t)st.usb_cycles_hi << 32 | st.usb_cycles_lo;
+    R.st.cp_cycles += (uint64_t)st.cp_cycles_hi << 32 | st.cp_cycles_lo;
+    memcpy(R.st.ant_pwr, st.ant_pwr, sizeof R.st.ant_pwr);
     pthread_mutex_unlock(&R.mu);
     R.good_us = now_us();
     return 0;
@@ -458,6 +488,12 @@ static int stream(void) {
 
 static void *reader(void *arg) {
     (void)arg;
+    if (sysconf(_SC_NPROCESSORS_ONLN) >= 4) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(3, &cs);
+        sched_setaffinity(0, sizeof cs, &cs);
+    }
     struct sched_param sp = { .sched_priority = 10 };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     for (int tries = 0;; tries++) {
@@ -486,14 +522,16 @@ static void *reader(void *arg) {
 int radio_start(int antennas, uint32_t flags) {
     /* IQP_FMT_PH8X2: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
      * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
-    const int four = (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const int hdz20 = (flags & IQP_F_HDZ20) != 0, hdz27 = (flags & IQP_F_HDZ27_CP) != 0, hdz30 = (flags & IQP_F_HDZ30) != 0 && !hdz27;
+    const int four = !hdz27 && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
+    const int raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
-    R.urb = (four || hdz30) ? RADIO_FRAME_MAX : (raw || hdz20 || hdz27) ? RADIO_FRAME_2 : RADIO_FRAME;
+    R.urb = (four || hdz30) ? RADIO_FRAME_MAX : hdz27 ? RADIO_FRAME_31K : (raw || hdz20) ? RADIO_FRAME_2 : RADIO_FRAME;
     R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { CHUNK, (uint32_t)antennas,
         four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u :
-        hdz30 ? (RADIO_FRAME_MAX - hdr) : (hdz20 || hdz27 ? RADIO_FRAME_2 : RADIO_FRAME) - hdr, flags | IQP_F_KEEP } };
-    __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.carry = 0;
+        hdz27 ? (((RADIO_FRAME_31K - hdr) / 3u) * 2u) :
+        hdz30 ? (RADIO_FRAME_MAX - hdr) : (hdz20 ? RADIO_FRAME_2 : RADIO_FRAME) - hdr, flags | IQP_F_KEEP } };
+    __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.waiters = 0; R.carry = 0;
     memset(&R.st, 0, sizeof R.st);
     R.good_us = now_us();
     if (pthread_create(&R.th, NULL, reader, NULL) != 0) return -1;
@@ -502,25 +540,33 @@ int radio_start(int antennas, uint32_t flags) {
 }
 
 radio_frame_t *radio_next(int ms) {
+    const unsigned rd = R.rd;
+    if (__atomic_load_n(&R.wr, __ATOMIC_ACQUIRE) != rd) return &R.ring[rd % RING];
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     t.tv_nsec += (long)(ms % 1000) * 1000000L; t.tv_sec += ms / 1000;
     if (t.tv_nsec >= 1000000000L) { t.tv_nsec -= 1000000000L; t.tv_sec++; }
     pthread_mutex_lock(&R.mu);
-    while (R.wr == R.rd && !R.st.failed)
+    __atomic_store_n(&R.waiters, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&R.wr, __ATOMIC_SEQ_CST) == rd && !__atomic_load_n(&R.st.failed, __ATOMIC_RELAXED))
         if (pthread_cond_timedwait(&R.cv, &R.mu, &t) != 0) break;
-    radio_frame_t *f = R.wr == R.rd ? NULL : &R.ring[R.rd % RING];
+    __atomic_store_n(&R.waiters, 0, __ATOMIC_RELEASE);
+    radio_frame_t *f = (__atomic_load_n(&R.wr, __ATOMIC_ACQUIRE) == rd) ? NULL : &R.ring[rd % RING];
     pthread_mutex_unlock(&R.mu);
     return f;
 }
 
 void radio_done(void) {
-    pthread_mutex_lock(&R.mu);
-    R.rd++;
-    pthread_mutex_unlock(&R.mu);
+    __atomic_store_n(&R.rd, R.rd + 1u, __ATOMIC_RELEASE);
 }
 
-void radio_stats(radio_stats_t *s) { pthread_mutex_lock(&R.mu); *s = R.st; pthread_mutex_unlock(&R.mu); }
+void radio_stats(radio_stats_t *s) {
+    pthread_mutex_lock(&R.mu);
+    *s = R.st;
+    s->frames = __atomic_load_n(&R.st.frames, __ATOMIC_RELAXED);
+    s->overruns = __atomic_load_n(&R.st.overruns, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&R.mu);
+}
 
 void radio_stop(void) {
     if (!R.running) return;

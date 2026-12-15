@@ -13,6 +13,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <complex>
 #include <cctype>
 #include <algorithm>
 #include <vector>
@@ -26,6 +27,8 @@ extern "C" {
 #include "hdz_frontend.h"
 #include "hdz_iq.h"
 #include "iq_pack.h"
+#include "../hook/ap_mrc4.h"
+#define CP_HDZ27_NEED_S8
 #include "../hook/cp_hdz27.h"
 }
 
@@ -35,8 +38,24 @@ struct CheckCtx {
     const char *mode_name = nullptr;
     std::vector<uint8_t> rgbx;
     std::vector<uint8_t> nv12_y, nv12_uv;
+    std::vector<uint8_t> row_y, row_uv;
+    int row_stride = 0;
+    const hdz_mode_t *row_mode = nullptr;
+    int row_mismatches = 0;
     int bar_checks_ok = 0;
 };
+
+static void on_row_check(void *vctx, int row, const uint8_t *row_cells, size_t n_cells, const hdz_mode_t *mode) {
+    auto *ctx = static_cast<CheckCtx *>(vctx);
+    int stride = mode->w;
+    if (row == 0 || ctx->row_mode != mode) {
+        ctx->row_mode = mode;
+        ctx->row_stride = stride;
+        ctx->row_y.assign(size_t(stride) * size_t(mode->h), 0);
+        ctx->row_uv.assign(size_t(stride) * size_t(mode->h / 2), 0);
+    }
+    hdz_decode_row_nv12(mode, row_cells, n_cells, row, ctx->row_y.data(), ctx->row_uv.data(), stride);
+}
 
 static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, const hdz_mode_t *mode) {
     auto *ctx = static_cast<CheckCtx *>(vctx);
@@ -53,6 +72,12 @@ static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, con
     ctx->nv12_y.resize(size_t(stride) * size_t(mode->h));
     ctx->nv12_uv.resize(size_t(stride) * size_t(mode->h / 2));
     hdz_decode_frame_nv12(mode, cells, n_cells, ctx->nv12_y.data(), ctx->nv12_uv.data(), stride);
+    if (!ctx->row_y.empty() && ctx->row_mode == mode) {
+        const size_t rc = hdz_mode_row_cells(mode);
+        if (n_cells >= size_t(mode->rows) * rc) {
+            if (ctx->row_y != ctx->nv12_y || ctx->row_uv != ctx->nv12_uv) ctx->row_mismatches++;
+        }
+    }
 
     /* Sample middle of the 8 color bars at row y = mode->h / 4:
      * bar 0: grey (191,191,191), bar 1: yellow (191,191,0), bar 2: cyan (0,191,191),
@@ -70,7 +95,24 @@ static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, con
         int dr = std::abs(int(p[0]) - exp_rgb[b][0]);
         int dg = std::abs(int(p[1]) - exp_rgb[b][1]);
         int db = std::abs(int(p[2]) - exp_rgb[b][2]);
-        if (dr > 25 || dg > 25 || db > 25) ok = 0;
+        if (dr > 25 || dg > 25 || db > 25) {
+            if (std::getenv("HDZ_DEBUG_BARS"))
+                std::printf("  frame %d bar %d got=(%u,%u,%u) exp=(%d,%d,%d)\n",
+                            ctx->frames, b, p[0], p[1], p[2], exp_rgb[b][0], exp_rgb[b][1], exp_rgb[b][2]);
+            ok = 0;
+        }
+        const double yn = double(ctx->nv12_y[size_t(y) * size_t(stride) + size_t(x)]);
+        const double cbn = double(ctx->nv12_uv[size_t(y / 2) * size_t(stride) + size_t(x & ~1)]) - 128.0;
+        const double crn = double(ctx->nv12_uv[size_t(y / 2) * size_t(stride) + size_t(x & ~1) + 1]) - 128.0;
+        const int nr = std::clamp(int(std::lround(yn + 1.402 * crn)), 0, 255);
+        const int ng = std::clamp(int(std::lround(yn - 0.344 * cbn - 0.714 * crn)), 0, 255);
+        const int nb = std::clamp(int(std::lround(yn + 1.772 * cbn)), 0, 255);
+        if (std::abs(nr - int(p[0])) > 6 || std::abs(ng - int(p[1])) > 6 || std::abs(nb - int(p[2])) > 6) {
+            if (std::getenv("HDZ_DEBUG_BARS"))
+                std::printf("  frame %d bar %d nv12=(%d,%d,%d) rgbx=(%u,%u,%u)\n",
+                            ctx->frames, b, nr, ng, nb, p[0], p[1], p[2]);
+            ctx->row_mismatches++;
+        }
     }
     if (ok) ctx->bar_checks_ok++;
 }
@@ -407,6 +449,210 @@ static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, h
     return pass ? 0 : 1;
 }
 
+static void fft_radix2(std::vector<std::complex<double>> &a, bool inv) {
+    const size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; i++) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        double ang = (inv ? 2.0 : -2.0) * M_PI / double(len);
+        std::complex<double> wlen(std::cos(ang), std::sin(ang));
+        for (size_t i = 0; i < n; i += len) {
+            std::complex<double> w(1.0, 0.0);
+            for (size_t j = 0; j < len / 2; j++) {
+                auto u = a[i + j], v = a[i + j + len / 2] * w;
+                a[i + j] = u + v;
+                a[i + j + len / 2] = u - v;
+                w *= wlen;
+            }
+        }
+    }
+    if (inv) for (auto &x : a) x /= double(n);
+}
+
+/* Simulate Sparrow2 bw=5 RF channel rolloff (-2.4 dB @ 9 MHz, -17 dB @ 12+ MHz) via exact 65-tap zero-phase FIR + RF AWGN */
+static void apply_bw5_filter_and_noise(std::vector<int16_t> &iq3072, double rf_snr_db) {
+    const int M = 512, K = 32;
+    static const double fp[10] = { 0.0, 7.0, 8.0, 9.0, 9.5, 10.0, 10.5, 11.0, 12.0, 15.36 };
+    static const double dp[10] = { 0.0, 0.0, -0.5, -2.0, -5.0, -8.5, -13.0, -16.0, -17.0, -17.0 };
+    std::vector<std::complex<double>> H(2 * M, {0.0, 0.0});
+    for (int k = 0; k <= M; k++) {
+        double fm = double(k) * (15.36 / double(M));
+        double db = dp[9];
+        for (int m = 0; m < 9; m++) {
+            if (fm >= fp[m] && fm <= fp[m + 1]) {
+                db = dp[m] + (fm - fp[m]) / (fp[m + 1] - fp[m]) * (dp[m + 1] - dp[m]);
+                break;
+            }
+        }
+        double mag = std::pow(10.0, db / 20.0);
+        H[k] = { mag, 0.0 };
+        if (k > 0 && k < M) H[2 * M - k] = { mag, 0.0 };
+    }
+    fft_radix2(H, true);
+    auto i0 = [](double x) {
+        double s = 1.0, t = 1.0;
+        for (int k = 1; k < 30; k++) { double r = x / (2.0 * k); t *= r * r; s += t; }
+        return s;
+    };
+    std::vector<double> taps(2 * K + 1, 0.0);
+    double tsum = 0.0, ib = i0(3.0);
+    for (int i = -K; i <= K; i++) {
+        int idx = (i >= 0) ? i : (2 * M + i);
+        double r = double(i) / double(K);
+        double w = i0(3.0 * std::sqrt(std::max(0.0, 1.0 - r * r))) / ib;
+        taps[i + K] = H[idx].real() * w;
+        tsum += taps[i + K];
+    }
+    for (double &t : taps) t /= tsum;
+
+    const size_t n_samp = iq3072.size() / 2;
+    double pwr = 0.0;
+    for (int16_t v : iq3072) pwr += double(v) * v;
+    const double n_std = std::sqrt((pwr / double(n_samp)) / std::pow(10.0, rf_snr_db / 10.0) / 2.0);
+    std::mt19937 rng(42);
+    std::normal_distribution<double> gauss(0.0, n_std);
+    std::vector<double> nr(n_samp), ni(n_samp);
+    for (size_t i = 0; i < n_samp; i++) {
+        nr[i] = double(iq3072[2 * i]) + gauss(rng);
+        ni[i] = double(iq3072[2 * i + 1]) + gauss(rng);
+    }
+    for (size_t i = K; i + K < n_samp; i++) {
+        double sr = 0.0, si = 0.0;
+        for (int j = -K; j <= K; j++) {
+            double c = taps[j + K];
+            sr += nr[i + j] * c;
+            si += ni[i + j] * c;
+        }
+        iq3072[2 * i]     = int16_t(std::clamp(std::lround(sr), -32768L, 32767L));
+        iq3072[2 * i + 1] = int16_t(std::clamp(std::lround(si), -32768L, 32767L));
+    }
+}
+
+/* 8-tap sinc resampler 40 -> 30.72 MS/s so IQ88 test isn't limited by linear-interp aliasing (-15 dB). */
+static void resample_40_to_3072_hq(const std::vector<int16_t> &in40, std::vector<int16_t> &out3072) {
+    const size_t n_in = in40.size() / 2;
+    const size_t n_out = size_t(double(n_in) * 30.72 / 40.0) - 8;
+    out3072.resize(n_out * 2);
+    const double step = 40.0 / 30.72;
+    for (size_t i = 0; i < n_out; i++) {
+        double pos = double(i) * step;
+        long c = std::lround(std::floor(pos));
+        if (c < 4 || size_t(c + 4) >= n_in) { out3072[2 * i] = out3072[2 * i + 1] = 0; continue; }
+        double frac = pos - double(c), sr = 0.0, si = 0.0, ws = 0.0;
+        for (int k = -3; k <= 4; k++) {
+            double x = frac - double(k);
+            double sc = (std::abs(x) < 1e-9) ? 1.0 : std::sin(M_PI * 0.72 * x) / (M_PI * 0.72 * x);
+            double w = 0.5 * (1.0 + std::cos(M_PI * x / 4.0)) * sc;
+            sr += in40[2 * size_t(c + k)] * w;
+            si += in40[2 * size_t(c + k) + 1] * w;
+            ws += w;
+        }
+        out3072[2 * i]     = int16_t(std::clamp(std::lround(sr / ws), -32768L, 32767L));
+        out3072[2 * i + 1] = int16_t(std::clamp(std::lround(si / ws), -32768L, 32767L));
+    }
+}
+
+/* Simulate Sparrow2 CP offload IQ88/IQ66: 30.72 MS/s SHARERAM ring -> cp_hdz27_run_iq{88,66}() -> 1:1 bypass + streaming row IDCT */
+static int run_sparrow2_cp27_packed_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+                                         uint8_t exp_status, double cfo_hz, double bw5_snr_db, bool iq66,
+                                         bool ant_switch = false) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = cfo_hz;
+    opt.status = exp_status;
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+
+    std::vector<int16_t> iq3072;
+    resample_40_to_3072_hq(iq40, iq3072);
+    if (bw5_snr_db > 0.0) apply_bw5_filter_and_noise(iq3072, bw5_snr_db);
+
+    const uint32_t fmt = iq66 ? IQP_FMT_IQ66_27M : IQP_FMT_IQ88_27M;
+    uint32_t peak = 0;
+    for (size_t i = 0; i < iq3072.size(); i += 32) {
+        uint32_t a = uint32_t(std::abs(int(iq3072[i])));
+        if (a > peak) peak = a;
+    }
+    uint32_t shift = iqp_pick_shift(fmt, peak, 99u);
+
+    const uint32_t RING_SAMPLES = 92160u;
+    const uint32_t RING_BYTES = RING_SAMPLES * 8u;
+    std::vector<uint32_t> ring(RING_SAMPLES * 2u, 0u);
+    const size_t n3072 = iq3072.size() / 2;
+    size_t in_cursor = 0;
+    auto fill_ring_span = [&](uint32_t dst_byte_off, uint32_t bytes) {
+        uint32_t words = bytes / 8u;
+        uint32_t idx = dst_byte_off / 8u;
+        for (uint32_t k = 0; k < words && in_cursor < n3072; k++, in_cursor++) {
+            uint32_t w = (uint16_t)iq3072[2 * in_cursor] | ((uint32_t)(uint16_t)iq3072[2 * in_cursor + 1] << 16);
+            ring[(idx * 2u) % (RING_SAMPLES * 2u)] = w;
+            idx = (idx + 1u) % RING_SAMPLES;
+        }
+    };
+    fill_ring_span(0u, RING_BYTES);
+
+    cp_hdz27_t cp;
+    cp_hdz27_reset(&cp);
+
+    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
+    hdz_resampler_t rs;
+    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
+    if (hdz_frontend_start_thread(fe) < 0) return 1;
+
+    CheckCtx ctx;
+    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    const uint32_t FR27 = iq66 ? 16372u : 8184u;
+    std::vector<uint8_t> pkt(iqp_payload_bytes(fmt, FR27) + 4u);
+    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+    uint32_t rd_bytes = 0u;
+    bool sw_done = false;
+    while (in_cursor < n3072) {
+        if (ant_switch && !sw_done && in_cursor >= n3072 / 2 + RING_SAMPLES) {
+            sw_done = true;
+            hdz_resampler_reset_dc(&rs);
+            hdz_frontend_antenna_changed(fe);
+        }
+        uint32_t prev_rd = rd_bytes;
+        const uint32_t frame_shift = shift;
+        uint32_t pk = iq66 ? cp_hdz27_run_iq66(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, frame_shift, pkt.data(), &rd_bytes)
+                           : cp_hdz27_run_iq88(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, frame_shift, pkt.data(), &rd_bytes);
+        shift = iqp_pick_shift(fmt, pk, frame_shift);
+        uint32_t consumed = (rd_bytes >= prev_rd) ? (rd_bytes - prev_rd) : (RING_BYTES - prev_rd + rd_bytes);
+        fill_ring_span(prev_rd, consumed);
+        size_t got = iq66 ? hdz_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data())
+                          : hdz_resampler_process_iq88(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
+        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+    }
+    hdz_frontend_drain(fe);
+
+    hdz_status_t st;
+    hdz_frontend_status(fe, &st);
+    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d row_mis=%d\n",
+                label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
+                st.mode ? st.mode->name : "?",
+                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
+                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0,
+                ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches);
+
+    double evm_max = iq66 ? ((bw5_snr_db > 0.0 || ant_switch) ? -21.0 : -22.0) : ((bw5_snr_db > 0.0) ? -20.0 : -24.0);
+    int min_bars = (iq66 && bw5_snr_db > 0.0) ? (ctx.frames * 2 / 3) : ant_switch ? (ctx.frames - 2) : ctx.frames;
+    uint64_t max_drop = ant_switch ? 2u : 0u;
+    int pass = (st.locked && st.dropped <= max_drop && ctx.frames >= (ant_switch ? 10 : 5)
+                && ctx.bar_checks_ok >= min_bars && ctx.row_mismatches == 0 && st.evm_db < evm_max
+                && osd->have_status && osd->status[0] == exp_status);
+    hdz_resampler_free(&rs);
+    hdz_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
 /* Every channel we offer is one of HDZero's, at its frequency (L5-L8 were once 4 MHz low: ~240 bins, no lock),
  * and every one of HDZero's in the Sparrow2's range is offered. */
 static int check_channels() {
@@ -423,8 +669,328 @@ static int check_channels() {
     return fail;
 }
 
-int main() {
+static int generate_iq66_bench(const char *out_path, int video_frames) {
+    if (video_frames < 10) video_frames = 120;
+    const uint32_t fmt = IQP_FMT_IQ66_27M;
+    const uint32_t FR27 = 16372u;
+    const size_t fbytes = sizeof(struct iqp_frame_hdr) + iqp_payload_bytes(fmt, FR27);
+
+    kp::hdztx::Options opt;
+    opt.mode = &hdz::k720p60;
+    opt.offset_hz = -15500.0;
+    opt.status = 0x99;
+    kp::hdztx::Transmitter tx(opt);
+
+    const double secs = double(video_frames) / 60.0 + 0.15;
+    const size_t chunk40 = 2000000;
+    const size_t overlap = 16;
+    const size_t total40 = size_t(secs * 40000000.0);
+    std::vector<int16_t> iq40((chunk40 + overlap) * 2, 0);
+
+    const uint32_t RING_SAMPLES = 92160u;
+    const uint32_t RING_BYTES = RING_SAMPLES * 8u;
+    std::vector<uint32_t> ring(RING_SAMPLES * 2u, 0u);
+    std::vector<uint8_t> pkt(fbytes, 0u);
+
+    FILE *fp = std::fopen(out_path, "wb");
+    if (!fp) { std::perror(out_path); return 1; }
+
+    cp_hdz27_t cp;
+    cp_hdz27_reset(&cp);
+    uint32_t shift = 7u, rd_bytes = 0u, wr_idx = 0u;
+    uint16_t seq = 0;
+    uint64_t total_out = 0;
+
+    /* Continuous overlap resampling 40 -> 30.72 MS/s with zero phase slip across chunks */
+    double pos = double(overlap);
+    const double step = 40.0 / 30.72;
+    std::vector<int16_t> iq3072;
+    size_t generated40 = 0;
+
+    auto emit_from_ring = [&](uint32_t max_avail_in_ring) {
+        while (max_avail_in_ring > 60000u) {
+            const uint32_t prev_rd = rd_bytes;
+            const uint32_t pk = cp_hdz27_run_iq66(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, shift,
+                                                  pkt.data() + sizeof(struct iqp_frame_hdr), &rd_bytes);
+            const uint32_t consumed_bytes = (rd_bytes >= prev_rd) ? (rd_bytes - prev_rd) : (RING_BYTES - prev_rd + rd_bytes);
+            const uint32_t consumed_samp = consumed_bytes / 8u;
+            if (consumed_samp >= max_avail_in_ring) break;
+            max_avail_in_ring -= consumed_samp;
+
+            auto *fh = reinterpret_cast<struct iqp_frame_hdr *>(pkt.data());
+            fh->magic = IQP_MAGIC;
+            fh->seq = seq++;
+            fh->fmt = uint8_t(fmt | (2u << 4));
+            fh->shift = uint8_t(shift);
+            fh->n = uint16_t(FR27);
+            fh->peak = uint16_t(pk > 0xffffu ? 0xffffu : pk);
+            fh->lost = 0u;
+            std::fwrite(pkt.data(), 1, fbytes, fp);
+            total_out += FR27;
+            shift = iqp_pick_shift(fmt, pk, shift);
+        }
+        return max_avail_in_ring;
+    };
+
+    uint32_t avail = 0;
+    while (generated40 < total40) {
+        const size_t n = std::min(chunk40, total40 - generated40);
+        tx.next(iq40.data() + overlap * 2, nullptr, n);
+        generated40 += n;
+        const size_t n_buf = overlap + n;
+
+        iq3072.clear();
+        while (pos + 4.0 < double(n_buf)) {
+            long c = std::lround(std::floor(pos));
+            double frac = pos - double(c), sr = 0.0, si = 0.0, ws = 0.0;
+            for (int k = -3; k <= 4; k++) {
+                double x = frac - double(k);
+                double sc = (std::abs(x) < 1e-9) ? 1.0 : std::sin(M_PI * 0.72 * x) / (M_PI * 0.72 * x);
+                double w = 0.5 * (1.0 + std::cos(M_PI * x / 4.0)) * sc;
+                sr += iq40[2 * size_t(c + k)] * w;
+                si += iq40[2 * size_t(c + k) + 1] * w;
+                ws += w;
+            }
+            iq3072.push_back(int16_t(std::clamp(std::lround(sr / ws), -32768L, 32767L)));
+            iq3072.push_back(int16_t(std::clamp(std::lround(si / ws), -32768L, 32767L)));
+            pos += step;
+        }
+        pos -= double(n);
+        std::memcpy(iq40.data(), iq40.data() + n * 2, overlap * 2 * sizeof(int16_t));
+
+        const size_t ns = iq3072.size() / 2;
+        for (size_t i = 0; i < ns; i++) {
+            uint32_t w = (uint16_t)iq3072[2 * i] | ((uint32_t)(uint16_t)iq3072[2 * i + 1] << 16);
+            ring[wr_idx * 2u] = w;
+            wr_idx = (wr_idx + 1u) % RING_SAMPLES;
+            avail++;
+            if (avail >= RING_SAMPLES - 1024u) avail = emit_from_ring(avail);
+        }
+    }
+    avail = emit_from_ring(avail);
+    (void)avail;
+    std::fclose(fp);
+    std::printf("[gen-iq66] wrote %s: %u frames (%llu samples, %.2f s @ 27 MS/s)\n",
+                out_path, (unsigned)seq, (unsigned long long)total_out, double(total_out) / 27000000.0);
+    return 0;
+}
+
+static int run_cp_s4_continuity_test() {
+    const uint32_t CHUNK = 21152u;
+    const uint32_t PKTS  = 40u;
+    const uint32_t TOTAL = CHUNK * PKTS;
+    const uint32_t TOTAL_IN = TOTAL + (31u * TOTAL) / 225u + 16u;
+    std::vector<uint32_t> raw_in(TOTAL_IN * 2u, 0u);
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int32_t> dist(-100, 100);
+    for (uint32_t i = 0; i < TOTAL_IN; i++) {
+        int8_t b[8];
+        for (int a = 0; a < 8; a++) b[a] = int8_t(dist(rng));
+        raw_in[2u * i] = uint32_t(uint8_t(b[0])) | (uint32_t(uint8_t(b[1])) << 8) |
+                         (uint32_t(uint8_t(b[2])) << 16) | (uint32_t(uint8_t(b[3])) << 24);
+        raw_in[2u * i + 1u] = uint32_t(uint8_t(b[4])) | (uint32_t(uint8_t(b[5])) << 8) |
+                              (uint32_t(uint8_t(b[6])) << 16) | (uint32_t(uint8_t(b[7])) << 24);
+    }
+
+    ap_mrc4_t mrc;
+    ap_mrc4_reset(&mrc);
+    mrc.wr[0] = 52; mrc.wi[0] = -19;
+    mrc.wr[1] = -31; mrc.wi[1] = 44;
+    mrc.wr[2] = 63; mrc.wi[2] = 12;
+    mrc.wr[3] = 28; mrc.wi[3] = -37;
+    ap_mrc4_pack_weights(&mrc);
+
+    const size_t out_bytes = (size_t(TOTAL) * 3u) / 2u;
+    std::vector<uint8_t> ref_out(out_bytes), blk_out(out_bytes);
+    const uint32_t shift_s4 = 8u;
+
+    /* Untiled continuous single-pass reference over raw_in */
+    std::vector<uint32_t> linear_ref(TOTAL_IN, 0u);
+    ap_mrc4_combine_span_ring(&mrc.wr01, raw_in.data(), TOTAL_IN * 8u, 0u, TOTAL_IN, linear_ref.data());
+    cp_hdz27_t cp_ref;
+    cp_hdz27_reset(&cp_ref);
+    cp_hdz27_run_iq66_s4(&cp_ref, linear_ref.data(), TOTAL, shift_s4, ref_out.data());
+
+    /* Tiled + horizontal 40/60 AP/CP split on wrapping SHARERAM ring */
+    const uint32_t RING_SAMPLES = 92160u;
+    const uint32_t RING_BYTES   = RING_SAMPLES * 8u;
+    std::vector<uint32_t> ring(RING_SAMPLES * 2u, 0u);
+    size_t in_cursor = 0;
+    auto fill_ring4 = [&](uint32_t dst_byte_off, uint32_t bytes) {
+        uint32_t words = bytes / 8u;
+        uint32_t idx   = dst_byte_off / 8u;
+        for (uint32_t k = 0; k < words && in_cursor < TOTAL_IN; k++, in_cursor++) {
+            uint32_t pos = (idx * 2u) % (RING_SAMPLES * 2u);
+            ring[pos]      = raw_in[2u * in_cursor];
+            ring[pos + 1u] = raw_in[2u * in_cursor + 1u];
+            idx = (idx + 1u) % RING_SAMPLES;
+        }
+    };
+    fill_ring4(0u, RING_BYTES);
+
+    uint32_t tile[304], out_tile[100];
+    uint32_t rd_bytes = 0u, ph = 0u;
+    for (uint32_t p = 0; p < PKTS; p++) {
+        const uint32_t n_ap   = ((CHUNK * 12u / 25u) & ~63u) + 32u;
+        const uint32_t n_cp   = CHUNK - n_ap;
+        const uint32_t adv_ap = n_ap + (ph + 31u * n_ap) / 225u;
+        const uint32_t ph_cp  = (ph + 31u * n_ap) % 225u;
+        const uint32_t rd_cp  = (rd_bytes + adv_ap * 8u) % RING_BYTES;
+        uint8_t *const dst    = blk_out.data() + p * ((CHUNK * 3u) / 2u);
+
+        (void)cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_bytes, ph, n_ap,
+                                       shift_s4, dst, tile, out_tile);
+        (void)cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_cp, ph_cp, n_cp,
+                                       shift_s4, dst + (n_ap >> 1) * 3u, tile, nullptr);
+
+        const uint32_t adv_all  = CHUNK + (ph + 31u * CHUNK) / 225u;
+        const uint32_t consumed = adv_all * 8u;
+        fill_ring4(rd_bytes, consumed);
+        rd_bytes = (rd_bytes + consumed) % RING_BYTES;
+        ph       = (ph + 31u * CHUNK) % 225u;
+    }
+
+    int diffs = 0;
+    for (size_t i = 0; i < out_bytes; i++) {
+        if (ref_out[i] != blk_out[i]) diffs++;
+    }
+    const bool pass = diffs == 0;
+    std::printf("[%-38s] bytes=%zu diffs=%d %s\n", "CP_OP_HDZ27_MRC4_IQ66 Continuity",
+                out_bytes, diffs, pass ? "ok" : "FAIL");
+    return pass ? 0 : 1;
+}
+
+static int run_sparrow2_mrc4_e2e_test(const char *label, bool clip_ant0) {
+    kp::hdztx::Options opt;
+    opt.mode = &hdz::k720p60;
+    opt.offset_hz = -15500.0;
+    opt.status = 0x99;
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+
+    std::vector<int16_t> iq3072;
+    resample_40_to_3072_hq(iq40, iq3072);
+
+    const size_t n3072 = iq3072.size() / 2;
+    double tx_peak = 1.0;
+    for (size_t i = 0; i < iq3072.size(); i += 16) {
+        double a = std::abs(double(iq3072[i]));
+        if (a > tx_peak) tx_peak = a;
+    }
+    const double base_scale = 110.0 / tx_peak;
+    const double ang_deg[4] = { 0.0, 73.0, -141.0, 162.0 };
+    const double gain[4] = { clip_ant0 ? 6.0 : 0.65, 1.00, 0.80, 0.45 };
+    double cr[4], ci[4];
+    for (int a = 0; a < 4; a++) {
+        double rad = ang_deg[a] * (M_PI / 180.0);
+        cr[a] = gain[a] * base_scale * std::cos(rad);
+        ci[a] = gain[a] * base_scale * std::sin(rad);
+    }
+
+    const uint32_t RING_SAMPLES = 92160u;
+    const uint32_t RING_BYTES = RING_SAMPLES * 8u;
+    std::vector<uint32_t> ring(RING_SAMPLES * 2u, 0u);
+    std::mt19937 rng(clip_ant0 ? 9001u : 1337u);
+    std::normal_distribution<double> noise(0.0, 1.1);
+
+    size_t in_cursor = 0;
+    auto fill_ring4 = [&](uint32_t dst_byte_off, uint32_t bytes) {
+        uint32_t words = bytes / 8u;
+        uint32_t idx = dst_byte_off / 8u;
+        for (uint32_t k = 0; k < words && in_cursor < n3072; k++, in_cursor++) {
+            const double xi = double(iq3072[2 * in_cursor]);
+            const double xq = double(iq3072[2 * in_cursor + 1]);
+            int8_t b[8];
+            for (int a = 0; a < 4; a++) {
+                double yi = cr[a] * xi - ci[a] * xq + noise(rng);
+                double yq = cr[a] * xq + ci[a] * xi + noise(rng);
+                long li = std::lround(yi), lq = std::lround(yq);
+                b[2 * a]     = int8_t(std::clamp(li, -128L, 127L));
+                b[2 * a + 1] = int8_t(std::clamp(lq, -128L, 127L));
+            }
+            uint32_t w0 = uint32_t(uint8_t(b[0])) | (uint32_t(uint8_t(b[1])) << 8) |
+                          (uint32_t(uint8_t(b[2])) << 16) | (uint32_t(uint8_t(b[3])) << 24);
+            uint32_t w1 = uint32_t(uint8_t(b[4])) | (uint32_t(uint8_t(b[5])) << 8) |
+                          (uint32_t(uint8_t(b[6])) << 16) | (uint32_t(uint8_t(b[7])) << 24);
+            uint32_t pos = (idx * 2u) % (RING_SAMPLES * 2u);
+            ring[pos] = w0;
+            ring[pos + 1u] = w1;
+            idx = (idx + 1u) % RING_SAMPLES;
+        }
+    };
+    fill_ring4(0u, RING_BYTES);
+
+    ap_mrc4_t mrc;
+    ap_mrc4_reset(&mrc);
+
+    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, HDZ_BAND_WIDE);
+    hdz_resampler_t rs;
+    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, HDZ_BAND_WIDE) < 0) return 1;
+    if (hdz_frontend_start_thread(fe) < 0) return 1;
+
+    CheckCtx ctx;
+    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    const uint32_t FR27 = 21152u;
+    uint32_t tile[304], out_tile[100];
+    std::vector<uint8_t> pkt(iqp_payload_bytes(IQP_FMT_IQ66_27M, FR27) + 4u);
+    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+
+    uint32_t rd_bytes = 0u, ph = 0u, shift = 99u, upd_cnt = 0u, prev_pk = 0u;
+    while (in_cursor < n3072) {
+        const uint32_t adv = FR27 + (ph + 31u * FR27) / 225u;
+        if (!mrc.have || (upd_cnt++ & 7u) == 0u) ap_mrc4_update(&mrc, ring.data(), RING_BYTES, rd_bytes, adv + 3u);
+        if (shift > 6u) shift = iqp_pick_shift(IQP_FMT_IQ66_27M, mrc.rf_peak * 2u, IQP_SHIFT_MAX_IQ66 + 1u);
+        else            shift = iqp_pick_shift(IQP_FMT_IQ66_27M, prev_pk, shift);
+        if (shift < 2u) shift = 2u;
+        else if (shift > 6u) shift = 6u;
+
+        const uint32_t n_ap   = ((FR27 * 12u / 25u) & ~63u) + 32u;
+        const uint32_t n_cp   = FR27 - n_ap;
+        const uint32_t adv_ap = n_ap + (ph + 31u * n_ap) / 225u;
+        const uint32_t ph_cp  = (ph + 31u * n_ap) % 225u;
+        const uint32_t rd_cp  = (rd_bytes + adv_ap * 8u) % RING_BYTES;
+
+        prev_pk = cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_bytes, ph, n_ap,
+                                           shift + 4u, pkt.data(), tile, out_tile);
+        (void)cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_cp, ph_cp, n_cp,
+                                       shift + 4u, pkt.data() + (n_ap >> 1) * 3u, tile, nullptr);
+
+        const uint32_t consumed = adv * 8u;
+        fill_ring4(rd_bytes, consumed);
+        rd_bytes = (rd_bytes + consumed) % RING_BYTES;
+        ph       = (ph + 31u * FR27) % 225u;
+
+        size_t ns = hdz_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(shift), rs_out.data());
+        hdz_frontend_push_resampled(fe, rs_out.data(), ns, on_frame_check, &ctx);
+    }
+    hdz_frontend_drain(fe);
+
+    hdz_status_t st;
+    hdz_frontend_status(fe, &st);
+    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    const bool ant0_zeroed = !clip_ant0 || (mrc.wr[0] == 0 && mrc.wi[0] == 0);
+    const bool pass = st.locked && st.dropped == 0u && ctx.frames >= 5 &&
+                      ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
+                      st.evm_db <= -21.0 && ant0_zeroed &&
+                      osd->packets > 0u && osd->have_status && osd->status[0] == 0x99u;
+    std::printf("[%-38s] locked=%d mode=%s ref=%u wr0=(%d,%d) frames=%d row_mis=%d evm=%.1fdB %s\n",
+                label, st.locked, st.mode ? st.mode->name : "?",
+                mrc.ref, mrc.wr[0], mrc.wi[0],
+                ctx.frames, ctx.row_mismatches, st.evm_db, pass ? "ok" : "FAIL");
+    hdz_resampler_free(&rs);
+    hdz_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
     hdz_blocks_init();
+    if (argc >= 3 && std::strcmp(argv[1], "--gen-iq66") == 0) {
+        int vf = (argc >= 4) ? std::atoi(argv[3]) : 120;
+        return generate_iq66_bench(argv[2], vf);
+    }
     int fail = check_channels();
     fail |= run_40m_test("40M 540p60 Narrow", hdz::k540p60, HDZ_BAND_NARROW, 0x33);
     fail |= run_40m_test("40M 720p60 Wide",   hdz::k720p60, HDZ_BAND_WIDE,   0x99);
@@ -456,6 +1022,16 @@ int main() {
     /* Sparrow2 CP offload (30.72 MS/s -> 27.00 MS/s polyphase + 1:1 bypass) */
     fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 Wide",           hdz::k720p60, HDZ_BAND_WIDE,   0x99,  -15500.0);
     fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 -500kHz LO",     hdz::k720p60, HDZ_BAND_WIDE,   0x99, -515500.0);
+    /* Sparrow2 CP offload IQ88 (8-bit + wider filter + adaptive MMSE reg + streaming row IDCT) */
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ88 720p60 Wide",         hdz::k720p60, HDZ_BAND_WIDE, 0x99,  -15500.0,  0.0, false);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ88 720p60 -500kHz+bw5",  hdz::k720p60, HDZ_BAND_WIDE, 0x99, -515500.0, 28.0, false);
+    /* Sparrow2 CP offload IQ66 (6-bit packed 40.5 MB/s + wider filter + streaming row IDCT) */
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 Wide",         hdz::k720p60, HDZ_BAND_WIDE, 0x99,  -15500.0,  0.0, true);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 -500kHz+bw5",  hdz::k720p60, HDZ_BAND_WIDE, 0x99, -515500.0, 28.0, true);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 Quad Switch",   hdz::k720p60, HDZ_BAND_WIDE, 0x99,  -15500.0,  0.0, true, true);
+    fail |= run_cp_s4_continuity_test();
+    fail |= run_sparrow2_mrc4_e2e_test("Sparrow2 MRC4 + CP S4 720p60 Wide", false);
+    fail |= run_sparrow2_mrc4_e2e_test("Sparrow2 MRC4 + CP S4 1-Ant Clip",  true);
     std::printf("RESULT: %s\n", fail ? "FAIL" : "ALL PASS");
     return fail;
 }

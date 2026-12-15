@@ -3,6 +3,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "hdz_frontend.h"
 #include "hdz_channel.h"
 #include "hdz_fft.h"
@@ -12,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -35,7 +42,7 @@
 #define UNREAD_LIM   8
 #define UNREAD_EVERY 64
 #define MOVES_UNREAD 3u
-#define GAIN_EVERY   16
+#define GAIN_EVERY   32
 #define BAD_SYM      0.016f
 #define KP_LOOP      0.1
 #define KI_LOOP      0.0025
@@ -53,6 +60,7 @@ typedef struct {
     int      pil_fft[24];
     int      comb[112];
     uint8_t  data[HDZ_N], scale[HDZ_N], all_data[HDZ_N], band[HDZ_N];
+    uint16_t all_data_m[HDZ_N];
     float    scale_f[HDZ_N], all_data_f[HDZ_N];
     float    pil_f[24], pil_off[24], pil_k[24], pil_sk, pil_inv_denom;
     int      occupied[HDZ_N], n_occupied;
@@ -61,6 +69,13 @@ typedef struct {
     uint8_t  gx[4][HDZ_N], gx_cell[4][HDZ_N];
     uint16_t cell[4][HDZ_N];
     int      n_cell[4];
+#if defined(__aarch64__)
+    uint16_t scale_m[HDZ_EQ_NB];
+    uint16_t cell_base[4][64];
+    uint8_t  cell_wide[4][64];
+    uint8_t  cell_idx[4][64][16];
+    int      cell_blks[4];
+#endif
 } layout_t;
 
 static layout_t g_lay;
@@ -97,8 +112,13 @@ static void layout_init(void) {
         g_lay.n_all_data += g_lay.all_data[j];
         g_lay.scale_f[j] = (float)g_lay.scale[j];
         g_lay.all_data_f[j] = (float)g_lay.all_data[j];
+        g_lay.all_data_m[j] = g_lay.all_data[j] ? 0xffffu : 0u;
         if (k >= -8 && k <= 3 && k != 0) g_lay.hole[g_lay.n_hole++] = k;
     }
+#if defined(__aarch64__)
+    for (int j = 0; j < HDZ_EQ_NB; j++)
+        g_lay.scale_m[j] = g_lay.scale[B0 + j] ? 0xffffu : 0u;
+#endif
     for (int ph = 0; ph < 4; ph++) {
         for (int j = HDZ_N - 1; j >= 0; j--) {
             int fi = HDZ_XOR_PATTERN[ph][j] >> 2;
@@ -111,6 +131,26 @@ static void layout_init(void) {
         }
         for (int i = 0; i < g_lay.n_cell[ph]; i++)
             g_lay.gx_cell[ph][i] = g_lay.gx[ph][g_lay.cell[ph][i]];
+#if defined(__aarch64__)
+        int blks = g_lay.n_cell[ph] / 16;
+        if (blks > 64) blks = 64;
+        g_lay.cell_blks[ph] = blks;
+        for (int b = 0; b < blks; b++) {
+            uint16_t min_j = HDZ_N, max_j = 0;
+            for (int k = 0; k < 16; k++) {
+                const uint16_t j = g_lay.cell[ph][16 * b + k];
+                if (j < min_j) min_j = j;
+                if (j > max_j) max_j = j;
+            }
+            const int span = (int)max_j - (int)min_j;
+            g_lay.cell_base[ph][b] = min_j;
+            if (span < 32 && (int)min_j + 32 <= HDZ_N) g_lay.cell_wide[ph][b] = 0;
+            else if (span < 64 && (int)min_j + 64 <= HDZ_N) g_lay.cell_wide[ph][b] = 1;
+            else g_lay.cell_wide[ph][b] = 2;
+            for (int k = 0; k < 16; k++)
+                g_lay.cell_idx[ph][b][k] = (uint8_t)(g_lay.cell[ph][16 * b + k] - min_j);
+        }
+#endif
     }
     g_lay_ready = 1;
 }
@@ -186,6 +226,35 @@ static float corr_add(const float *restrict x, const float *restrict y,
 
 #if defined(__aarch64__)
 #define HDZ_FP16 __attribute__((target("fullfp16")))
+_Static_assert(HDZ_RING_F16_SCALE == HDZ_FFT_H_SCALE, "f16 ring scale must match FFT scale");
+
+HDZ_FP16 static float corr_add_f16(const hdz_cf16_t *restrict x, const hdz_cf16_t *restrict y,
+                                   float *restrict fr, float *restrict fi, int n) {
+    const float16_t *xp = (const float16_t *)x, *yp = (const float16_t *)y;
+    float32x4_t pwv = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float16x8x2_t xv = vld2q_f16(xp + 2 * i), yv = vld2q_f16(yp + 2 * i);
+        for (int h = 0; h < 2; h++) {
+            const float32x4_t xr = h ? vcvt_f32_f16(vget_high_f16(xv.val[0])) : vcvt_f32_f16(vget_low_f16(xv.val[0]));
+            const float32x4_t xi = h ? vcvt_f32_f16(vget_high_f16(xv.val[1])) : vcvt_f32_f16(vget_low_f16(xv.val[1]));
+            const float32x4_t yr = h ? vcvt_f32_f16(vget_high_f16(yv.val[0])) : vcvt_f32_f16(vget_low_f16(yv.val[0]));
+            const float32x4_t yi = h ? vcvt_f32_f16(vget_high_f16(yv.val[1])) : vcvt_f32_f16(vget_low_f16(yv.val[1]));
+            const int off = i + 4 * h;
+            vst1q_f32(fr + off, vfmaq_f32(vfmaq_f32(vld1q_f32(fr + off), xr, yr), xi, yi));
+            vst1q_f32(fi + off, vfmsq_f32(vfmaq_f32(vld1q_f32(fi + off), xi, yr), xr, yi));
+            pwv = vfmaq_f32(vfmaq_f32(pwv, xr, xr), xi, xi);
+        }
+    }
+    float pw = vaddvq_f32(pwv);
+    for (; i < n; i++) {
+        const float xr = (float)x[i].re, xi = (float)x[i].im, yr = (float)y[i].re, yi = (float)y[i].im;
+        fr[i] += xr * yr + xi * yi;
+        fi[i] += xi * yr - xr * yi;
+        pw += xr * xr + xi * xi;
+    }
+    return pw;
+}
 /* exp(i(a + b k)) for k = 0..7 in two vectors and the turn to k + 8: the rotations below make their oscillator as
  * they go, where a separate pass of hdz_ramp wrote and read back 8 KB a symbol (on the goggles it cost the tracker
  * as much as the rotations themselves). Chains of 128 steps: a float error of about 1e-5, far below the signal's. */
@@ -219,15 +288,17 @@ static inline void osc8_step(osc8_t *o) {
     }
 }
 
-/* y = x (interleaved, conjugated when conj) * exp(i(a + b k)), into split arrays */
-static void turn_c_ramp(const float *restrict x, float *restrict yr, float *restrict yi, int n, int conj, double a, double b) {
-    osc8_t o = osc8(a, b);
+/* y = x (hdz_cf16_t, pre-scaled by HDZ_RING_F16_SCALE, conjugated when conj) * exp(i(a + b k)) / HDZ_RING_F16_SCALE, into split float32 arrays */
+HDZ_FP16 static void turn_c_ramp_from_f16(const hdz_cf16_t *restrict x, float *restrict yr, float *restrict yi,
+                                          int n, int conj, double a, double b) {
+    osc8_t o = osc8_scaled(a, b, 1.0 / (double)HDZ_RING_F16_SCALE);
     const float32x4_t sg = vdupq_n_f32(conj ? -1.0f : 1.0f);
     int k = 0;
     for (; k + 8 <= n; k += 8, osc8_step(&o)) {
+        const float16x8x2_t v = vld2q_f16((const float16_t *)(x + k));
         for (int h = 0; h < 2; h++) {
-            const float32x4x2_t v = vld2q_f32(x + 2 * (k + 4 * h));
-            const float32x4_t p = v.val[0], q = vmulq_f32(v.val[1], sg);
+            const float32x4_t p = h ? vcvt_f32_f16(vget_high_f16(v.val[0])) : vcvt_f32_f16(vget_low_f16(v.val[0]));
+            const float32x4_t q = vmulq_f32(h ? vcvt_f32_f16(vget_high_f16(v.val[1])) : vcvt_f32_f16(vget_low_f16(v.val[1])), sg);
             vst1q_f32(yr + k + 4 * h, vfmsq_f32(vmulq_f32(p, o.r[h]), q, o.i[h]));
             vst1q_f32(yi + k + 4 * h, vfmaq_f32(vmulq_f32(p, o.i[h]), q, o.r[h]));
         }
@@ -235,14 +306,14 @@ static void turn_c_ramp(const float *restrict x, float *restrict yr, float *rest
     float cr[8], ci[8];
     vst1q_f32(cr, o.r[0]); vst1q_f32(cr + 4, o.r[1]); vst1q_f32(ci, o.i[0]); vst1q_f32(ci + 4, o.i[1]);
     for (int t = 0; k < n; k++, t++) {
-        const float p = x[2 * k], q = conj ? -x[2 * k + 1] : x[2 * k + 1];
+        const float p = (float)x[k].re, q = conj ? -(float)x[k].im : (float)x[k].im;
         yr[k] = p * cr[t] - q * ci[t];
         yi[k] = p * ci[t] + q * cr[t];
     }
 }
 
-/* y = x (interleaved, conjugated when conj) * exp(i(a + b k)) * HDZ_FFT_H_SCALE, into split FP16 arrays */
-HDZ_FP16 static void turn_c_ramp_f16(const float *restrict x, float16_t *restrict yr, float16_t *restrict yi,
+/* y = x (hdz_cf16_t already scaled by HDZ_RING_F16_SCALE == HDZ_FFT_H_SCALE, conjugated when conj) * exp(i(a + b k)), into split FP16 arrays */
+HDZ_FP16 static void turn_c_ramp_f16(const hdz_cf16_t *restrict x, float16_t *restrict yr, float16_t *restrict yi,
                                      int n, int conj, double a, double b) {
     float sa, ca, sb, cb;
     sincos_fast(wrap_fast((float)a), &sa, &ca);
@@ -277,11 +348,8 @@ HDZ_FP16 static void turn_c_ramp_f16(const float *restrict x, float16_t *restric
         if (blk_end > n) blk_end = n;
         if (!conj) {
             for (; k + 8 <= blk_end; k += 8) {
-                const float32x4x2_t v0 = vld2q_f32(x + 2 * k), v1 = vld2q_f32(x + 2 * k + 8);
-                const float16x8_t p_h = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(v0.val[0], HDZ_FFT_H_SCALE)),
-                                                     vcvt_f16_f32(vmulq_n_f32(v1.val[0], HDZ_FFT_H_SCALE)));
-                const float16x8_t q_h = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(v0.val[1], HDZ_FFT_H_SCALE)),
-                                                     vcvt_f16_f32(vmulq_n_f32(v1.val[1], HDZ_FFT_H_SCALE)));
+                const float16x8x2_t v = vld2q_f16((const float16_t *)(x + k));
+                const float16x8_t p_h = v.val[0], q_h = v.val[1];
                 vst1q_f16(yr + k, vfmsq_f16(vmulq_f16(p_h, or_h), q_h, oi_h));
                 vst1q_f16(yi + k, vfmaq_f16(vmulq_f16(p_h, oi_h), q_h, or_h));
                 const float16x8_t nr = vfmsq_f16(vmulq_f16(or_h, w8r_h), oi_h, w8i_h);
@@ -290,11 +358,8 @@ HDZ_FP16 static void turn_c_ramp_f16(const float *restrict x, float16_t *restric
             }
         } else {
             for (; k + 8 <= blk_end; k += 8) {
-                const float32x4x2_t v0 = vld2q_f32(x + 2 * k), v1 = vld2q_f32(x + 2 * k + 8);
-                const float16x8_t p_h = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(v0.val[0], HDZ_FFT_H_SCALE)),
-                                                     vcvt_f16_f32(vmulq_n_f32(v1.val[0], HDZ_FFT_H_SCALE)));
-                const float16x8_t q_h = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(v0.val[1], HDZ_FFT_H_SCALE)),
-                                                     vcvt_f16_f32(vmulq_n_f32(v1.val[1], HDZ_FFT_H_SCALE)));
+                const float16x8x2_t v = vld2q_f16((const float16_t *)(x + k));
+                const float16x8_t p_h = v.val[0], q_h = v.val[1];
                 vst1q_f16(yr + k, vfmaq_f16(vmulq_f16(p_h, or_h), q_h, oi_h));
                 vst1q_f16(yi + k, vfmsq_f16(vmulq_f16(p_h, oi_h), q_h, or_h));
                 const float16x8_t nr = vfmsq_f16(vmulq_f16(or_h, w8r_h), oi_h, w8i_h);
@@ -306,8 +371,8 @@ HDZ_FP16 static void turn_c_ramp_f16(const float *restrict x, float16_t *restric
             float16_t cr_h[8], ci_h[8];
             vst1q_f16(cr_h, or_h); vst1q_f16(ci_h, oi_h);
             for (int q = 0; k < blk_end; k++, q++) {
-                const float xp = x[2 * k] * HDZ_FFT_H_SCALE;
-                const float xq = (conj ? -x[2 * k + 1] : x[2 * k + 1]) * HDZ_FFT_H_SCALE;
+                const float xp = (float)x[k].re;
+                const float xq = conj ? -(float)x[k].im : (float)x[k].im;
                 const float rc = (float)cr_h[q], ic = (float)ci_h[q];
                 yr[k] = (float16_t)(xp * rc - xq * ic);
                 yi[k] = (float16_t)(xp * ic + xq * rc);
@@ -342,36 +407,62 @@ HDZ_FP16 static float turn_to_ramp_f16(const float16_t *restrict xr, const float
     const float32x4_t ur0 = vld1q_f32(u_r), ur1 = vld1q_f32(u_r + 4);
     const float32x4_t ui0 = vld1q_f32(u_i), ui1 = vld1q_f32(u_i + 4);
     const float16x8_t w8r_h = vdupq_n_f16((float16_t)w8r), w8i_h = vdupq_n_f16((float16_t)w8i);
+    const float16x8_t w16r_h = vdupq_n_f16((float16_t)w16r), w16i_h = vdupq_n_f16((float16_t)w16i);
     const float16x8_t s0625 = vdupq_n_f16((float16_t)0.0625f);
     float32x4_t acc = vdupq_n_f32(0.0f);
     float tail_bp = 0.0f;
     int k = 0;
     while (k < n) {
         const float c_r = (float)cr, c_i = (float)ci;
-        const float32x4_t r0 = vfmsq_n_f32(vmulq_n_f32(ur0, c_r), ui0, c_i);
-        const float32x4_t r1 = vfmsq_n_f32(vmulq_n_f32(ur1, c_r), ui1, c_i);
-        const float32x4_t q0 = vfmaq_n_f32(vmulq_n_f32(ur0, c_i), ui0, c_r);
-        const float32x4_t q1 = vfmaq_n_f32(vmulq_n_f32(ur1, c_i), ui1, c_r);
-        float16x8_t or_h = vcombine_f16(vcvt_f16_f32(r0), vcvt_f16_f32(r1));
-        float16x8_t oi_h = vcombine_f16(vcvt_f16_f32(q0), vcvt_f16_f32(q1));
+        const float c1_r = (float)(cr * w8r - ci * w8i), c1_i = (float)(cr * w8i + ci * w8r);
+        float16x8_t or0 = vcombine_f16(vcvt_f16_f32(vfmsq_n_f32(vmulq_n_f32(ur0, c_r), ui0, c_i)),
+                                      vcvt_f16_f32(vfmsq_n_f32(vmulq_n_f32(ur1, c_r), ui1, c_i)));
+        float16x8_t oi0 = vcombine_f16(vcvt_f16_f32(vfmaq_n_f32(vmulq_n_f32(ur0, c_i), ui0, c_r)),
+                                      vcvt_f16_f32(vfmaq_n_f32(vmulq_n_f32(ur1, c_i), ui1, c_r)));
+        float16x8_t or1 = vcombine_f16(vcvt_f16_f32(vfmsq_n_f32(vmulq_n_f32(ur0, c1_r), ui0, c1_i)),
+                                      vcvt_f16_f32(vfmsq_n_f32(vmulq_n_f32(ur1, c1_r), ui1, c1_i)));
+        float16x8_t oi1 = vcombine_f16(vcvt_f16_f32(vfmaq_n_f32(vmulq_n_f32(ur0, c1_i), ui0, c1_r)),
+                                      vcvt_f16_f32(vfmaq_n_f32(vmulq_n_f32(ur1, c1_i), ui1, c1_r)));
+        float16x8_t acc0 = vdupq_n_f16((float16_t)0.0f), acc1 = vdupq_n_f16((float16_t)0.0f);
         int blk_end = k + 128;
         if (blk_end > n) blk_end = n;
+        for (; k + 16 <= blk_end; k += 16) {
+            const float16x8_t hr0 = vld1q_f16(xr + k), hi0 = vld1q_f16(xi + k);
+            const float16x8_t hr1 = vld1q_f16(xr + k + 8), hi1 = vld1q_f16(xi + k + 8);
+            const float16x8_t yr0 = vfmsq_f16(vmulq_f16(hr0, or0), hi0, oi0);
+            const float16x8_t yi0 = vfmaq_f16(vmulq_f16(hr0, oi0), hi0, or0);
+            const float16x8_t yr1 = vfmsq_f16(vmulq_f16(hr1, or1), hi1, oi1);
+            const float16x8_t yi1 = vfmaq_f16(vmulq_f16(hr1, oi1), hi1, or1);
+            vst1q_f16(yr + k, yr0); vst1q_f16(yi + k, yi0);
+            vst1q_f16(yr + k + 8, yr1); vst1q_f16(yi + k + 8, yi1);
+            const float16x8_t yr0s = vmulq_f16(yr0, s0625), yi0s = vmulq_f16(yi0, s0625);
+            const float16x8_t yr1s = vmulq_f16(yr1, s0625), yi1s = vmulq_f16(yi1, s0625);
+            acc0 = vaddq_f16(acc0, vfmaq_f16(vmulq_f16(yr0s, yr0s), yi0s, yi0s));
+            acc1 = vaddq_f16(acc1, vfmaq_f16(vmulq_f16(yr1s, yr1s), yi1s, yi1s));
+            const float16x8_t nr0 = vfmsq_f16(vmulq_f16(or0, w16r_h), oi0, w16i_h);
+            oi0 = vfmaq_f16(vmulq_f16(or0, w16i_h), oi0, w16r_h);
+            or0 = nr0;
+            const float16x8_t nr1 = vfmsq_f16(vmulq_f16(or1, w16r_h), oi1, w16i_h);
+            oi1 = vfmaq_f16(vmulq_f16(or1, w16i_h), oi1, w16r_h);
+            or1 = nr1;
+        }
         for (; k + 8 <= blk_end; k += 8) {
             const float16x8_t hr = vld1q_f16(xr + k), hi = vld1q_f16(xi + k);
-            const float16x8_t yr_v = vfmsq_f16(vmulq_f16(hr, or_h), hi, oi_h);
-            const float16x8_t yi_v = vfmaq_f16(vmulq_f16(hr, oi_h), hi, or_h);
+            const float16x8_t yr_v = vfmsq_f16(vmulq_f16(hr, or0), hi, oi0);
+            const float16x8_t yi_v = vfmaq_f16(vmulq_f16(hr, oi0), hi, or0);
             vst1q_f16(yr + k, yr_v);
             vst1q_f16(yi + k, yi_v);
             const float16x8_t yr_s = vmulq_f16(yr_v, s0625), yi_s = vmulq_f16(yi_v, s0625);
-            const float16x8_t p = vfmaq_f16(vmulq_f16(yr_s, yr_s), yi_s, yi_s);
-            acc = vaddq_f32(acc, vaddq_f32(vcvt_f32_f16(vget_low_f16(p)), vcvt_f32_f16(vget_high_f16(p))));
-            const float16x8_t nr = vfmsq_f16(vmulq_f16(or_h, w8r_h), oi_h, w8i_h);
-            oi_h = vfmaq_f16(vmulq_f16(or_h, w8i_h), oi_h, w8r_h);
-            or_h = nr;
+            acc0 = vaddq_f16(acc0, vfmaq_f16(vmulq_f16(yr_s, yr_s), yi_s, yi_s));
+            const float16x8_t nr = vfmsq_f16(vmulq_f16(or0, w8r_h), oi0, w8i_h);
+            oi0 = vfmaq_f16(vmulq_f16(or0, w8i_h), oi0, w8r_h);
+            or0 = nr;
         }
+        acc0 = vaddq_f16(acc0, acc1);
+        acc = vaddq_f32(acc, vaddq_f32(vcvt_f32_f16(vget_low_f16(acc0)), vcvt_f32_f16(vget_high_f16(acc0))));
         if (k < blk_end) {
             float16_t cr_h[8], ci_h[8];
-            vst1q_f16(cr_h, or_h); vst1q_f16(ci_h, oi_h);
+            vst1q_f16(cr_h, or0); vst1q_f16(ci_h, oi0);
             for (int q = 0; k < blk_end; k++, q++) {
                 const float pr_f = (float)xr[k], pi_f = (float)xi[k];
                 const float rc = (float)cr_h[q], ic = (float)ci_h[q];
@@ -390,10 +481,23 @@ HDZ_FP16 static float turn_to_ramp_f16(const float16_t *restrict xr, const float
     return vaddvq_f32(acc) + tail_bp;
 }
 
+static inline float32x4_t fe_neon_div1(float32x4_t a, float32x4_t b) {
+    float32x4_t r = vrecpeq_f32(b);
+    r = vmulq_f32(r, vrecpsq_f32(b, r));
+    return vmulq_f32(a, r);
+}
+
+static inline float32x4_t fe_neon_sqrt1(float32x4_t x) {
+    const uint32x4_t nz = vcgtq_f32(x, vdupq_n_f32(0.0f));
+    float32x4_t r = vrsqrteq_f32(x);
+    r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(x, r), r));
+    return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vmulq_f32(x, r)), nz));
+}
+
 static inline float32x4_t atan2_fast_v4(float32x4_t y, float32x4_t x) {
     const float32x4_t ax = vabsq_f32(x), ay = vabsq_f32(y);
     const float32x4_t mn = vminq_f32(ax, ay), mx = vmaxq_f32(ax, ay);
-    const float32x4_t t = vdivq_f32(mn, vaddq_f32(mx, vdupq_n_f32(1e-30f)));
+    const float32x4_t t = fe_neon_div1(mn, vaddq_f32(mx, vdupq_n_f32(1e-30f)));
     const float32x4_t u = vmulq_f32(t, t);
     float32x4_t p = vfmaq_n_f32(vdupq_n_f32(-0.0368986292f), u, 0.00782548295f);
     p = vfmaq_f32(vdupq_n_f32(0.0837415565f), u, p);
@@ -724,7 +828,7 @@ typedef struct {
     hdz_cf_t  band[HDZ_EQ_NB];
 #endif
     double    A, B;
-    float     dc;
+    float     dc, bp, hole_pw;
     uint64_t  sym;
     uint32_t  epoch;    /* the tracker's resets so far: a slot from before the last one is not this symbol's past */
     uint8_t   good;
@@ -772,7 +876,13 @@ struct hdz_frontend {
     hdz_resampler_t rs;
     hdz_cf_t  *rs_out;
     size_t     rs_out_cap;
-    hdz_cf_t  *ring;
+#if defined(__aarch64__)
+    hdz_cf16_t *ring;
+    hdz_cf16_t  fft_buf[HDZ_N];
+#else
+    hdz_cf_t   *ring;
+    hdz_cf_t    fft_buf[HDZ_N];
+#endif
     uint64_t   ny, acq_from;
 
     int        locked, conj, acq_d;
@@ -789,16 +899,17 @@ struct hdz_frontend {
     hdz_cf_t  *sq;
     uint8_t   *win_ph;
     float      ph_votes[4];
-    double     h2_sum_r[112], h2_sum_i[112];
+    float      h2_sum_r[112], h2_sum_i[112];
     int        h2_cnt[112];
     float      noise;
 
-    hdz_cf_t   fft_buf[HDZ_N], eq[HDZ_N];
+    hdz_cf_t   eq[HDZ_N];
     float      fr[HDZ_N], fi[HDZ_N], tr[HDZ_N], ti[HDZ_N];
 #if defined(__aarch64__)
     float16_t  fr_h[HDZ_N], fi_h[HDZ_N], tr_h[HDZ_N], ti_h[HDZ_N];
 #endif
     float      cr[HDZ_N], ci[HDZ_N];
+    float      rot_cr[HDZ_N], rot_ci[HDZ_N];
     double     pow_bins[HDZ_N];
     double     pow_avg;
 
@@ -826,10 +937,11 @@ struct hdz_frontend {
     uint8_t     eq_pil_ok[24];
     uint8_t    *cells;
     size_t      n_cells;
+    int         rows_emitted;
     hdz_datalink_t dl;
 
     uint64_t   frames, dropped, held;
-    uint64_t   track_us, eq_us, wait_us;
+    uint64_t   track_us, rot_us, eq_us, wait_us;
     double     evm_acc;
     float      signal;
     const hdz_mode_t *shown_mode;
@@ -848,19 +960,33 @@ struct hdz_frontend {
     uint32_t              epoch;
     uint64_t              eq_sym_in;
     float                 eq_h2r[HDZ_EQ_NC], eq_h2i[HDZ_EQ_NC], eq_cnt[HDZ_EQ_NC];
+    eq_msg_t              rot_q[EQ_Q];
+    _Alignas(64) uint64_t rot_head;
+    uint64_t              rot_tail_cache;
+    _Alignas(64) uint64_t rot_tail;
+    uint64_t              rot_head_cache;
+    _Alignas(64) int      rot_waits;
+    _Alignas(64) int      tr_waits;
+    int                   rot_stop;
+    pthread_t             rot_th;
+    pthread_mutex_t       rot_mu;
+    pthread_cond_t        rot_cv;
+
     eq_msg_t              q[EQ_Q];
     _Alignas(64) uint64_t q_head;
     uint64_t              q_tail_cache;
     _Alignas(64) uint64_t q_tail;
     uint64_t              q_head_cache;
     _Alignas(64) int      eq_waits;
-    _Alignas(64) int      tr_waits;
+    _Alignas(64) int      eq_prod_waits;
     int                   threaded, eq_stop;
     pthread_t             eq_th;
     pthread_mutex_t       q_mu;
     pthread_cond_t        q_cv;
     hdz_frame_cb_t        on_frame;
     void                 *on_ctx;
+    hdz_row_cb_t          on_row;
+    void                 *row_ctx;
 };
 
 static inline uint64_t fe_mono_us(void) {
@@ -883,6 +1009,7 @@ static void fe_fresh_symbols(hdz_frontend_t *fe) {
 static void fe_eq_reset(hdz_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
     if (!is_lock && fe->in_frame) fe->dropped++;
     fe->in_frame = 0;
+    fe->rows_emitted = 0;
     fe->special_run = 0;
     fe->unread = 0;
     fe->have_start = fe->have_odd = fe->rhythm = 0;
@@ -905,6 +1032,7 @@ static void fe_eq_reset(hdz_frontend_t *fe, int is_lock, int is_moved, uint32_t 
     fe->read_run = 0;
 }
 
+static void fe_rotate_in(hdz_frontend_t *fe, uint64_t slot);
 static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot);
 
 static void eq_run(hdz_frontend_t *fe, const eq_msg_t *m) {
@@ -914,42 +1042,78 @@ static void eq_run(hdz_frontend_t *fe, const eq_msg_t *m) {
 
 static inline void eq_wait_space(hdz_frontend_t *fe) {
     if (!fe->threaded) return;
-    if (fe->q_head - fe->q_tail_cache >= EQ_Q) {
-        fe->q_tail_cache = __atomic_load_n(&fe->q_tail, __ATOMIC_ACQUIRE);
-        if (fe->q_head - fe->q_tail_cache >= EQ_Q) {
-            pthread_mutex_lock(&fe->q_mu);
+    if (fe->rot_head - fe->rot_tail_cache >= EQ_Q) {
+        fe->rot_tail_cache = __atomic_load_n(&fe->rot_tail, __ATOMIC_ACQUIRE);
+        if (fe->rot_head - fe->rot_tail_cache >= EQ_Q) {
+            pthread_mutex_lock(&fe->rot_mu);
             __atomic_store_n(&fe->tr_waits, 1, __ATOMIC_SEQ_CST);
             const uint64_t w0 = fe_mono_us();
-            while (fe->q_head - __atomic_load_n(&fe->q_tail, __ATOMIC_SEQ_CST) >= EQ_Q) {
-                if (__atomic_load_n(&fe->eq_waits, __ATOMIC_RELAXED)) pthread_cond_broadcast(&fe->q_cv);
-                pthread_cond_wait(&fe->q_cv, &fe->q_mu);
+            while (fe->rot_head - __atomic_load_n(&fe->rot_tail, __ATOMIC_SEQ_CST) >= EQ_Q) {
+                if (__atomic_load_n(&fe->rot_waits, __ATOMIC_RELAXED)) pthread_cond_broadcast(&fe->rot_cv);
+                pthread_cond_wait(&fe->rot_cv, &fe->rot_mu);
             }
-            fe->q_tail_cache = __atomic_load_n(&fe->q_tail, __ATOMIC_RELAXED);
+            fe->rot_tail_cache = __atomic_load_n(&fe->rot_tail, __ATOMIC_RELAXED);
             fe->wait_us += fe_mono_us() - w0;
             __atomic_store_n(&fe->tr_waits, 0, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&fe->q_mu);
+            pthread_mutex_unlock(&fe->rot_mu);
         }
     }
 }
 
 static inline void eq_flush_wake(hdz_frontend_t *fe) {
-    if (fe->threaded && __atomic_load_n(&fe->eq_waits, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_lock(&fe->q_mu);
-        pthread_cond_broadcast(&fe->q_cv);
-        pthread_mutex_unlock(&fe->q_mu);
+    if (fe->threaded && __atomic_load_n(&fe->rot_waits, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&fe->rot_mu);
+        pthread_cond_broadcast(&fe->rot_cv);
+        pthread_mutex_unlock(&fe->rot_mu);
     }
 }
 
-/* on the tracker's side: hand a message over, or run it here when there is no equalizer thread */
-static void eq_send(hdz_frontend_t *fe, eq_msg_t m) {
-    if (!fe->threaded) { eq_run(fe, &m); return; }
-    eq_wait_space(fe);
+static void rot_send_to_eq(hdz_frontend_t *fe, eq_msg_t m) {
+    if (fe->q_head - fe->q_tail_cache >= EQ_Q) {
+        fe->q_tail_cache = __atomic_load_n(&fe->q_tail, __ATOMIC_ACQUIRE);
+        if (fe->q_head - fe->q_tail_cache >= EQ_Q) {
+            pthread_mutex_lock(&fe->q_mu);
+            __atomic_store_n(&fe->eq_prod_waits, 1, __ATOMIC_SEQ_CST);
+            while (fe->q_head - __atomic_load_n(&fe->q_tail, __ATOMIC_SEQ_CST) >= EQ_Q) {
+                if (__atomic_load_n(&fe->eq_waits, __ATOMIC_RELAXED)) pthread_cond_broadcast(&fe->q_cv);
+                pthread_cond_wait(&fe->q_cv, &fe->q_mu);
+            }
+            fe->q_tail_cache = __atomic_load_n(&fe->q_tail, __ATOMIC_RELAXED);
+            __atomic_store_n(&fe->eq_prod_waits, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&fe->q_mu);
+        }
+    }
     fe->q[fe->q_head % EQ_Q] = m;
-    __atomic_store_n(&fe->q_head, fe->q_head + 1, __ATOMIC_RELEASE);
-    if ((m.kind == EQ_RESET || (fe->q_head & 7u) == 0u) && __atomic_load_n(&fe->eq_waits, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_lock(&fe->q_mu);
-        pthread_cond_broadcast(&fe->q_cv);
-        pthread_mutex_unlock(&fe->q_mu);
+    const uint64_t nh = fe->q_head + 1;
+    __atomic_store_n(&fe->q_head, nh, __ATOMIC_RELEASE);
+    if (m.kind == EQ_RESET || (nh & 15u) == 0u) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&fe->eq_waits, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&fe->q_mu);
+            pthread_cond_broadcast(&fe->q_cv);
+            pthread_mutex_unlock(&fe->q_mu);
+        }
+    }
+}
+
+/* on the tracker's side: hand a message over, or run it here when there is no rotator/equalizer thread */
+static void eq_send(hdz_frontend_t *fe, eq_msg_t m) {
+    if (!fe->threaded) {
+        if (m.kind == EQ_SYM) fe_rotate_in(fe, m.slot);
+        eq_run(fe, &m);
+        return;
+    }
+    eq_wait_space(fe);
+    fe->rot_q[fe->rot_head % EQ_Q] = m;
+    const uint64_t nh = fe->rot_head + 1;
+    __atomic_store_n(&fe->rot_head, nh, __ATOMIC_RELEASE);
+    if (m.kind == EQ_RESET || (nh & 15u) == 0u) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&fe->rot_waits, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&fe->rot_mu);
+            pthread_cond_broadcast(&fe->rot_cv);
+            pthread_mutex_unlock(&fe->rot_mu);
+        }
     }
 }
 
@@ -959,21 +1123,124 @@ static void eq_reset(hdz_frontend_t *fe, int is_lock, int is_moved, uint32_t mov
     eq_send(fe, m);
 }
 
+static void fe_pin_core(int core) {
+#if defined(__linux__)
+    if (sysconf(_SC_NPROCESSORS_ONLN) >= 4) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(core, &cs);
+        sched_setaffinity(0, sizeof cs, &cs);
+    }
+#else
+    (void)core;
+#endif
+}
+
+static void *rot_thread(void *arg) {
+    hdz_frontend_t *fe = (hdz_frontend_t *)arg;
+    fe_pin_core(3);
+    int need_wake_eq = 0;
+    for (;;) {
+        uint64_t t = fe->rot_tail;
+        if (t == fe->rot_head_cache) {
+            fe->rot_head_cache = __atomic_load_n(&fe->rot_head, __ATOMIC_ACQUIRE);
+            if (t == fe->rot_head_cache) {
+                if (need_wake_eq) {
+                    need_wake_eq = 0;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (__atomic_load_n(&fe->eq_waits, __ATOMIC_ACQUIRE)) {
+                        pthread_mutex_lock(&fe->q_mu);
+                        pthread_cond_broadcast(&fe->q_cv);
+                        pthread_mutex_unlock(&fe->q_mu);
+                    }
+                }
+                for (int sp = 0; sp < 64; sp++) {
+#if defined(__aarch64__)
+                    __asm__ volatile("yield" ::: "memory");
+#endif
+                    fe->rot_head_cache = __atomic_load_n(&fe->rot_head, __ATOMIC_ACQUIRE);
+                    if (t != fe->rot_head_cache || __atomic_load_n(&fe->rot_stop, __ATOMIC_RELAXED)) break;
+                }
+                if (t == fe->rot_head_cache) {
+                    pthread_mutex_lock(&fe->rot_mu);
+                    __atomic_store_n(&fe->rot_waits, 1, __ATOMIC_SEQ_CST);
+                    while (t == (fe->rot_head_cache = __atomic_load_n(&fe->rot_head, __ATOMIC_SEQ_CST)) && !fe->rot_stop)
+                        pthread_cond_wait(&fe->rot_cv, &fe->rot_mu);
+                    __atomic_store_n(&fe->rot_waits, 0, __ATOMIC_RELEASE);
+                    const int stop = fe->rot_stop && t == fe->rot_head_cache;
+                    pthread_mutex_unlock(&fe->rot_mu);
+                    if (stop) break;
+                }
+                continue;
+            }
+        }
+        const uint64_t lim = fe->rot_head_cache;
+        uint64_t r_us = 0;
+        while (t < lim) {
+            const eq_msg_t m = fe->rot_q[t % EQ_Q];
+            if (m.kind == EQ_SYM) {
+                const uint64_t rt0 = fe_mono_us();
+                fe_rotate_in(fe, m.slot);
+                r_us += fe_mono_us() - rt0;
+            }
+            rot_send_to_eq(fe, m);
+            need_wake_eq = 1;
+            t++;
+            __atomic_store_n(&fe->rot_tail, t, __ATOMIC_RELEASE);
+            if ((t & 15u) == 0u || t == lim) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&fe->tr_waits, __ATOMIC_ACQUIRE)) {
+                    pthread_mutex_lock(&fe->rot_mu);
+                    pthread_cond_broadcast(&fe->rot_cv);
+                    pthread_mutex_unlock(&fe->rot_mu);
+                }
+            }
+        }
+        if (r_us) __atomic_fetch_add(&fe->rot_us, r_us, __ATOMIC_RELAXED);
+    }
+    if (__atomic_load_n(&fe->eq_waits, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&fe->q_mu);
+        pthread_cond_broadcast(&fe->q_cv);
+        pthread_mutex_unlock(&fe->q_mu);
+    }
+    return NULL;
+}
+
 static void *eq_thread(void *arg) {
     hdz_frontend_t *fe = (hdz_frontend_t *)arg;
+    fe_pin_core(2);
+#if defined(__linux__)
+    {
+        int pol = 0;
+        struct sched_param sp;
+        if (pthread_getschedparam(pthread_self(), &pol, &sp) == 0 && pol == SCHED_FIFO && sp.sched_priority < 6) {
+            sp.sched_priority = 6;
+            pthread_setschedparam(pthread_self(), pol, &sp);
+        }
+    }
+#endif
     for (;;) {
         uint64_t t = fe->q_tail;
         if (t == fe->q_head_cache) {
             fe->q_head_cache = __atomic_load_n(&fe->q_head, __ATOMIC_ACQUIRE);
             if (t == fe->q_head_cache) {
-                pthread_mutex_lock(&fe->q_mu);
-                __atomic_store_n(&fe->eq_waits, 1, __ATOMIC_SEQ_CST);
-                while (t == (fe->q_head_cache = __atomic_load_n(&fe->q_head, __ATOMIC_SEQ_CST)) && !fe->eq_stop)
-                    pthread_cond_wait(&fe->q_cv, &fe->q_mu);
-                __atomic_store_n(&fe->eq_waits, 0, __ATOMIC_RELEASE);
-                const int stop = fe->eq_stop && t == fe->q_head_cache;
-                pthread_mutex_unlock(&fe->q_mu);
-                if (stop) break;
+                for (int sp = 0; sp < 32; sp++) {
+#if defined(__aarch64__)
+                    __asm__ volatile("yield" ::: "memory");
+#endif
+                    fe->q_head_cache = __atomic_load_n(&fe->q_head, __ATOMIC_ACQUIRE);
+                    if (t != fe->q_head_cache || __atomic_load_n(&fe->eq_stop, __ATOMIC_RELAXED)) break;
+                }
+                if (t == fe->q_head_cache) {
+                    pthread_mutex_lock(&fe->q_mu);
+                    __atomic_store_n(&fe->eq_waits, 1, __ATOMIC_SEQ_CST);
+                    while (t == (fe->q_head_cache = __atomic_load_n(&fe->q_head, __ATOMIC_SEQ_CST)) && !fe->eq_stop)
+                        pthread_cond_wait(&fe->q_cv, &fe->q_mu);
+                    __atomic_store_n(&fe->eq_waits, 0, __ATOMIC_RELEASE);
+                    const int stop = fe->eq_stop && t == fe->q_head_cache;
+                    pthread_mutex_unlock(&fe->q_mu);
+                    if (stop) break;
+                }
                 continue;
             }
         }
@@ -983,10 +1250,13 @@ static void *eq_thread(void *arg) {
             eq_run(fe, &fe->q[t % EQ_Q]);
             t++;
             __atomic_store_n(&fe->q_tail, t, __ATOMIC_RELEASE);
-            if (__atomic_load_n(&fe->tr_waits, __ATOMIC_ACQUIRE)) {
-                pthread_mutex_lock(&fe->q_mu);
-                pthread_cond_broadcast(&fe->q_cv);
-                pthread_mutex_unlock(&fe->q_mu);
+            if ((t & 15u) == 0u || t == lim) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&fe->eq_prod_waits, __ATOMIC_ACQUIRE)) {
+                    pthread_mutex_lock(&fe->q_mu);
+                    pthread_cond_broadcast(&fe->q_cv);
+                    pthread_mutex_unlock(&fe->q_mu);
+                }
             }
         }
         __atomic_fetch_add(&fe->eq_us, fe_mono_us() - eq0, __ATOMIC_RELAXED);
@@ -1015,7 +1285,11 @@ static void fe_prefix_sums(const hdz_frontend_t *fe, uint64_t at, int syms, pref
             uint64_t mx = i > j ? i : j;
             uint64_t rem = RING_SZ - mx;
             int len = (int)((uint64_t)(HDZ_T - n) < rem ? (uint64_t)(HDZ_T - n) : rem);
+#if defined(__aarch64__)
+            ps->power += corr_add_f16(&fe->ring[i], &fe->ring[j], ps->re + n, ps->im + n, len);
+#else
             ps->power += corr_add((const float *)&fe->ring[i], (const float *)&fe->ring[j], ps->re + n, ps->im + n, len);
+#endif
             n += len;
         }
     }
@@ -1088,6 +1362,17 @@ static double fe_fft_symbol(hdz_frontend_t *fe, double start) {
 #if !defined(__aarch64__)
     hdz_ramp(fe->cr, fe->ci, HDZ_N, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
 #endif
+#if defined(__aarch64__)
+    const hdz_cf16_t *x = &fe->ring[at0];
+    if (at0 + HDZ_N > RING_SZ) {
+        size_t first = (size_t)(RING_SZ - at0);
+        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(hdz_cf16_t));
+        memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf16_t));
+        x = fe->fft_buf;
+    }
+    turn_c_ramp_from_f16(x, fe->fr, fe->fi, HDZ_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
+    hdz_fft1024_h(fe->fr, fe->fi, fe->tr, fe->ti);
+#else
     const hdz_cf_t *x = &fe->ring[at0];
     if (at0 + HDZ_N > RING_SZ) {
         size_t first = (size_t)(RING_SZ - at0);
@@ -1095,14 +1380,7 @@ static double fe_fft_symbol(hdz_frontend_t *fe, double start) {
         memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf_t));
         x = fe->fft_buf;
     }
-#if defined(__aarch64__)
-    turn_c_ramp((const float *)x, fe->fr, fe->fi, HDZ_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
-#else
     turn_c((const float *)x, fe->cr, fe->ci, fe->fr, fe->fi, HDZ_N, fe->conj);
-#endif
-#if defined(__aarch64__)
-    hdz_fft1024_h(fe->fr, fe->fi, fe->tr, fe->ti);
-#else
     hdz_fft1024(fe->fr, fe->fi, fe->tr, fe->ti);
 #endif
     return 2.0 * M_PI * (frac - BACK_SAMPLES) / HDZ_N;
@@ -1116,14 +1394,14 @@ static double fe_fft_symbol_track(hdz_frontend_t *fe, double start, float16_t *t
     fe->nco_phase = wrap_d(fe->nco_phase + 2.0 * M_PI * fe->cfo * ((double)i - fe->nco_at) / fe->fs);
     fe->nco_at = (double)i;
     uint64_t at0 = i & RING_MASK;
-    const hdz_cf_t *x = &fe->ring[at0];
+    const hdz_cf16_t *x = &fe->ring[at0];
     if (at0 + HDZ_N > RING_SZ) {
         size_t first = (size_t)(RING_SZ - at0);
-        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(hdz_cf_t));
-        memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf_t));
+        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(hdz_cf16_t));
+        memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf16_t));
         x = fe->fft_buf;
     }
-    turn_c_ramp_f16((const float *)x, fe->fr_h, fe->fi_h, HDZ_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
+    turn_c_ramp_f16(x, fe->fr_h, fe->fi_h, HDZ_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
     hdz_fft1024_h_f16(fe->fr_h, fe->fi_h, tr_out, ti_out);
     return 2.0 * M_PI * (frac - BACK_SAMPLES) / HDZ_N;
 }
@@ -1234,24 +1512,48 @@ HDZ_FP16 static float eq_pass1_f16(const float16_t *restrict br, const float16_t
                                    const float16_t *restrict gr_h, const float16_t *restrict gi_h,
                                    const uint16_t *restrict scale_m, float16_t *restrict eq_r, float16_t *restrict eq_i) {
     float32x4_t pw0 = vdupq_n_f32(0.0f), pw1 = vdupq_n_f32(0.0f);
-    for (int j = 0; j + 8 <= HDZ_EQ_NB; j += 8) {
-        const float16x8_t xr = vld1q_f16(br + j), xi = vld1q_f16(bi + j);
-        const float16x8_t gr = vld1q_f16(gr_h + j), gi = vld1q_f16(gi_h + j);
-        const float16x8_t er = vfmsq_f16(vmulq_f16(xr, gr), xi, gi);
-        const float16x8_t ei = vfmaq_f16(vmulq_f16(xr, gi), xi, gr);
-        vst1q_f16(eq_r + j, er);
-        vst1q_f16(eq_i + j, ei);
-        const float16x8_t p = vfmaq_f16(vmulq_f16(er, er), ei, ei);
-        const float16x8_t pm = vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(p), vld1q_u16(scale_m + j)));
-        pw0 = vaddq_f32(pw0, vcvt_f32_f16(vget_low_f16(pm)));
-        pw1 = vaddq_f32(pw1, vcvt_f32_f16(vget_high_f16(pm)));
+    for (int jb = 0; jb < HDZ_EQ_NB; jb += 64) {
+        const int je = (jb + 64 <= HDZ_EQ_NB) ? (jb + 64) : HDZ_EQ_NB;
+        float16x8_t acc0 = vdupq_n_f16((float16_t)0.0f), acc1 = vdupq_n_f16((float16_t)0.0f);
+        int j = jb;
+        for (; j + 16 <= je; j += 16) {
+            const float16x8_t xr0 = vld1q_f16(br + j), xi0 = vld1q_f16(bi + j);
+            const float16x8_t gr0 = vld1q_f16(gr_h + j), gi0 = vld1q_f16(gi_h + j);
+            const float16x8_t xr1 = vld1q_f16(br + j + 8), xi1 = vld1q_f16(bi + j + 8);
+            const float16x8_t gr1 = vld1q_f16(gr_h + j + 8), gi1 = vld1q_f16(gi_h + j + 8);
+            const float16x8_t er0 = vfmsq_f16(vmulq_f16(xr0, gr0), xi0, gi0);
+            const float16x8_t ei0 = vfmaq_f16(vmulq_f16(xr0, gi0), xi0, gr0);
+            const float16x8_t er1 = vfmsq_f16(vmulq_f16(xr1, gr1), xi1, gi1);
+            const float16x8_t ei1 = vfmaq_f16(vmulq_f16(xr1, gi1), xi1, gr1);
+            vst1q_f16(eq_r + j, er0); vst1q_f16(eq_i + j, ei0);
+            vst1q_f16(eq_r + j + 8, er1); vst1q_f16(eq_i + j + 8, ei1);
+            const float16x8_t p0 = vfmaq_f16(vmulq_f16(er0, er0), ei0, ei0);
+            const float16x8_t p1 = vfmaq_f16(vmulq_f16(er1, er1), ei1, ei1);
+            const float16x8_t pm0 = vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(p0), vld1q_u16(scale_m + j)));
+            const float16x8_t pm1 = vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(p1), vld1q_u16(scale_m + j + 8)));
+            acc0 = vfmaq_n_f16(acc0, pm0, (float16_t)0.125f);
+            acc1 = vfmaq_n_f16(acc1, pm1, (float16_t)0.125f);
+        }
+        for (; j + 8 <= je; j += 8) {
+            const float16x8_t xr = vld1q_f16(br + j), xi = vld1q_f16(bi + j);
+            const float16x8_t gr = vld1q_f16(gr_h + j), gi = vld1q_f16(gi_h + j);
+            const float16x8_t er = vfmsq_f16(vmulq_f16(xr, gr), xi, gi);
+            const float16x8_t ei = vfmaq_f16(vmulq_f16(xr, gi), xi, gr);
+            vst1q_f16(eq_r + j, er); vst1q_f16(eq_i + j, ei);
+            const float16x8_t p = vfmaq_f16(vmulq_f16(er, er), ei, ei);
+            const float16x8_t pm = vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(p), vld1q_u16(scale_m + j)));
+            acc0 = vfmaq_n_f16(acc0, pm, (float16_t)0.125f);
+        }
+        acc0 = vaddq_f16(acc0, acc1);
+        pw0 = vaddq_f32(pw0, vcvt_f32_f16(vget_low_f16(acc0)));
+        pw1 = vaddq_f32(pw1, vcvt_f32_f16(vget_high_f16(acc0)));
     }
-    return vaddvq_f32(vaddq_f32(pw0, pw1));
+    return 8.0f * vaddvq_f32(vaddq_f32(pw0, pw1));
 }
 
 HDZ_FP16 static void eq_pass2_f16(const float16_t *restrict eq_r, const float16_t *restrict eq_i,
-                                  const uint16_t *restrict data_m, const float *restrict data_w,
-                                  int j0, int j1, float k, uint8_t *restrict qc,
+                                  const uint16_t *restrict data_m,
+                                  int j0, int j1, float k, int calc_err, uint8_t *restrict qc,
                                   float *out_inner, float *out_axes, float *out_err) {
     const float16x8_t K = vdupq_n_f16((float16_t)k), P = vdupq_n_f16((float16_t)0.67f);
     const float16x8_t N = vdupq_n_f16((float16_t)-0.67f), Z = vdupq_n_f16((float16_t)0.0f);
@@ -1259,54 +1561,134 @@ HDZ_FP16 static void eq_pass2_f16(const float16_t *restrict eq_r, const float16_
     const float16x8_t TAN = vdupq_n_f16((float16_t)0.41421356f);
     const uint16x8_t U1 = vdupq_n_u16(1), U2 = vdupq_n_u16(2), U4 = vdupq_n_u16(4), U8 = vdupq_n_u16(8);
     uint16x8_t a_in = vdupq_n_u16(0), a_ax = vdupq_n_u16(0);
-    float32x4_t a_err = vdupq_n_f32(0.0f);
+    float16x8_t a_err_h = vdupq_n_f16((float16_t)0.0f);
     int j = j0;
-    for (; j + 8 <= j1; j += 8) {
-        const float16x8_t re = vmulq_f16(vld1q_f16(eq_r + j), K);
-        const float16x8_t im = vmulq_f16(vld1q_f16(eq_i + j), K);
-        const uint16x8_t m16 = vld1q_u16(&data_m[j - B0]);
-        const float16x8_t ar = vabsq_f16(re), ai = vabsq_f16(im);
-        const float16x8_t hv = vmaxq_f16(ar, ai), lv = vminq_f16(ar, ai);
-        const uint16x8_t in = vbicq_u16(vcleq_f16(hv, P), vceqq_f16(vminq_f16(re, im), N));
-        const uint16x8_t ax = vcltq_f16(lv, vmulq_f16(hv, TAN));
-        a_in = vsubq_u16(a_in, vandq_u16(in, m16));
-        a_ax = vsubq_u16(a_ax, vandq_u16(ax, m16));
-        const float16x8_t er = vsubq_f16(ar, vbslq_f16(vcgtq_f16(ar, P), HI, LO));
-        const float16x8_t ei = vsubq_f16(ai, vbslq_f16(vcgtq_f16(ai, P), HI, LO));
-        const float16x8_t sq = vfmaq_f16(vmulq_f16(er, er), ei, ei);
-        const float16x8_t sqm = vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(sq), m16));
-        a_err = vaddq_f32(a_err, vaddq_f32(vcvt_f32_f16(vget_low_f16(sqm)), vcvt_f32_f16(vget_high_f16(sqm))));
-        uint16x8_t code = vandq_u16(vcgtq_f16(re, Z), U1);
-        code = vorrq_u16(code, vandq_u16(vcgtq_f16(im, Z), U2));
-        code = vorrq_u16(code, vandq_u16(vorrq_u16(vcleq_f16(re, N), vcgtq_f16(re, P)), U4));
-        code = vorrq_u16(code, vandq_u16(vorrq_u16(vcleq_f16(im, N), vcgtq_f16(im, P)), U8));
-        vst1_u8(&qc[j], vmovn_u16(code));
+    if (calc_err) {
+        for (; j + 16 <= j1; j += 16) {
+            const float16x8_t re0 = vmulq_f16(vld1q_f16(eq_r + j), K),     im0 = vmulq_f16(vld1q_f16(eq_i + j), K);
+            const float16x8_t re1 = vmulq_f16(vld1q_f16(eq_r + j + 8), K), im1 = vmulq_f16(vld1q_f16(eq_i + j + 8), K);
+            const uint16x8_t m0 = vld1q_u16(&data_m[j - B0]), m1 = vld1q_u16(&data_m[j + 8 - B0]);
+            const float16x8_t ar0 = vabsq_f16(re0), ai0 = vabsq_f16(im0);
+            const float16x8_t ar1 = vabsq_f16(re1), ai1 = vabsq_f16(im1);
+            const float16x8_t hv0 = vmaxq_f16(ar0, ai0), lv0 = vminq_f16(ar0, ai0);
+            const float16x8_t hv1 = vmaxq_f16(ar1, ai1), lv1 = vminq_f16(ar1, ai1);
+            const uint16x8_t in0 = vbicq_u16(vcleq_f16(hv0, P), vceqq_f16(vminq_f16(re0, im0), N));
+            const uint16x8_t in1 = vbicq_u16(vcleq_f16(hv1, P), vceqq_f16(vminq_f16(re1, im1), N));
+            const uint16x8_t ax0 = vcltq_f16(lv0, vmulq_f16(hv0, TAN));
+            const uint16x8_t ax1 = vcltq_f16(lv1, vmulq_f16(hv1, TAN));
+            a_in = vsubq_u16(a_in, vaddq_u16(vandq_u16(in0, m0), vandq_u16(in1, m1)));
+            a_ax = vsubq_u16(a_ax, vaddq_u16(vandq_u16(ax0, m0), vandq_u16(ax1, m1)));
+            const float16x8_t er0 = vsubq_f16(ar0, vbslq_f16(vcgtq_f16(ar0, P), HI, LO));
+            const float16x8_t ei0 = vsubq_f16(ai0, vbslq_f16(vcgtq_f16(ai0, P), HI, LO));
+            const float16x8_t er1 = vsubq_f16(ar1, vbslq_f16(vcgtq_f16(ar1, P), HI, LO));
+            const float16x8_t ei1 = vsubq_f16(ai1, vbslq_f16(vcgtq_f16(ai1, P), HI, LO));
+            const float16x8_t sq0 = vfmaq_f16(vmulq_f16(er0, er0), ei0, ei0);
+            const float16x8_t sq1 = vfmaq_f16(vmulq_f16(er1, er1), ei1, ei1);
+            a_err_h = vaddq_f16(a_err_h, vaddq_f16(
+                vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(sq0), m0)),
+                vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(sq1), m1))));
+            uint16x8_t c0 = vorrq_u16(vandq_u16(vcgtq_f16(re0, Z), U1), vandq_u16(vcgtq_f16(im0, Z), U2));
+            c0 = vorrq_u16(c0, vandq_u16(vorrq_u16(vcleq_f16(re0, N), vcgtq_f16(re0, P)), U4));
+            c0 = vorrq_u16(c0, vandq_u16(vorrq_u16(vcleq_f16(im0, N), vcgtq_f16(im0, P)), U8));
+            uint16x8_t c1 = vorrq_u16(vandq_u16(vcgtq_f16(re1, Z), U1), vandq_u16(vcgtq_f16(im1, Z), U2));
+            c1 = vorrq_u16(c1, vandq_u16(vorrq_u16(vcleq_f16(re1, N), vcgtq_f16(re1, P)), U4));
+            c1 = vorrq_u16(c1, vandq_u16(vorrq_u16(vcleq_f16(im1, N), vcgtq_f16(im1, P)), U8));
+            vst1q_u8(&qc[j], vcombine_u8(vmovn_u16(c0), vmovn_u16(c1)));
+        }
+        for (; j + 8 <= j1; j += 8) {
+            const float16x8_t re = vmulq_f16(vld1q_f16(eq_r + j), K), im = vmulq_f16(vld1q_f16(eq_i + j), K);
+            const uint16x8_t m16 = vld1q_u16(&data_m[j - B0]);
+            const float16x8_t ar = vabsq_f16(re), ai = vabsq_f16(im);
+            const float16x8_t hv = vmaxq_f16(ar, ai), lv = vminq_f16(ar, ai);
+            const uint16x8_t in = vbicq_u16(vcleq_f16(hv, P), vceqq_f16(vminq_f16(re, im), N));
+            const uint16x8_t ax = vcltq_f16(lv, vmulq_f16(hv, TAN));
+            a_in = vsubq_u16(a_in, vandq_u16(in, m16));
+            a_ax = vsubq_u16(a_ax, vandq_u16(ax, m16));
+            const float16x8_t er = vsubq_f16(ar, vbslq_f16(vcgtq_f16(ar, P), HI, LO));
+            const float16x8_t ei = vsubq_f16(ai, vbslq_f16(vcgtq_f16(ai, P), HI, LO));
+            const float16x8_t sq = vfmaq_f16(vmulq_f16(er, er), ei, ei);
+            a_err_h = vaddq_f16(a_err_h, vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(sq), m16)));
+            uint16x8_t code = vorrq_u16(vandq_u16(vcgtq_f16(re, Z), U1), vandq_u16(vcgtq_f16(im, Z), U2));
+            code = vorrq_u16(code, vandq_u16(vorrq_u16(vcleq_f16(re, N), vcgtq_f16(re, P)), U4));
+            code = vorrq_u16(code, vandq_u16(vorrq_u16(vcleq_f16(im, N), vcgtq_f16(im, P)), U8));
+            vst1_u8(&qc[j], vmovn_u16(code));
+        }
+    } else {
+        const float ak = fabsf(k);
+        const float p_inv = (ak > 0.0f) ? (0.67f / ak) : 65504.0f;
+        const float16x8_t Pr = vdupq_n_f16((float16_t)p_inv), Nr = vdupq_n_f16((float16_t)(-p_inv));
+        const uint16x8_t sgn = vdupq_n_u16(k < 0.0f ? 0x8000u : 0x0000u);
+        for (; j + 16 <= j1; j += 16) {
+            const float16x8_t re0 = vreinterpretq_f16_u16(veorq_u16(vreinterpretq_u16_f16(vld1q_f16(eq_r + j)), sgn));
+            const float16x8_t im0 = vreinterpretq_f16_u16(veorq_u16(vreinterpretq_u16_f16(vld1q_f16(eq_i + j)), sgn));
+            const float16x8_t re1 = vreinterpretq_f16_u16(veorq_u16(vreinterpretq_u16_f16(vld1q_f16(eq_r + j + 8)), sgn));
+            const float16x8_t im1 = vreinterpretq_f16_u16(veorq_u16(vreinterpretq_u16_f16(vld1q_f16(eq_i + j + 8)), sgn));
+            const uint16x8_t m0 = vld1q_u16(&data_m[j - B0]), m1 = vld1q_u16(&data_m[j + 8 - B0]);
+            const float16x8_t ar0 = vabsq_f16(re0), ai0 = vabsq_f16(im0);
+            const float16x8_t ar1 = vabsq_f16(re1), ai1 = vabsq_f16(im1);
+            const float16x8_t hv0 = vmaxq_f16(ar0, ai0), lv0 = vminq_f16(ar0, ai0);
+            const float16x8_t hv1 = vmaxq_f16(ar1, ai1), lv1 = vminq_f16(ar1, ai1);
+            const uint16x8_t in0 = vbicq_u16(vcleq_f16(hv0, Pr), vceqq_f16(vminq_f16(re0, im0), Nr));
+            const uint16x8_t in1 = vbicq_u16(vcleq_f16(hv1, Pr), vceqq_f16(vminq_f16(re1, im1), Nr));
+            const uint16x8_t ax0 = vcltq_f16(lv0, vmulq_f16(hv0, TAN));
+            const uint16x8_t ax1 = vcltq_f16(lv1, vmulq_f16(hv1, TAN));
+            a_in = vsubq_u16(a_in, vaddq_u16(vandq_u16(in0, m0), vandq_u16(in1, m1)));
+            a_ax = vsubq_u16(a_ax, vaddq_u16(vandq_u16(ax0, m0), vandq_u16(ax1, m1)));
+            uint16x8_t c0 = vorrq_u16(vandq_u16(vcgtq_f16(re0, Z), U1), vandq_u16(vcgtq_f16(im0, Z), U2));
+            c0 = vorrq_u16(c0, vandq_u16(vorrq_u16(vcleq_f16(re0, Nr), vcgtq_f16(re0, Pr)), U4));
+            c0 = vorrq_u16(c0, vandq_u16(vorrq_u16(vcleq_f16(im0, Nr), vcgtq_f16(im0, Pr)), U8));
+            uint16x8_t c1 = vorrq_u16(vandq_u16(vcgtq_f16(re1, Z), U1), vandq_u16(vcgtq_f16(im1, Z), U2));
+            c1 = vorrq_u16(c1, vandq_u16(vorrq_u16(vcleq_f16(re1, Nr), vcgtq_f16(re1, Pr)), U4));
+            c1 = vorrq_u16(c1, vandq_u16(vorrq_u16(vcleq_f16(im1, Nr), vcgtq_f16(im1, Pr)), U8));
+            vst1q_u8(&qc[j], vcombine_u8(vmovn_u16(c0), vmovn_u16(c1)));
+        }
+        for (; j + 8 <= j1; j += 8) {
+            const float16x8_t re = vreinterpretq_f16_u16(veorq_u16(vreinterpretq_u16_f16(vld1q_f16(eq_r + j)), sgn));
+            const float16x8_t im = vreinterpretq_f16_u16(veorq_u16(vreinterpretq_u16_f16(vld1q_f16(eq_i + j)), sgn));
+            const uint16x8_t m16 = vld1q_u16(&data_m[j - B0]);
+            const float16x8_t ar = vabsq_f16(re), ai = vabsq_f16(im);
+            const float16x8_t hv = vmaxq_f16(ar, ai), lv = vminq_f16(ar, ai);
+            const uint16x8_t in = vbicq_u16(vcleq_f16(hv, Pr), vceqq_f16(vminq_f16(re, im), Nr));
+            const uint16x8_t ax = vcltq_f16(lv, vmulq_f16(hv, TAN));
+            a_in = vsubq_u16(a_in, vandq_u16(in, m16));
+            a_ax = vsubq_u16(a_ax, vandq_u16(ax, m16));
+            uint16x8_t code = vorrq_u16(vandq_u16(vcgtq_f16(re, Z), U1), vandq_u16(vcgtq_f16(im, Z), U2));
+            code = vorrq_u16(code, vandq_u16(vorrq_u16(vcleq_f16(re, Nr), vcgtq_f16(re, Pr)), U4));
+            code = vorrq_u16(code, vandq_u16(vorrq_u16(vcleq_f16(im, Nr), vcgtq_f16(im, Pr)), U8));
+            vst1_u8(&qc[j], vmovn_u16(code));
+        }
     }
-    float innerf = (float)vaddvq_u16(a_in), axesf = (float)vaddvq_u16(a_ax), err = vaddvq_f32(a_err);
+    const float32x4_t a_err = vaddq_f32(vcvt_f32_f16(vget_low_f16(a_err_h)),
+                                        vcvt_f32_f16(vget_high_f16(a_err_h)));
+    float innerf = (float)vaddvq_u16(a_in), axesf = (float)vaddvq_u16(a_ax);
+    float err = calc_err ? vaddvq_f32(a_err) : 0.0f;
     for (; j < j1; j++) {
         const float re = (float)eq_r[j] * k, im = (float)eq_i[j] * k;
-        const float m = data_w[j - B0];
+        const float m = data_m[j - B0] ? 1.0f : 0.0f;
         const float ar = fabsf(re), ai = fabsf(im);
         const float hi_v = ar > ai ? ar : ai, lo_v = ar < ai ? ar : ai;
         if (hi_v <= 0.67f && (re < im ? re : im) != -0.67f) innerf += m;
         if (lo_v < 0.41421356f * hi_v) axesf += m;
-        const float er = ar - (ar > 0.67f ? 0.894f : 0.447f);
-        const float ei = ai - (ai > 0.67f ? 0.894f : 0.447f);
-        err += m * (er * er + ei * ei);
+        if (calc_err) {
+            const float er = ar - (ar > 0.67f ? 0.894f : 0.447f);
+            const float ei = ai - (ai > 0.67f ? 0.894f : 0.447f);
+            err += m * (er * er + ei * ei);
+        }
         qc[j] = (uint8_t)((re > 0.0f) | ((im > 0.0f) << 1)
                   | (((re <= -0.67f) | (re > 0.67f)) << 2)
                   | (((im <= -0.67f) | (im > 0.67f)) << 3));
     }
-    *out_inner += innerf; *out_axes += axesf; *out_err += err;
+    *out_inner += innerf; *out_axes += axesf;
+    if (calc_err) *out_err += err;
 }
 #endif
 
 static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_in_t *then,
-                                      const float *h2r, const float *h2i, const float *cnt, float dc) {
+                                      const float *h2r, const float *h2i, const float *cnt, float dc, int calc_err) {
     int fresh = !fe->gain_ok || (s % GAIN_EVERY == 0);
     fe->gain_ok = 1;
     if (fresh) {
-        hdz_channel_gain(h2r, h2i, cnt, dc, fe->band,
+        hdz_channel_gain(h2r, h2i, cnt, dc, fe->band, fe->noise,
                          fe->g_amp, fe->g_ur, fe->g_ui, fe->g_re, fe->g_im, fe->g_a2);
         float p = 0.0f;
         for (int n = 0; n < 112; n++) p += fe->g_amp[n] * fe->g_amp[n];
@@ -1316,6 +1698,52 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
         float sa2 = 0.0f;
         for (int n = 16; n < 96; n++) sa2 += fe->g_amp[n] * fe->g_amp[n];
         const float thr = 0.12f * (sa2 / 80.0f);
+#if defined(__aarch64__)
+        const float32x4_t thr_v = vdupq_n_f32(thr);
+        const uint16x8_t one16 = vdupq_n_u16(1);
+        uint16x8_t ns_u = vdupq_n_u16(0), na_u = vdupq_n_u16(0);
+        int j = 0;
+        for (; j + 8 <= HDZ_EQ_NB; j += 8) {
+            const uint32x4_t c0 = vcgeq_f32(vld1q_f32(&fe->g_a2[j]), thr_v);
+            const uint32x4_t c1 = vcgeq_f32(vld1q_f32(&fe->g_a2[j + 4]), thr_v);
+            const uint16x8_t m16 = vcombine_u16(vmovn_u32(c0), vmovn_u32(c1));
+            const uint16x8_t sm = vandq_u16(vld1q_u16(&g_lay.scale_m[j]), m16);
+            const uint16x8_t dm = vandq_u16(vld1q_u16(&g_lay.all_data_m[B0 + j]), m16);
+            vst1q_u16(&fe->eq_scale_m[j], sm);
+            vst1q_u16(&fe->eq_data_m[j], dm);
+            ns_u = vaddq_u16(ns_u, vandq_u16(sm, one16));
+            na_u = vaddq_u16(na_u, vandq_u16(dm, one16));
+        }
+        float ns = (float)vaddvq_u16(ns_u), na = (float)vaddvq_u16(na_u);
+        for (; j < HDZ_EQ_NB; j++) {
+            const uint16_t ok = (fe->g_a2[j] >= thr) ? 0xffffu : 0u;
+            const uint16_t sm = g_lay.scale_m[j] & ok;
+            const uint16_t dm = g_lay.all_data_m[B0 + j] & ok;
+            fe->eq_scale_m[j] = sm;
+            fe->eq_data_m[j]  = dm;
+            if (sm) ns += 1.0f;
+            if (dm) na += 1.0f;
+        }
+        if (na < 100.0f || ns < 50.0f) {
+            memcpy(fe->eq_scale_m, g_lay.scale_m, sizeof fe->eq_scale_m);
+            memcpy(fe->eq_data_m, &g_lay.all_data_m[B0], sizeof fe->eq_data_m);
+            ns = (float)g_lay.n_scale;
+            na = (float)g_lay.n_all_data;
+        }
+        fe->eq_n_scale = ns;
+        fe->eq_n_all   = na;
+        for (int i = 0; i < 24; i++) fe->eq_pil_ok[i] = (fe->g_a2[g_lay.pil[i] - B0] >= thr) ? 1 : 0;
+        for (j = 0; j + 8 <= HDZ_EQ_NB; j += 8) {
+            vst1q_f16(&fe->g_re_h[j], vcombine_f16(vcvt_f16_f32(vld1q_f32(&fe->g_re[j])),
+                                                   vcvt_f16_f32(vld1q_f32(&fe->g_re[j + 4]))));
+            vst1q_f16(&fe->g_im_h[j], vcombine_f16(vcvt_f16_f32(vld1q_f32(&fe->g_im[j])),
+                                                   vcvt_f16_f32(vld1q_f32(&fe->g_im[j + 4]))));
+        }
+        for (; j < HDZ_EQ_NB; j++) {
+            fe->g_re_h[j] = (float16_t)fe->g_re[j];
+            fe->g_im_h[j] = (float16_t)fe->g_im[j];
+        }
+#else
         float ns = 0.0f, na = 0.0f;
         for (int j = 0; j < HDZ_EQ_NB; j++) {
             const float w = (fe->g_a2[j] >= thr) ? 1.0f : 0.0f;
@@ -1337,13 +1765,6 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
         fe->eq_n_scale = ns;
         fe->eq_n_all   = na;
         for (int i = 0; i < 24; i++) fe->eq_pil_ok[i] = (fe->g_a2[g_lay.pil[i] - B0] >= thr) ? 1 : 0;
-#if defined(__aarch64__)
-        for (int j = 0; j < HDZ_EQ_NB; j++) {
-            fe->g_re_h[j] = (float16_t)fe->g_re[j];
-            fe->g_im_h[j] = (float16_t)fe->g_im[j];
-            fe->eq_scale_m[j] = (fe->eq_scale_w[j] > 0.5f) ? 0xffffu : 0u;
-            fe->eq_data_m[j]  = (fe->eq_data_w[j]  > 0.5f) ? 0xffffu : 0u;
-        }
 #endif
     }
 
@@ -1412,8 +1833,9 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
         float k = sc[half];
         int j0 = half ? MID_BIN : B0, j1 = half ? END_BIN : MID_BIN;
 #if defined(__aarch64__)
-        eq_pass2_f16(fe->eq_r, fe->eq_i, fe->eq_data_m, fe->eq_data_w, j0, j1, k, fe->eq_qcode, &innerf, &axesf, &err);
+        eq_pass2_f16(fe->eq_r, fe->eq_i, fe->eq_data_m, j0, j1, k, calc_err, fe->eq_qcode, &innerf, &axesf, &err);
 #else
+        (void)calc_err;
         const float *z = (const float *)fe->eq;
         for (int j = j0; j < j1; j++) {
             float re = z[2 * j] * k, im = z[2 * j + 1] * k;
@@ -1440,23 +1862,44 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
  * fe_equalize_symbol has just left in fe->eq (sk_picture_cells' own(), for few symbols) */
 typedef struct { const hdz_frontend_t *fe; const equalized_t *e; } own_arg_t;
 
+#if defined(__aarch64__)
+HDZ_FP16 static float fe_own_share(const void *arg) {
+    const own_arg_t *oa = (const own_arg_t *)arg;
+    uint16x8_t acc = vdupq_n_u16(0);
+    int tail_n = 0;
+    for (int half = 0; half < 2; half++) {
+        const float kf = oa->e->scale[half], ak = fabsf(kf);
+        const float16x8_t thr = vdupq_n_f16((float16_t)(ak > 0.0f ? oa->e->t_own / ak : 65504.0f));
+        int j = half ? MID_BIN : B0;
+        const int j1 = half ? END_BIN : MID_BIN;
+        for (; j + 8 <= j1; j += 8) {
+            const float16x8_t ar = vabsq_f16(vld1q_f16(&oa->fe->eq_r[j]));
+            const float16x8_t ai = vabsq_f16(vld1q_f16(&oa->fe->eq_i[j]));
+            const uint16x8_t le = vcleq_f16(vmaxq_f16(ar, ai), thr);
+            acc = vsubq_u16(acc, vandq_u16(le, vld1q_u16(&g_lay.all_data_m[j])));
+        }
+        for (; j < j1; j++) {
+            const float ar = fabsf((float)oa->fe->eq_r[j] * kf), ai = fabsf((float)oa->fe->eq_i[j] * kf);
+            tail_n += ((ar > ai ? ar : ai) <= oa->e->t_own) & g_lay.all_data[j];
+        }
+    }
+    return (float)((int)vaddvq_u16(acc) + tail_n) / (float)g_lay.n_all_data;
+}
+#else
 static float fe_own_share(const void *arg) {
     const own_arg_t *oa = (const own_arg_t *)arg;
     int n = 0;
     for (int half = 0; half < 2; half++) {
         const float k = oa->e->scale[half];
         for (int j = half ? MID_BIN : B0; j < (half ? END_BIN : MID_BIN); j++) {
-#if defined(__aarch64__)
-            const float ar = fabsf((float)oa->fe->eq_r[j] * k), ai = fabsf((float)oa->fe->eq_i[j] * k);
-#else
             const float *z = (const float *)oa->fe->eq;
             const float ar = fabsf(z[2 * j] * k), ai = fabsf(z[2 * j + 1] * k);
-#endif
             n += ((ar > ai ? ar : ai) <= oa->e->t_own) & g_lay.all_data[j];
         }
     }
     return (float)n / (float)g_lay.n_all_data;
 }
+#endif
 
 static void fe_mode_changed(hdz_frontend_t *fe) {
     const hdz_mode_t *m = vm_mode(&fe->vtx_mode);
@@ -1473,7 +1916,33 @@ static void fe_take_cells(hdz_frontend_t *fe, int ph) {
     size_t avail = max_stream > fe->n_cells ? max_stream - fe->n_cells : 0;
     size_t n = (size_t)g_lay.n_cell[ph] < avail ? (size_t)g_lay.n_cell[ph] : avail;
     uint8_t *restrict dst = fe->cells + fe->n_cells;   /* a local: byte stores through fe made it reload fe->cells */
-    for (size_t i = 0; i < n; i++) dst[i] = qc[at[i]] ^ gxc[i];
+    size_t i = 0;
+#if defined(__aarch64__)
+    const int n_blks = g_lay.cell_blks[ph];
+    for (int b = 0; (size_t)(b * 16 + 16) <= n && b < n_blks; b++, i += 16u) {
+        const uint8_t w = g_lay.cell_wide[ph][b];
+        const size_t base = g_lay.cell_base[ph][b];
+        if (w == 0) {
+            const uint8x16x2_t tbl2 = { { vld1q_u8(qc + base), vld1q_u8(qc + base + 16) } };
+            const uint8x16_t v = vqtbl2q_u8(tbl2, vld1q_u8(g_lay.cell_idx[ph][b]));
+            vst1q_u8(dst + i, veorq_u8(v, vld1q_u8(gxc + i)));
+        } else if (w == 1) {
+            const uint8x16x4_t tbl4 = { { vld1q_u8(qc + base), vld1q_u8(qc + base + 16),
+                                          vld1q_u8(qc + base + 32), vld1q_u8(qc + base + 48) } };
+            const uint8x16_t v = vqtbl4q_u8(tbl4, vld1q_u8(g_lay.cell_idx[ph][b]));
+            vst1q_u8(dst + i, veorq_u8(v, vld1q_u8(gxc + i)));
+        } else {
+            for (size_t k = 0; k < 16u; k++) dst[i + k] = qc[at[i + k]] ^ gxc[i + k];
+        }
+    }
+#endif
+    for (; i + 4 <= n; i += 4) {
+        dst[i]     = qc[at[i]]     ^ gxc[i];
+        dst[i + 1] = qc[at[i + 1]] ^ gxc[i + 1];
+        dst[i + 2] = qc[at[i + 2]] ^ gxc[i + 2];
+        dst[i + 3] = qc[at[i + 3]] ^ gxc[i + 3];
+    }
+    for (; i < n; i++) dst[i] = qc[at[i]] ^ gxc[i];
     fe->n_cells += n;
 }
 
@@ -1527,12 +1996,11 @@ static void fe_start_frame(hdz_frontend_t *fe, uint64_t s, int picture) {
     fe->have_start = 1;
     fe->frame_start = start;
     fe->n_cells = 0;
+    fe->rows_emitted = 0;
 }
 
-static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
+static void fe_rotate_in(hdz_frontend_t *fe, uint64_t slot) {
     eq_in_t *in = &fe->own[slot % fe->n_own];
-    hdz_frame_cb_t on_frame = fe->on_frame;
-    void *ctx = fe->on_ctx;
     const int lo = HDZ_N / 2 - B0;
 #if defined(__aarch64__)
     float16_t lo_r[448], lo_i[448];
@@ -1542,19 +2010,28 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     bp += turn_to_ramp_f16(lo_r, lo_i, in->br + lo, in->bi + lo, HDZ_EQ_NB - lo, in->A + in->B * (B0 + lo), in->B);
 #else
     float *o = (float *)in->band;
-    hdz_ramp(fe->cr, fe->ci, HDZ_EQ_NB, in->A + in->B * B0, in->B);
-    turn_to(&in->tr[HDZ_N - lo], &in->ti[HDZ_N - lo], fe->cr, fe->ci, o, lo);
-    turn_to(in->tr, in->ti, &fe->cr[lo], &fe->ci[lo], o + 2 * lo, HDZ_EQ_NB - lo);
+    hdz_ramp(fe->rot_cr, fe->rot_ci, HDZ_EQ_NB, in->A + in->B * B0, in->B);
+    turn_to(&in->tr[HDZ_N - lo], &in->ti[HDZ_N - lo], fe->rot_cr, fe->rot_ci, o, lo);
+    turn_to(in->tr, in->ti, &fe->rot_cr[lo], &fe->rot_ci[lo], o + 2 * lo, HDZ_EQ_NB - lo);
     float bp = 0.0f;
     for (int bfi = 0; bfi < 2 * HDZ_EQ_NB; bfi++) bp += o[bfi] * o[bfi];
 #endif
+    float pw = 0.0f;
+    for (int i = 0; i < g_lay.n_hole; i++) {
+        const hdz_cf_t v = in_band_at(in, BIN(g_lay.hole[i]) - B0);
+        pw += v.re * v.re + v.im * v.im;
+    }
+    in->bp = bp;
+    in->hole_pw = pw / (float)g_lay.n_hole;
+}
+
+static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
+    eq_in_t *in = &fe->own[slot % fe->n_own];
+    hdz_frame_cb_t on_frame = fe->on_frame;
+    void *ctx = fe->on_ctx;
+    const float bp = in->bp;
     {
-        float pw = 0.0f;
-        for (int i = 0; i < g_lay.n_hole; i++) {
-            const hdz_cf_t v = in_band_at(in, BIN(g_lay.hole[i]) - B0);
-            pw += v.re * v.re + v.im * v.im;
-        }
-        pw /= (float)g_lay.n_hole;
+        const float pw = in->hole_pw;
         fe->noise = fe->noise < 0.0f ? pw : fe->noise + (pw - fe->noise) * (1.0f / 64.0f);
     }
     const uint64_t sym_in = fe->eq_sym_in;
@@ -1571,16 +2048,12 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     int meas = 0;
     float best = -1.0f;
     for (int b = 0; ask && b < 4; b++) {
-        float pw[28], med = 0.0f;
+        float pw[28];
         for (int n = 0; n < 28; n++) {
             const hdz_cf_t v = in_band_at(in, g_lay.comb[b + 4 * n] - B0);
             pw[n] = v.re * v.re + v.im * v.im;
         }
-        for (int i = 0; i < 28; i++) {
-            int rank = 0;
-            for (int j = 0; j < 28; j++) if (pw[j] < pw[i]) rank++;
-            if (rank == 13 || rank == 14) med += pw[i];
-        }
+        const float med = select_kth(pw, 28, 13) + select_kth(pw, 28, 14);
         if (med > best) { best = med; meas = b; }
     }
     const int off = (int)(((uint64_t)meas + sym_in) % 4u);
@@ -1621,13 +2094,12 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     }
 
     if (!fe->gain_ok || (s % GAIN_EVERY == 0)) {
-        for (int n = 0; n < HDZ_EQ_NC; n++) {
-            fe->eq_h2r[n] = (float)fe->h2_sum_r[n];
-            fe->eq_h2i[n] = (float)fe->h2_sum_i[n];
-            fe->eq_cnt[n] = (float)fe->h2_cnt[n];
-        }
+        memcpy(fe->eq_h2r, fe->h2_sum_r, sizeof fe->eq_h2r);
+        memcpy(fe->eq_h2i, fe->h2_sum_i, sizeof fe->eq_h2i);
+        for (int n = 0; n < HDZ_EQ_NC; n++) fe->eq_cnt[n] = (float)fe->h2_cnt[n];
     }
-    equalized_t e = fe_equalize_symbol(fe, s, then, fe->eq_h2r, fe->eq_h2i, fe->eq_cnt, in->dc);
+    const int calc_err = fe->frame_sched || ((s & 3u) == 0u);
+    equalized_t e = fe_equalize_symbol(fe, s, then, fe->eq_h2r, fe->eq_h2i, fe->eq_cnt, in->dc, calc_err);
     const int ph = fe->win_ph[s % (uint64_t)fe->avg];
 
     int unread = sk_neither(e.shares);
@@ -1639,9 +2111,10 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     }
 
     int picture = sk_picture(&fe->kinds, s, e.shares);
-    if (picture) {
+    if (picture && calc_err) {
         double err = (double)e.err / (double)fe->eq_n_all;
-        fe->evm_acc = fe->evm_acc >= 0.0 ? fe->evm_acc + (err - fe->evm_acc) / 256.0 : err;
+        const double div = fe->frame_sched ? 256.0 : 64.0;
+        fe->evm_acc = fe->evm_acc >= 0.0 ? fe->evm_acc + (err - fe->evm_acc) / div : err;
     }
 
     fe_start_frame(fe, s, picture);
@@ -1654,13 +2127,21 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
         int noise = e.shares.inner > SK_NOISE;
         fe->frame_syms++;
-        if (e.err > BAD_SYM * fe->eq_n_all) fe->frame_bad++;
+        if (fe->frame_sched && e.err > BAD_SYM * fe->eq_n_all) fe->frame_bad++;
         if (noise) fe->frame_noise++;
         ps_symbol(&fe->picture, (int)(s - fe->frame_start), picture, sk_quiet(&fe->kinds));
         place_t at = (fe->picture.run < 3) ? PLACE_BEFORE
                    : (s + 2 < fe->frame_start + (uint64_t)m->frame) ? PLACE_INSIDE : PLACE_END;
         if (s >= fe->frame_start + (uint64_t)fe->picture.from && sk_picture_cells(&fe->kinds, s, e.shares, at, fe_own_share, &(own_arg_t){ fe, &e }))
             fe_take_cells(fe, ph);
+
+        if (fe->on_row && !is_undecoded_mode(&fe->dl.osd)) {
+            const size_t rc = hdz_mode_row_cells(m);
+            while (fe->rows_emitted < m->rows && fe->n_cells >= (size_t)(fe->rows_emitted + 1) * rc) {
+                fe->on_row(fe->row_ctx, fe->rows_emitted, fe->cells + (size_t)fe->rows_emitted * rc, rc, m);
+                fe->rows_emitted++;
+            }
+        }
 
         if (fe->n_cells >= hdz_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + HDZ_TAIL_END + 1u) {
             fe->in_frame = 0;
@@ -1731,7 +2212,7 @@ static void fe_track(hdz_frontend_t *fe) {
             const float32x4_t zr = vfmaq_f32(vmulq_f32(vrv, pr), viv, pi);
             const float32x4_t zi = vfmsq_f32(vmulq_f32(viv, pr), vrv, pi);
             const float32x4_t pp = vfmaq_f32(vmulq_f32(pr, pr), pi, pi);
-            const float32x4_t mgv = vdivq_f32(vsqrtq_f32(vfmaq_f32(vmulq_f32(zr, zr), zi, zi)), vaddq_f32(pp, eps));
+            const float32x4_t mgv = fe_neon_div1(fe_neon_sqrt1(vfmaq_f32(vmulq_f32(zr, zr), zi, zi)), vaddq_f32(pp, eps));
             const float32x4_t phv = vfmaq_f32(atan2_fast_v4(zi, zr), wph_v, vld1q_f32(g_lay.pil_off + i));
             vst1q_f32(mg + i, mgv);
             vst1q_f32(phi + i, phv);
@@ -1893,7 +2374,6 @@ static void fe_track(hdz_frontend_t *fe) {
             break;
         }
     }
-    eq_flush_wake(fe);
 }
 
 hdz_frontend_t *hdz_frontend_create(uint32_t in_hz, double offset_hz, int avg_cycles, hdz_band_t band) {
@@ -1903,6 +2383,8 @@ hdz_frontend_t *hdz_frontend_create(uint32_t in_hz, double offset_hz, int avg_cy
     if (posix_memalign(&mem, 64, sizeof(hdz_frontend_t)) != 0 || !mem) return NULL;
     hdz_frontend_t *fe = (hdz_frontend_t *)mem;
     memset(fe, 0, sizeof *fe);
+    pthread_mutex_init(&fe->rot_mu, NULL);
+    pthread_cond_init(&fe->rot_cv, NULL);
     pthread_mutex_init(&fe->q_mu, NULL);
     pthread_cond_init(&fe->q_cv, NULL);
     fe->band = band;
@@ -1917,8 +2399,12 @@ hdz_frontend_t *hdz_frontend_create(uint32_t in_hz, double offset_hz, int avg_cy
     if (hdz_resampler_init(&fe->rs, in_hz, offset_hz, band) < 0) { free(fe); return NULL; }
     fe->rs_out_cap = hdz_resampler_capacity(&fe->rs, 4096);
     fe->rs_out     = (hdz_cf_t *)malloc(fe->rs_out_cap * sizeof(hdz_cf_t));
+#if defined(__aarch64__)
+    fe->ring       = (hdz_cf16_t *)calloc(RING_SZ, sizeof(hdz_cf16_t));
+#else
     fe->ring       = (hdz_cf_t *)calloc(RING_SZ, sizeof(hdz_cf_t));
-    fe->n_own      = (size_t)fe->look + 1u + EQ_Q;
+#endif
+    fe->n_own      = (size_t)fe->look + 1u + 2u * EQ_Q;
     fe->own        = (eq_in_t *)calloc(fe->n_own, sizeof(eq_in_t));
     fe->sq         = (hdz_cf_t *)calloc((size_t)fe->avg * 28u, sizeof(hdz_cf_t));
     fe->win_ph     = (uint8_t *)calloc((size_t)fe->avg, 1);
@@ -1943,29 +2429,55 @@ hdz_frontend_t *hdz_frontend_create(uint32_t in_hz, double offset_hz, int avg_cy
 int hdz_frontend_start_thread(hdz_frontend_t *fe) {
     if (fe->threaded) return 0;
     if (pthread_create(&fe->eq_th, NULL, eq_thread, fe) != 0) return -1;
+    if (pthread_create(&fe->rot_th, NULL, rot_thread, fe) != 0) {
+        pthread_mutex_lock(&fe->q_mu);
+        fe->eq_stop = 1;
+        pthread_cond_broadcast(&fe->q_cv);
+        pthread_mutex_unlock(&fe->q_mu);
+        pthread_join(fe->eq_th, NULL);
+        return -1;
+    }
     fe->threaded = 1;
     return 0;
 }
 
 void hdz_frontend_drain(hdz_frontend_t *fe) {
     if (!fe->threaded) return;
+    pthread_mutex_lock(&fe->rot_mu);
+    pthread_cond_broadcast(&fe->rot_cv);
+    __atomic_store_n(&fe->tr_waits, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&fe->rot_tail, __ATOMIC_SEQ_CST) != fe->rot_head) pthread_cond_wait(&fe->rot_cv, &fe->rot_mu);
+    __atomic_store_n(&fe->tr_waits, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&fe->rot_mu);
+
     pthread_mutex_lock(&fe->q_mu);
     pthread_cond_broadcast(&fe->q_cv);
-    __atomic_store_n(&fe->tr_waits, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&fe->q_tail, __ATOMIC_SEQ_CST) != fe->q_head) pthread_cond_wait(&fe->q_cv, &fe->q_mu);
-    __atomic_store_n(&fe->tr_waits, 0, __ATOMIC_RELAXED);
+    while (__atomic_load_n(&fe->q_tail, __ATOMIC_SEQ_CST) != __atomic_load_n(&fe->q_head, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&fe->eq_prod_waits, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&fe->q_tail, __ATOMIC_SEQ_CST) != __atomic_load_n(&fe->q_head, __ATOMIC_SEQ_CST))
+            pthread_cond_wait(&fe->q_cv, &fe->q_mu);
+        __atomic_store_n(&fe->eq_prod_waits, 0, __ATOMIC_RELAXED);
+    }
     pthread_mutex_unlock(&fe->q_mu);
 }
 
 void hdz_frontend_destroy(hdz_frontend_t *fe) {
     if (!fe) return;
     if (fe->threaded) {
+        pthread_mutex_lock(&fe->rot_mu);
+        fe->rot_stop = 1;
+        pthread_cond_broadcast(&fe->rot_cv);
+        pthread_mutex_unlock(&fe->rot_mu);
+        pthread_join(fe->rot_th, NULL);
+
         pthread_mutex_lock(&fe->q_mu);
         fe->eq_stop = 1;
         pthread_cond_broadcast(&fe->q_cv);
         pthread_mutex_unlock(&fe->q_mu);
         pthread_join(fe->eq_th, NULL);
     }
+    pthread_mutex_destroy(&fe->rot_mu);
+    pthread_cond_destroy(&fe->rot_cv);
     pthread_mutex_destroy(&fe->q_mu);
     pthread_cond_destroy(&fe->q_cv);
     hdz_resampler_free(&fe->rs);
@@ -1979,18 +2491,29 @@ void hdz_frontend_destroy(hdz_frontend_t *fe) {
     free(fe);
 }
 
-void hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t rem,
-                                 hdz_frame_cb_t on_frame, void *ctx) {
-    fe->on_frame = on_frame;    /* the equalizer calls it, on its thread when it has one */
+#if defined(__aarch64__)
+HDZ_FP16 static void cf32_to_cf16_scaled(const hdz_cf_t *restrict src, hdz_cf16_t *restrict dst, size_t n) {
+    const float32x4_t sc = vdupq_n_f32(HDZ_RING_F16_SCALE);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        vst1q_f16((float16_t *)(dst + i), vcombine_f16(vcvt_f16_f32(vmulq_f32(vld1q_f32(&src[i].re), sc)),
+                                                       vcvt_f16_f32(vmulq_f32(vld1q_f32(&src[i + 2].re), sc))));
+    for (; i < n; i++) {
+        dst[i].re = (float16_t)(src[i].re * HDZ_RING_F16_SCALE);
+        dst[i].im = (float16_t)(src[i].im * HDZ_RING_F16_SCALE);
+    }
+}
+
+void hdz_frontend_push_resampled_f16(hdz_frontend_t *fe, const hdz_cf16_t *y, size_t rem,
+                                     hdz_frame_cb_t on_frame, void *ctx) {
+    fe->on_frame = on_frame;
     fe->on_ctx = ctx;
     while (rem > 0) {
-        /* a couple of symbols at a time, so the FFT reads them from the cache they were just copied into (on the
-         * goggles, larger steps left it waiting on memory for most of each symbol) */
         size_t m = rem < 2048u ? rem : 2048u;
         size_t at = (size_t)(fe->ny & RING_MASK);
         size_t first = m < (RING_SZ - at) ? m : (RING_SZ - at);
-        memcpy(&fe->ring[at], y, first * sizeof(hdz_cf_t));
-        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(hdz_cf_t));
+        memcpy(&fe->ring[at], y, first * sizeof(hdz_cf16_t));
+        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(hdz_cf16_t));
         fe->ny += m; y += m; rem -= m;
 
         for (;;) {
@@ -2003,21 +2526,28 @@ void hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t r
             }
         }
     }
+    eq_flush_wake(fe);
 }
+#endif
 
-void hdz_frontend_push_iq44_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
-                                   const uint8_t *iq44, size_t rem, unsigned shift,
-                                   hdz_frame_cb_t on_frame, void *ctx) {
-    fe->on_frame = on_frame;
+void hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t rem,
+                                 hdz_frame_cb_t on_frame, void *ctx) {
+    fe->on_frame = on_frame;    /* the equalizer calls it, on its thread when it has one */
     fe->on_ctx = ctx;
     while (rem > 0) {
-        const size_t at = (size_t)(fe->ny & RING_MASK);
+        /* a couple of symbols at a time, so the FFT reads them from the cache they were just copied into (on the
+         * goggles, larger steps left it waiting on memory for most of each symbol) */
         size_t m = rem < 2048u ? rem : 2048u;
-        if (RING_SZ - at < m) m = RING_SZ - at;
-        const size_t got = hdz_resampler_process_iq44(rs, iq44, m, shift, &fe->ring[at]);
-        fe->ny += got;
-        iq44 += m;
-        rem -= m;
+        size_t at = (size_t)(fe->ny & RING_MASK);
+        size_t first = m < (RING_SZ - at) ? m : (RING_SZ - at);
+#if defined(__aarch64__)
+        cf32_to_cf16_scaled(y, &fe->ring[at], first);
+        if (m > first) cf32_to_cf16_scaled(y + first, fe->ring, m - first);
+#else
+        memcpy(&fe->ring[at], y, first * sizeof(hdz_cf_t));
+        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(hdz_cf_t));
+#endif
+        fe->ny += m; y += m; rem -= m;
 
         for (;;) {
             if (!fe->locked && !fe_acquire(fe)) break;
@@ -2029,6 +2559,97 @@ void hdz_frontend_push_iq44_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
             }
         }
     }
+    eq_flush_wake(fe);
+}
+
+static void fe_push_packed_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                  const uint8_t *src, size_t rem, unsigned shift, int mode,
+                                  hdz_frame_cb_t on_frame, void *ctx) {
+    fe->on_frame = on_frame;
+    fe->on_ctx = ctx;
+    while (rem > 0) {
+        const size_t at = (size_t)(fe->ny & RING_MASK);
+        size_t m = rem < 2048u ? rem : 2048u;
+        if (RING_SZ - at < m) m = RING_SZ - at;
+        if (mode == 3) {
+            if (m < rem && (m & 1u)) {
+                if (m > 1u) {
+                    m &= ~1u;
+                } else {
+#if defined(__aarch64__)
+                    hdz_cf16_t tmp[2];
+                    const size_t n2 = rem >= 2u ? 2u : 1u;
+                    const size_t got = hdz_resampler_process_iq66_f16(rs, src, n2, shift, tmp);
+#else
+                    hdz_cf_t tmp[2];
+                    const size_t n2 = rem >= 2u ? 2u : 1u;
+                    const size_t got = hdz_resampler_process_iq66(rs, src, n2, shift, tmp);
+#endif
+                    for (size_t k = 0; k < got; k++) fe->ring[(size_t)((fe->ny + k) & RING_MASK)] = tmp[k];
+                    fe->ny += got;
+                    src += (n2 >> 1) * 3u;
+                    rem -= n2;
+                    goto track_step;
+                }
+            }
+#if defined(__aarch64__)
+            const size_t got = hdz_resampler_process_iq66_f16(rs, src, m, shift, &fe->ring[at]);
+#else
+            const size_t got = hdz_resampler_process_iq66(rs, src, m, shift, &fe->ring[at]);
+#endif
+            fe->ny += got;
+            src += (m >> 1) * 3u;
+        } else {
+#if defined(__aarch64__)
+            const size_t got = (mode == 2)
+                             ? hdz_resampler_process_iq88_f16(rs, src, m, shift, &fe->ring[at])
+                             : hdz_resampler_process_iq44_f16(rs, src, m, shift, &fe->ring[at]);
+#else
+            const size_t got = (mode == 2)
+                             ? hdz_resampler_process_iq88(rs, src, m, shift, &fe->ring[at])
+                             : hdz_resampler_process_iq44(rs, src, m, shift, &fe->ring[at]);
+#endif
+            fe->ny += got;
+            src += m * (size_t)mode;
+        }
+        rem -= m;
+
+    track_step:
+        for (;;) {
+            if (!fe->locked && !fe_acquire(fe)) break;
+            if (fe->locked) {
+                const uint64_t t0 = fe_mono_us();
+                fe_track(fe);
+                fe->track_us += fe_mono_us() - t0;
+                if (fe->locked) break;
+            }
+        }
+    }
+    eq_flush_wake(fe);
+}
+
+void hdz_frontend_push_iq44_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                   const uint8_t *iq44, size_t rem, unsigned shift,
+                                   hdz_frame_cb_t on_frame, void *ctx) {
+    fe_push_packed_direct(fe, rs, iq44, rem, shift, 1, on_frame, ctx);
+}
+
+void hdz_frontend_push_iq88_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                   const uint8_t *iq88, size_t rem, unsigned shift,
+                                   hdz_frame_cb_t on_frame, void *ctx) {
+    fe_push_packed_direct(fe, rs, iq88, rem, shift, 2, on_frame, ctx);
+}
+
+void hdz_frontend_push_iq66_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+                                   const uint8_t *iq66, size_t rem, unsigned shift,
+                                   hdz_frame_cb_t on_frame, void *ctx) {
+    fe_push_packed_direct(fe, rs, iq66, rem, shift, 3, on_frame, ctx);
+}
+
+void hdz_frontend_set_row_cb(hdz_frontend_t *fe, hdz_row_cb_t on_row, void *ctx) {
+    if (!fe) return;
+    fe->on_row = on_row;
+    fe->row_ctx = ctx;
 }
 
 void hdz_frontend_push(hdz_frontend_t *fe, const int16_t *iq, size_t pairs,
@@ -2059,10 +2680,17 @@ void hdz_frontend_status(const hdz_frontend_t *fe, hdz_status_t *out) {
                     ? 10.0f * log10f(fe->signal / fe->noise) : 0.0f;
     out->mode       = fe->shown_mode;
     out->track_us   = fe->track_us;
+    out->rot_us     = __atomic_load_n(&fe->rot_us, __ATOMIC_RELAXED);
     out->eq_us      = __atomic_load_n(&fe->eq_us, __ATOMIC_RELAXED);
     out->wait_us    = fe->wait_us;
 }
 
 const hdz_osd_t *hdz_frontend_osd(const hdz_frontend_t *fe) {
     return &fe->dl.osd;
+}
+
+void hdz_frontend_antenna_changed(hdz_frontend_t *fe) {
+    if (!fe || !fe->locked) return;
+    fe_fresh_symbols(fe);
+    eq_reset(fe, 0, 1, ++fe->moves);
 }

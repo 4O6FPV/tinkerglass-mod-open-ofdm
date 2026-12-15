@@ -38,6 +38,8 @@
 #define IQP_FMT_IQ44_20M 5u   /* HDZero narrowband: bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s 4+4-bit I/Q */
 #define IQP_FMT_IQ44_30M 6u   /* HDZero wideband: bw=5 tap=1 direct (30.72 MS/s) 4+4-bit I/Q */
 #define IQP_FMT_IQ44_27M 7u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
+#define IQP_FMT_IQ88_27M 8u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 8+8-bit I/Q */
+#define IQP_FMT_IQ66_27M 9u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 6+6-bit packed I/Q */
 #define IQP_FMT_MASK     0x0fu
 #define IQP_FMT_ANT(f)   (((f) >> 4) & 3u)   /* in a frame header's fmt: which antenna, with ant mask 0x0f */
 #define IQP_FMT_PAUSE    0x80u   /* in a frame header's fmt: `lost` holds a receiver pause */
@@ -45,6 +47,8 @@
 #define IQP_FRAME_MAX    65520u        /* most samples in one frame (header + payload <= 64 KiB) */
 #define IQP_SHIFT_MAX_PHASE8  9u    /* bits [15:9]: the largest shift that stays inside 16 bits */
 #define IQP_SHIFT_MAX_IQ44    12u   /* bits [15:12] */
+#define IQP_SHIFT_MAX_IQ66    10u   /* bits [15:10] */
+#define IQP_SHIFT_MAX_IQ88    8u    /* bits [15:8] */
 
 /* Every frame: this header, then `n` payload bytes (one per sample, oldest first) */
 struct iqp_frame_hdr {
@@ -98,6 +102,7 @@ struct iqp_frame_hdr {
 #define IQP_F_HDZ20         0x00100000u   /* HDZero 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
 #define IQP_F_HDZ30         0x00200000u   /* HDZero 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
 #define IQP_F_HDZ27_CP      0x00400000u   /* HDZero 27.00 MS/s CP-offloaded polyphase IQ44 at bw=5 */
+#define IQP_F_ANT_SLOW      0x00800000u   /* OFDM 4-antenna switched diversity: long dwell + 3 dB hysteresis */
 
 #define IQP_STATUS(n, fmt, resumed) ((uint32_t)(n) | ((uint32_t)(fmt) << 16) | ((uint32_t)(resumed) << 24))
 #define IQP_STATUS_N(st)        ((st) & 0xffffu)
@@ -120,6 +125,9 @@ struct iqp_stats {
     uint32_t usb_cycles_hi;
     uint32_t paused;            /* samples not received because the receiver paused */
     uint32_t pauses;            /* how many pauses */
+    uint32_t ant_pwr[4];        /* last read RXDFE_POWER(0..3) & 0xffffff */
+    uint32_t cp_cycles_lo;      /* core cycles spent inside Sparrow2 CP offload */
+    uint32_t cp_cycles_hi;
 };
 
 #define IQP_PROBE_MAGIC 0x52505149u   /* "IQPR" */
@@ -207,17 +215,21 @@ static inline void iqp_build_iq44_lut(uint8_t lut[256])
  * shift is kept while the level stays in a 3:1 window around the target. */
 static inline uint32_t iqp_pick_shift(uint32_t fmt, uint32_t peak, uint32_t cur)
 {
-    /* IQ44_20M (OFDM): a frame peak of ~14 steps (sigma ~3.2) is the 4-bit optimum, -17.5 dB EVM against -15 at 7
-     * and -11 at 4 (host sweep, test/test_hdz_e2e.cpp, 2026-12-12). Kept within 9..23: just over an octave, no ping-pong. */
-    const int ofdm = (fmt == IQP_FMT_IQ44_20M || fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M);
-    const uint32_t hi  = ofdm ? 19u : (fmt == IQP_FMT_IQ44) ? 6u : 40u;
-    const uint32_t lo  = ofdm ? hi / 2u : hi / 3u;
-    const uint32_t max = (fmt == IQP_FMT_IQ44 || ofdm) ? IQP_SHIFT_MAX_IQ44 : IQP_SHIFT_MAX_PHASE8;
-    if (cur <= max) {
+    /* IQ44 OFDM ~14 steps, IQ66 targets ~26 steps (range [-32..31]), IQ88 targets ~85 steps. */
+    const int ofdm88 = (fmt == IQP_FMT_IQ88_27M);
+    const int ofdm66 = (fmt == IQP_FMT_IQ66_27M);
+    const int ofdm44 = (fmt == IQP_FMT_IQ44_20M || fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M);
+    const uint32_t hi  = ofdm88 ? 105u : ofdm66 ? 44u : ofdm44 ? 19u : (fmt == IQP_FMT_IQ44) ? 6u : 40u;
+    const uint32_t lo  = ofdm88 ? 42u  : ofdm66 ? 18u : ofdm44 ? hi / 2u : hi / 3u;
+    const uint32_t max = ofdm88 ? IQP_SHIFT_MAX_IQ88 : ofdm66 ? IQP_SHIFT_MAX_IQ66
+                       : (fmt == IQP_FMT_IQ44 || ofdm44) ? IQP_SHIFT_MAX_IQ44 : IQP_SHIFT_MAX_PHASE8;
+    const uint32_t hi_hyst = hi + (ofdm88 ? hi / 6u : hi / 4u);
+    const uint32_t min_s = ofdm66 ? 2u : 0u;
+    if (cur >= min_s && cur <= max) {
         const uint32_t v = peak >> cur;
-        if (v <= hi + hi / 4u && v >= lo) return cur;
+        if (v <= hi_hyst && v >= lo) return cur;
     }
-    uint32_t s = 0u;
+    uint32_t s = min_s;
     while ((peak >> s) > hi && s < max) s++;
     return s;
 }
@@ -400,6 +412,48 @@ static inline __attribute__((always_inline)) uint32_t iqp_sat4(int32_t v)
     if (v < -8) v = -8; else if (v > 7) v = 7;
     return (uint32_t)v & 15u;
 #endif
+}
+
+static inline __attribute__((always_inline)) uint32_t iqp_sat8(int32_t v)
+{
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+    int32_t r;
+    __asm__("ssat %0, #8, %1" : "=r"(r) : "r"(v));
+    return (uint32_t)r & 0xffu;
+#else
+    if (v < -128) v = -128; else if (v > 127) v = 127;
+    return (uint32_t)v & 0xffu;
+#endif
+}
+
+static inline __attribute__((always_inline)) uint32_t iqp_sat6(int32_t v)
+{
+#if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+    int32_t r;
+    __asm__("ssat %0, #6, %1" : "=r"(r) : "r"(v));
+    return (uint32_t)r & 63u;
+#else
+    if (v < -32) v = -32; else if (v > 31) v = 31;
+    return (uint32_t)v & 63u;
+#endif
+}
+
+static inline uint32_t iqp_payload_bytes(uint32_t fmt, uint32_t n)
+{
+    const uint32_t f = fmt & IQP_FMT_MASK;
+    if (f == IQP_FMT_IQ8X4)    return n * 8u;
+    if (f == IQP_FMT_PH8X2)    return n * 2u + IQP_PH8X2_PRELUDE;
+    if (f == IQP_FMT_IQ88_27M) return n * 2u;
+    if (f == IQP_FMT_IQ66_27M) return ((n + 1u) / 2u) * 3u;
+    return n;
+}
+
+static inline uint32_t iqp_frame_bytes(uint32_t fmt, uint32_t n)
+{
+    const uint32_t f = fmt & IQP_FMT_MASK;
+    const uint32_t raw = iqp_payload_bytes(f, n) + (uint32_t)sizeof(struct iqp_frame_hdr);
+    if (f == IQP_FMT_IQ66_27M) return (raw + 1023u) & ~1023u;
+    return raw;
 }
 
 /* Saturating 4+4-bit I/Q pack for OFDM signals (clips rare high-PAPR peaks instead of wrapping). */
