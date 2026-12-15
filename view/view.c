@@ -49,6 +49,7 @@
 #include "radio.h"
 #include "screen.h"
 #include "settings.h"
+#include "../hook/dsp_offload.h"
 
 static volatile int g_stop = 0;
 static volatile int g_ch_delta = 0;
@@ -1322,6 +1323,60 @@ out_screen:
     return 0;
 }
 
+static int run_dsp_test(const char *hook_path, const char *boot_path, const char *rpc_path) {
+    int loaded_here = 0, rc = 1;
+    if (!radio_hooked()) {
+        if (radio_load(hook_path, &g_stop) < 0) return 1;
+        loaded_here = 1;
+    }
+    if (radio_open() < 0) { if (loaded_here) radio_stock(1); return 1; }
+
+    uint32_t boot_cyc = 0u, noop_cyc = 0u, fft_cyc = 0u;
+    if (radio_dsp_load(boot_path, rpc_path, &boot_cyc) < 0) goto out;
+    if (radio_dsp_rpc(DSP_OP_NOOP, 0u, 0u, 0u, 0u, 0u, &noop_cyc, NULL) < 0) {
+        fprintf(stderr, "dsp-test: OP_NOOP failed\n");
+        goto out;
+    }
+
+    int16_t in_iq[1024 * 2], out_iq[1024 * 2];
+    const int k0 = 37;
+    for (int n = 0; n < 1024; n++) {
+        const double ang = 2.0 * M_PI * (double)(k0 * n) / 1024.0;
+        in_iq[2 * n]     = (int16_t)lrint(1536.0 * cos(ang));
+        in_iq[2 * n + 1] = (int16_t)lrint(1536.0 * sin(ang));
+    }
+    if (radio_dsp_write(0x20000u, in_iq, sizeof in_iq) < 0 ||
+        radio_dsp_rpc(DSP_OP_FFT1024, 0x20000u, 0x22000u, 0x24000u, 0u, 0u, &fft_cyc, NULL) < 0 ||
+        radio_dsp_read(0x22000u, out_iq, sizeof out_iq) < 0) {
+        fprintf(stderr, "dsp-test: OP_FFT1024 transfer/RPC failed\n");
+        goto out;
+    }
+    int best_k = 0;
+    double best_p = -1.0, max_spur = 0.0;
+    for (int k = 0; k < 1024; k++) {
+        const double re = (double)out_iq[2 * k], im = (double)out_iq[2 * k + 1];
+        const double p = re * re + im * im;
+        if (p > best_p) { best_p = p; best_k = k; }
+    }
+    for (int k = 0; k < 1024; k++) {
+        if (k == best_k) continue;
+        const double re = (double)out_iq[2 * k], im = (double)out_iq[2 * k + 1];
+        const double p = re * re + im * im;
+        if (p > max_spur) max_spur = p;
+    }
+    const double sfdr_db = 10.0 * log10(best_p / (max_spur > 1e-12 ? max_spur : 1e-12));
+    const int pass = (best_k == k0 && sfdr_db >= 65.0);
+    fprintf(stderr, "dsp-test: boot=%.1fus noop=%.2fus fft1024=%.2fus peak_bin=%d/%d sfdr=%.1fdB %s\n",
+            (double)boot_cyc / 624.0, (double)noop_cyc / 624.0, (double)fft_cyc / 624.0,
+            best_k, k0, sfdr_db, pass ? "PASS" : "FAIL");
+    rc = pass ? 0 : 1;
+out:
+    (void)radio_dsp_halt();
+    radio_close();
+    if (loaded_here) radio_stock(1);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -1330,6 +1385,16 @@ int main(int argc, char **argv) {
     const char *hook_path = TG_PATH_CURRENT "/mods/hdzero/assets/radio_hook.bin";
     if (argc >= 2 && strcmp(argv[1], "stock") == 0) return radio_stock(1) == 0 ? 0 : 1;
     if (argc >= 3 && strcmp(argv[1], "load") == 0) return radio_load(argv[2], &g_stop) == 0 ? 0 : 1;
+    if (argc >= 2 && strcmp(argv[1], "dsp-test") == 0) {
+        const char *boot_path = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_boot.bin";
+        const char *rpc_path  = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_rpc.bin";
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
+            else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
+            else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
+        }
+        return run_dsp_test(hook_path, boot_path, rpc_path);
+    }
 
     if (argc >= 2 && strcmp(argv[1], "scan") == 0) {
         int gain_db = 12;

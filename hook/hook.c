@@ -17,6 +17,7 @@
 #include "../view/iq_pack.h"
 #include "../view/antenna.h"
 #include "cp_offload.h"
+#include "dsp_offload.h"
 #include "ap_mrc4.h"
 #include "cp_hdz27.h"
 
@@ -1888,6 +1889,102 @@ static void raw_test(void *dev, uint32_t windows, uint32_t ant_mask, uint32_t fl
 }
 #endif
 
+/* ---- Clean-room CEVA-XC Radio DSP helpers (receive DSP only) ---- */
+static uint32_t g_dsp_boot_cyc;
+
+COLD static void dsp_spin(uint32_t n)
+{
+    for (volatile uint32_t i = 0u; i < n; i++) __asm__ volatile("nop");
+}
+
+COLD static void dsp_halt(void)
+{
+    REG32(DSP_STALL_REG)   = 1u;
+    REG32(DSP_RST_ASSERT0) = 0x40u;
+    dsp_spin(200u);
+    REG32(DSP_RST_ASSERT1) = 0x40u;
+    dsp_spin(200u);
+}
+
+COLD static void dsp_clk_init(void)
+{
+    REG32(DSP_PMU_UNLOCK_REG) = DSP_PMU_UNLOCK_MAGIC;
+    REG32(DSP_PMU_PLL_CTRL)  |= (1u << 24);
+    for (uint32_t i = 0u; i < 200000u; i++) {
+        if ((REG32(DSP_PMU_PLL_CTRL) & 0x80000000u) != 0u) break;
+        __asm__ volatile("nop");
+    }
+    REG32(DSP_PMU_CLK_DIV)    = 0xf0001000u;
+    REG32(DSP_PMU_CLK_SEL)    = 0x00c00080u;
+    REG32(DSP_PMU_UNLOCK_REG) = 0u;
+}
+
+COLD static int dsp_stage_range_ok(uint32_t addr, uint32_t len)
+{
+    if (len == 0u || len > DSP_STAGE_CHUNK) return 0;
+    const uint32_t end = addr + len;
+    if (end < addr) return 0;
+    if (addr >= DSP_BOOT_ADDR   && end <= DSP_BOOT_ADDR   + DSP_BOOT_MAX)  return 1;
+    if (addr >= DSP_STAGE_ADDR  && end <= DSP_STAGE_ADDR  + DSP_STAGE_MAX) return 1;
+    if (addr >= DSP_DMEM_GLOBAL && end <= DSP_DMEM_GLOBAL + DSP_DMEM_SIZE) return 1;
+    return 0;
+}
+
+COLD static int dsp_boot_clean(uint32_t base, uint32_t *boot_cyc_out)
+{
+    dsp_rpc_mbox_t *const mb = (dsp_rpc_mbox_t *)(uintptr_t)DSP_MBOX_GLOBAL;
+    pk_ring_stop(base);
+    pk_cycle_counter_start();
+    dsp_halt();
+    mb->magic  = 0u;
+    mb->cmd_op = 0u;
+    mb->status = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    dsp_clk_init();
+    const uint32_t t0 = REG32(DWT_CYCCNT);
+    REG32(DSP_BOOT_VEC_REG) = DSP_BOOT_ADDR;
+    REG32(DSP_STALL_REG)    = 1u;
+    dsp_spin(200u);
+    REG32(DSP_RST_REL0)     = 3u;
+    dsp_spin(200u);
+    REG32(DSP_RST_REL1)     = 3u;
+    dsp_spin(200u);
+    REG32(DSP_STALL_REG)    = 0u;
+    dsp_spin(200u);
+    REG32(DSP_KICK_REG)     = 0x20u;
+
+    uint32_t spins = 20000000u;
+    while (mb->magic != DSP_RPC_MAGIC && --spins) __asm__ volatile("nop");
+    const uint32_t dt = REG32(DWT_CYCCNT) - t0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    g_dsp_boot_cyc = dt;
+    if (boot_cyc_out) *boot_cyc_out = dt;
+    return (mb->magic == DSP_RPC_MAGIC) ? 0 : -1;
+}
+
+COLD static int dsp_rpc_call(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
+                             uint32_t a3, uint32_t a4, uint32_t *exec_cyc_out)
+{
+    dsp_rpc_mbox_t *const mb = (dsp_rpc_mbox_t *)(uintptr_t)DSP_MBOX_GLOBAL;
+    if (mb->magic != DSP_RPC_MAGIC) return -1;
+    if (mb->cmd_op != 0u) return -2;
+    pk_cycle_counter_start();
+    mb->a0 = a0; mb->a1 = a1; mb->a2 = a2; mb->a3 = a3; mb->a4 = a4;
+    mb->status = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t t0 = REG32(DWT_CYCCNT);
+    mb->cmd_op = op;
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint32_t spins = 4000000u;
+    while (mb->cmd_op != 0u && --spins) __asm__ volatile("nop");
+    const uint32_t dt = REG32(DWT_CYCCNT) - t0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (exec_cyc_out) *exec_cyc_out = dt;
+    if (mb->cmd_op != 0u) return -3;
+    return (mb->status == DSP_RPC_STATUS_OK) ? 0 : -4;
+}
+
 COLD static void send_rsp(void *dev, uint32_t cmd, uint32_t status,
                           const void *payload, uint32_t len)
 {
@@ -2012,6 +2109,49 @@ COLD static void odji_sdr_task(void *arg)
             restore_digital_stock();
             uint32_t ok = REG32(G3_SCAN_SLOT0_A);
             send_rsp(opened, CMD_RESTORE_DIGITAL, 0u, &ok, 4u);
+            break;
+        }
+        case CMD_DSP_STAGE: {
+            const uint32_t addr = req->a0;
+            const uint32_t len  = req->a1;
+            if (!dsp_stage_range_ok(addr, len) || (uint32_t)n < sizeof(struct odji_req) + len) {
+                send_rsp(opened, CMD_DSP_STAGE, 0xe0000010u, NULL, 0u);
+                break;
+            }
+            const uint8_t *src = g_rx_buf + sizeof(struct odji_req);
+            volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)addr;
+            for (uint32_t i = 0u; i < len; i++) dst[i] = src[i];
+            __asm__ volatile("dsb sy" ::: "memory");
+            send_rsp(opened, CMD_DSP_STAGE, 0u, &len, 4u);
+            break;
+        }
+        case CMD_DSP_CTL: {
+            dsp_rpc_mbox_t *const mb = (dsp_rpc_mbox_t *)(uintptr_t)DSP_MBOX_GLOBAL;
+            dsp_ctl_rsp_t r = { 0u, 0u, 0u, 0u };
+            uint32_t st = 0u;
+            if (req->a0 == DSP_CTL_STATUS) {
+                r.w0 = mb->magic; r.w1 = mb->status; r.cycles = g_dsp_boot_cyc; r.a4 = mb->a4;
+            } else if (req->a0 == DSP_CTL_BOOT) {
+                const int rc = dsp_boot_clean(get_live_dump_base(), &r.cycles);
+                r.w0 = mb->magic; r.w1 = mb->status; r.a4 = mb->a4;
+                if (rc != 0) st = 0xe0000011u;
+            } else if (req->a0 == DSP_CTL_RPC) {
+                uint32_t a2 = 0u, a3 = 0u, a4 = 0u;
+                if ((uint32_t)n >= sizeof(struct odji_req) + 12u) {
+                    const uint32_t *ex = (const uint32_t *)(g_rx_buf + sizeof(struct odji_req));
+                    a2 = ex[0]; a3 = ex[1]; a4 = ex[2];
+                }
+                const int rc = dsp_rpc_call(req->a1, req->a2, req->a3, a2, a3, a4, &r.cycles);
+                r.w0 = (uint32_t)rc; r.w1 = mb->status; r.a4 = mb->a4;
+                if (rc != 0) st = 0xe0000020u | (uint32_t)(-rc);
+            } else if (req->a0 == DSP_CTL_HALT) {
+                dsp_halt();
+                mb->magic = 0u;
+                __asm__ volatile("dsb sy" ::: "memory");
+            } else {
+                st = 0xe0000012u;
+            }
+            send_rsp(opened, CMD_DSP_CTL, st, &r, sizeof(r));
             break;
         }
         default:

@@ -64,5 +64,12 @@ void radio_done(void);
 void radio_stats(radio_stats_t *s);
 void radio_stop(void);                  /* stream off, the O4 search runs again */
 void radio_close(void);                 /* stop, and the stock channels back */
+/* Clean-room CEVA-XC DSP offload (available while radio is open & not streaming) */
+int  radio_dsp_load(const char *boot_path, const char *rpc_path, uint32_t *boot_cyc);
+int  radio_dsp_write(uint32_t dmem_off, const void *buf, uint32_t len);
+int  radio_dsp_read(uint32_t dmem_off, void *buf, uint32_t len);
+int  radio_dsp_rpc(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+                   uint32_t *exec_cyc, uint32_t *out_a4);
+int  radio_dsp_halt(void);
 uint64_t now_us(void);
 #endif

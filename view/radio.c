@@ -4,6 +4,7 @@
 #endif
 #include "radio.h"
 #include "tg_contract.h"
+#include "../hook/dsp_offload.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -584,4 +585,132 @@ void radio_close(void) {
     /* not back to O4's channels: it would link with an aircraft. Leaving analog restarts the radio anyway. */
     if (command(CMD_TUNE, PARK, NULL) < 0) fprintf(stderr, "radio: its search did not leave the channel\n");
     release();
+}
+
+/* ---- Clean-room CEVA-XC DSP staging & RPC (receive DSP only, idle radio) ---- */
+static int dsp_stage_buf(uint32_t dst_addr, const uint8_t *src, uint32_t len) {
+    uint8_t tx[sizeof(req_t) + DSP_STAGE_CHUNK];
+    uint8_t rx[64];
+    for (uint32_t off = 0u; off < len;) {
+        const uint32_t chunk = (len - off > DSP_STAGE_CHUNK) ? DSP_STAGE_CHUNK : (len - off);
+        req_t q = { MAGIC, CMD_DSP_STAGE, { dst_addr + off, chunk, 0u, 0u } };
+        memcpy(tx, &q, sizeof q);
+        memcpy(tx + sizeof q, src + off, chunk);
+        if (bulk(R.ep_out, tx, (unsigned)(sizeof q + chunk), 2000) != (int)(sizeof q + chunk)) return -1;
+        rsp_t r;
+        if (bulk(R.ep_in, rx, sizeof rx, 3000) != (int)sizeof r) return -1;
+        memcpy(&r, rx, sizeof r);
+        if (r.magic != MAGIC || r.cmd != CMD_DSP_STAGE || r.status != 0u) return -1;
+        if (r.len > 0u && r.len <= sizeof rx) {
+            if (bulk(R.ep_in, rx, sizeof rx, 3000) != (int)r.len) return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+static int dsp_ctl_xfer(uint32_t subop, uint32_t a1, uint32_t a2, uint32_t a3,
+                        const uint32_t extra[3], dsp_ctl_rsp_t *out, uint32_t *status_out) {
+    struct { req_t q; uint32_t ex[3]; } m;
+    m.q = (req_t){ MAGIC, CMD_DSP_CTL, { subop, a1, a2, a3 } };
+    const unsigned tx_len = extra ? (unsigned)sizeof m : (unsigned)sizeof m.q;
+    if (extra) { m.ex[0] = extra[0]; m.ex[1] = extra[1]; m.ex[2] = extra[2]; }
+    if (bulk(R.ep_out, &m, tx_len, 2000) != (int)tx_len) return -1;
+    uint8_t rx[64];
+    rsp_t r;
+    if (bulk(R.ep_in, rx, sizeof rx, 5000) != (int)sizeof r) return -1;
+    memcpy(&r, rx, sizeof r);
+    if (r.magic != MAGIC || r.cmd != CMD_DSP_CTL || r.len != sizeof(dsp_ctl_rsp_t)) return -1;
+    if (bulk(R.ep_in, rx, sizeof rx, 5000) != (int)sizeof(dsp_ctl_rsp_t)) return -1;
+    if (out) memcpy(out, rx, sizeof *out);
+    if (status_out) *status_out = r.status;
+    return 0;
+}
+
+static uint8_t *dsp_read_file(const char *path, uint32_t max_len, uint32_t *out_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    uint8_t *buf = malloc((size_t)max_len + 4u);
+    if (!buf) { close(fd); return NULL; }
+    uint32_t got = 0u;
+    ssize_t n = 0;
+    while (got <= max_len && (n = read(fd, buf + got, max_len + 1u - got)) > 0) got += (uint32_t)n;
+    close(fd);
+    if (n < 0 || got == 0u || got > max_len) { free(buf); return NULL; }
+    *out_len = got;
+    return buf;
+}
+
+int radio_dsp_load(const char *boot_path, const char *rpc_path, uint32_t *boot_cyc) {
+    if (R.fd < 0 || R.running) return -1;
+    uint32_t boot_len = 0u, rpc_len = 0u;
+    uint8_t *boot = dsp_read_file(boot_path, DSP_BOOT_MAX, &boot_len);
+    uint8_t *rpc  = dsp_read_file(rpc_path, DSP_STAGE_MAX, &rpc_len);
+    if (!boot || !rpc) {
+        fprintf(stderr, "radio: cannot read DSP images (%s, %s)\n", boot_path, rpc_path);
+        free(boot); free(rpc);
+        return -1;
+    }
+    int rc = -1;
+    if (dsp_stage_buf(DSP_BOOT_ADDR, boot, boot_len) == 0 &&
+        dsp_stage_buf(DSP_STAGE_ADDR, rpc, rpc_len) == 0) {
+        dsp_ctl_rsp_t rsp;
+        uint32_t st = 1u;
+        if (dsp_ctl_xfer(DSP_CTL_BOOT, 0u, 0u, 0u, NULL, &rsp, &st) == 0 &&
+            st == 0u && rsp.w0 == DSP_RPC_MAGIC) {
+            if (boot_cyc) *boot_cyc = rsp.cycles;
+            rc = 0;
+        } else {
+            fprintf(stderr, "radio: clean-room DSP boot failed (st=0x%08x magic=0x%08x)\n", st, rsp.w0);
+        }
+    }
+    free(boot);
+    free(rpc);
+    return rc;
+}
+
+int radio_dsp_write(uint32_t dmem_off, const void *buf, uint32_t len) {
+    if (R.fd < 0 || R.running || dmem_off > DSP_DMEM_SIZE || len > DSP_DMEM_SIZE - dmem_off) return -1;
+    return dsp_stage_buf(DSP_DMEM_GLOBAL + dmem_off, (const uint8_t *)buf, len);
+}
+
+int radio_dsp_read(uint32_t dmem_off, void *buf, uint32_t len) {
+    if (R.fd < 0 || R.running || dmem_off > DSP_DMEM_SIZE || len > DSP_DMEM_SIZE - dmem_off) return -1;
+    uint8_t *dst = (uint8_t *)buf;
+    for (uint32_t off = 0u; off < len;) {
+        const uint32_t chunk = (len - off > 4096u) ? 4096u : (len - off);
+        const req_t q = { MAGIC, CMD_READ, { DSP_DMEM_GLOBAL + dmem_off + off, chunk, 0u, 0u } };
+        uint8_t hdr_b[64];
+        rsp_t r;
+        if (bulk(R.ep_out, (void *)&q, sizeof q, 2000) != (int)sizeof q) return -1;
+        if (bulk(R.ep_in, hdr_b, sizeof hdr_b, 3000) != (int)sizeof r) return -1;
+        memcpy(&r, hdr_b, sizeof r);
+        if (r.magic != MAGIC || r.cmd != CMD_READ || r.len != chunk) return -1;
+        for (uint32_t got = 0u; got < chunk;) {
+            int n = bulk(R.ep_in, dst + off + got, chunk - got, 3000);
+            if (n <= 0) return -1;
+            got += (uint32_t)n;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+int radio_dsp_rpc(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+                  uint32_t *exec_cyc, uint32_t *out_a4) {
+    if (R.fd < 0 || R.running) return -1;
+    const uint32_t ex[3] = { a2, a3, a4 };
+    dsp_ctl_rsp_t rsp;
+    uint32_t st = 1u;
+    if (dsp_ctl_xfer(DSP_CTL_RPC, op, a0, a1, ex, &rsp, &st) < 0 || st != 0u) return -1;
+    if (exec_cyc) *exec_cyc = rsp.cycles;
+    if (out_a4) *out_a4 = rsp.a4;
+    return 0;
+}
+
+int radio_dsp_halt(void) {
+    if (R.fd < 0 || R.running) return -1;
+    dsp_ctl_rsp_t rsp;
+    uint32_t st = 1u;
+    return (dsp_ctl_xfer(DSP_CTL_HALT, 0u, 0u, 0u, NULL, &rsp, &st) == 0 && st == 0u) ? 0 : -1;
 }
