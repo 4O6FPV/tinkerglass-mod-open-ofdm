@@ -5,6 +5,7 @@
  */
 #include <stdio.h>
 #include "tg.h"
+#include "aircraft.h"
 #include "tg_hdzero_contract.h"
 
 TG_MOD("hdzero");
@@ -18,6 +19,7 @@ int tg_mod_init(const tg_host *h) {
     h->cfg_get(NULL, "band", band, sizeof band);
     h->cfg_get(NULL, "gain", gain, sizeof gain);
     TG_LOG(h, TG_INFO, "ready (band=%s, gain=%s dB)", band, gain);
+    hdz_aircraft_start(h);
     return 0;
 }
 
