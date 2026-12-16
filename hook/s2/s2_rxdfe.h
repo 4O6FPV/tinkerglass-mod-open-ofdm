@@ -2,7 +2,7 @@
 /*
  * s2_rxdfe.h — Sparrow2 RXDFE I/Q capture DMA driver (collision-free SHARERAM 0x73280000).
  *
- * Verified live on Goggles 3 Goggles 3 (Sparrow2 RXDFE).
+ * Verified live on Goggles 3 Goggles 3 (services/host/s2_ap_hook_g3.c).
  */
 #ifndef S2_RXDFE_H
 #define S2_RXDFE_H
@@ -11,11 +11,46 @@
 #include "s2_hw.h"
 #include "s2_cm7.h"
 #include "s2_l1c_amt.h"
+#include "s2_l1c_amt_lite.h"
 
 #define S2_RXDFE_DUMP_FALLBACK 0x50020000u
 
+static inline int s2_amt_lite_active(void)
+{
+    return (S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL) == S2_AMT_LITE_MAGIC);
+}
+
+static inline int s2_amt_lite_rpc_fast(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
+{
+    volatile struct s2_amt_lite_mailbox *mb =
+        (volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+    if (mb->magic != S2_AMT_LITE_MAGIC || mb->version != S2_AMT_LITE_VERSION ||
+        mb->state == S2_AMT_LITE_FAULT) {
+        return -1;
+    }
+    uint32_t seq = mb->req_seq;
+    if (seq != mb->rsp_seq) return -2;
+    seq++;
+    if (seq == 0u) seq = 1u;
+    mb->req_op      = op;
+    mb->req_args[0] = a0;
+    mb->req_args[1] = a1;
+    mb->req_args[2] = a2;
+    cm7_dmb();
+    mb->req_seq = seq;
+    cm7_dsb();
+    uint32_t spins = 2000000u;
+    while (mb->rsp_seq != seq && mb->state != S2_AMT_LITE_FAULT && --spins) {}
+    cm7_dmb();
+    if (mb->rsp_seq != seq || mb->rsp_status != S2_AMT_LITE_OK) return -3;
+    return 0;
+}
+
 static inline uint32_t s2_rxdfe_dump_base(void)
 {
+    if (s2_amt_lite_active()) {
+        return S2_RXDFE_DUMP_FALLBACK;
+    }
     uint32_t p = S2_REG32(S2_L1C_DUMP_BASE_PTR);
     if ((p & 0xffff0000u) == 0x50020000u || (p & 0xffff0000u) == 0x52040000u) {
         return p;
@@ -25,15 +60,18 @@ static inline uint32_t s2_rxdfe_dump_base(void)
 
 /* Arm RXDFE circular I/Q DMA into SHARERAM (typically S2_IQ_RING_SAFE_BASE 0x73280000).
  * tap: 1 = post-channel-filter W0/W1 decimated I/Q (0x00103100u),
- *      0 = pre-channel-filter tap (0x00123100u, bits[17:16]=2 per stock L1C segment @ 0x7301e3f0/0x7301e87c). */
+ *      0 = pre-channel-filter tap (0x00123100u, bits[17:16]=2 per l1c_seg1 @ 0x7301e3f0/0x7301e87c). */
 static inline void s2_rxdfe_arm_ring(uint32_t ring_base, uint32_t ring_len,
                                      uint32_t ant_mask, uint32_t tap)
 {
+    int lite = s2_amt_lite_active();
     uint32_t base = s2_rxdfe_dump_base();
     if (ant_mask == 0u) ant_mask = 0x04u;
     ant_mask &= 0x0fu;
 
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    if (!lite) {
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    }
     S2_REG32(base + 0x38u) = 1u;
     cm7_dsb(); cm7_isb();
     S2_REG32(base + 0x38u) = 0u;
@@ -47,21 +85,25 @@ static inline void s2_rxdfe_arm_ring(uint32_t ring_base, uint32_t ring_len,
     cm7_isb(); cm7_dsb();
     S2_REG32(base + 0x30u) = 0u;
 
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-    cm7_dsb();
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | ((tap ? 1u : 0u) << 8) | (ant_mask << 16);
-    cm7_dsb();
+    if (!lite) {
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+        cm7_dsb();
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | ((tap ? 1u : 0u) << 8) | (ant_mask << 16);
+        cm7_dsb();
+    }
 }
 
 static inline void s2_rxdfe_stop(void)
 {
     uint32_t base = s2_rxdfe_dump_base();
-    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    if (!s2_amt_lite_active()) {
+        S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    }
     S2_REG32(base + 0x38u) = 1u;
     cm7_dsb(); cm7_isb();
 }

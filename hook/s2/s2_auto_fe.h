@@ -32,7 +32,7 @@
 #define S2_HDZ_CP           32u
 #define S2_HDZ_TSYM         1056u
 
-/* Tuned AGC constants matching loop tuning (wide 9 dB deadband prevents +-2 dB step ping-pong!) */
+/* Tuned AGC constants matching s2_loop_sim.py (wide 9 dB deadband prevents +-2 dB step ping-pong!) */
 #define S2_AGC_TARGET_RMS   280u
 #define S2_AGC_DEAD_LO      160u  /* -4.9 dB below 280 */
 #define S2_AGC_DEAD_HI      450u  /* +4.1 dB above 280 */
@@ -181,25 +181,32 @@ static inline int32_t s2_atan2_cfo_hz(int64_t re, int64_t im)
     return (int32_t)(((int64_t)ang * 13184LL) >> 17);
 }
 
-/* Verify LK-installed lock-free atomic NCO hook @ 0x7101685c..0x7101686b:
+/* Verify LK-installed lock-free atomic NCO hook @ 0x7101685c..0x7101686b, or standalone AMT Lite:
  *   movw r0, #0x89bc (0x10bcf648); movt r0, #0x7306 (0x3006f2c7); ldr r0,[r0] + nop (0xbf006800)
  * Never patches live executing L1C ITCM instructions -> zero torn-instruction asserts! */
 static inline int s2_auto_nco_sig_ok(void)
 {
+    if (s2_amt_lite_active()) return 1;
     return (S2_REG32(0x7101685cu) == 0x10bcf648u &&
             S2_REG32(0x71016860u) == 0x3006f2c7u &&
             S2_REG32(0x71016864u) == 0xbf006800u);
 }
 
-/* Read current atomic 32-bit hardware RXDFE NCO frequency (Hz) from SHARERAM */
+/* Read current atomic 32-bit hardware RXDFE NCO frequency (Hz) from SHARERAM or AMT Lite mailbox */
 static inline int32_t s2_auto_nco_read_hz(uint32_t f_adc_hz)
 {
+    if (s2_amt_lite_active()) {
+        const volatile struct s2_amt_lite_mailbox *mb =
+            (const volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+        int32_t step = (int32_t)mb->tune.nco_step;
+        return (int32_t)(((int64_t)step * (int64_t)f_adc_hz) >> 32);
+    }
     if (!s2_auto_nco_sig_ok()) return 0;
     int32_t step = (int32_t)S2_REG32(S2_L1C_NCO_STEP_ADDR);
     return (int32_t)(((int64_t)step * (int64_t)f_adc_hz) >> 32);
 }
 
-/* Live-update hardware RXDFE NCO frequency (Hz) via single atomic 32-bit SHARERAM store */
+/* Live-update hardware RXDFE NCO frequency (Hz) via atomic SHARERAM store or AMT Lite mailbox */
 static inline int s2_auto_nco_write_hz(int32_t nco_hz, uint32_t f_adc_hz)
 {
     if (!s2_auto_nco_sig_ok() || f_adc_hz == 0u) return -1;
@@ -209,6 +216,9 @@ static inline int s2_auto_nco_write_hz(int32_t nco_hz, uint32_t f_adc_hz)
     int64_t half = (int64_t)(f_adc_hz >> 1);
     int64_t step64 = (num >= 0LL) ? s2_sdiv64(num + half, (int64_t)f_adc_hz)
                                   : s2_sdiv64(num - half, (int64_t)f_adc_hz);
+    if (s2_amt_lite_active()) {
+        return s2_amt_lite_rpc_fast(S2_AMT_LITE_SET_NCO, (uint32_t)step64, 0u, 0u);
+    }
     S2_REG32(S2_L1C_NCO_STEP_ADDR) = (uint32_t)step64;
     cm7_dsb();
     return 0;
@@ -217,6 +227,7 @@ static inline int s2_auto_nco_write_hz(int32_t nco_hz, uint32_t f_adc_hz)
 /* Program hardware RXDFE IQMC table @ 0x731948f0 for a single antenna mask (0x04=ANT2, 0x08=ANT3) */
 static inline void s2_auto_write_iqmc_ant(uint32_t ant_mask, uint32_t enable, int16_t w5, uint16_t w6)
 {
+    if (s2_amt_lite_active()) return;
     for (uint32_t band = 0u; band < 3u; band++) {
         for (uint32_t ant = 0u; ant < 4u; ant++) {
             if (!(ant_mask & (1u << ant))) continue;
@@ -412,6 +423,20 @@ static inline void s2_auto_fe_publish_telem(const struct s2_auto_fe *fe,
     cm7_dsb();
 }
 
+static inline void s2_auto_apply_gain(uint32_t ant_mask, int32_t gain_db)
+{
+    if (s2_amt_lite_active()) {
+        (void)s2_amt_lite_rpc_fast(S2_AMT_LITE_SET_GAIN, ant_mask,
+                                   (uint32_t)gain_db, (uint32_t)gain_db);
+        return;
+    }
+    s2_l1c_set_ant_gain_db(ant_mask, (int16_t)gain_db);
+    if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR &&
+        S2_REG32(S2_L1C_AMT_TRAMP_CTL) == 0xadu) {
+        s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
+    }
+}
+
 static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
 {
     uint8_t *p = (uint8_t *)fe;
@@ -421,8 +446,16 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     fe->f_adc_hz = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
     fe->state    = 1u; /* ACQ */
 
-    int32_t g2 = (int32_t)s2_l1c_read_ant_gain_db(2u);
-    int32_t g3 = (int32_t)s2_l1c_read_ant_gain_db(3u);
+    int32_t g2 = 10, g3 = 10;
+    if (s2_amt_lite_active()) {
+        const volatile struct s2_amt_lite_mailbox *mb =
+            (const volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+        g2 = mb->tune.gain_db;
+        g3 = mb->tune.gain_db;
+    } else {
+        g2 = (int32_t)s2_l1c_read_ant_gain_db(2u);
+        g3 = (int32_t)s2_l1c_read_ant_gain_db(3u);
+    }
     if (g2 < S2_AGC_MIN_DB || g2 > S2_AGC_MAX_DB) g2 = 10;
     if (g3 < S2_AGC_MIN_DB || g3 > S2_AGC_MAX_DB) g3 = 10;
     fe->agc_a2.gain_db  = g2;
@@ -654,11 +687,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
     if (s2_agc_ch_tick(&fe->agc_a2, rms_ctl, pk_ctl)) {
         fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
         fe->agc_a3.lna_high = fe->agc_a2.lna_high;
-        s2_l1c_set_ant_gain_db(fe->ant_mask, (int16_t)fe->agc_a2.gain_db);
-        if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR &&
-            S2_REG32(S2_L1C_AMT_TRAMP_CTL) == 0xadu) {
-            s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
-        }
+        s2_auto_apply_gain(fe->ant_mask, fe->agc_a2.gain_db);
         fe->agc_updates++;
     }
 

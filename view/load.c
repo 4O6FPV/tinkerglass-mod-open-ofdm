@@ -572,3 +572,113 @@ int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *
     fprintf(stderr, "radio: standalone Sparrow2 USB 3.0 (1209:5332) ready\n");
     return 0;
 }
+
+/* ---- WIP: Standalone L1C AMT Lite boot (bootarea + scp + l1c_hdz.bin + ap_hdz.bin, zero stock l1c/cp) ---- */
+static const struct { const char *part, *file; } STAGE_S2_LITE[] = {
+    { "modem-pub_key",     FW  "bootarea.img" },
+    { "modem-sparrow-scp", SET "scp.img"      },
+};
+
+static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, size_t l1c_n) {
+    char o[1024];
+    int fd = usb_wait(0x2ca3, 0x0040, 8000);
+    if (fd < 0) return fail("it did not come up after the reset");
+    int r = send_bootloader(fd);
+    close(fd);
+    if (r < 0) return -1;
+    if ((fd = usb_wait(0x18d1, 0xd00d, 8000)) < 0) return fail("its boot loader did not come up");
+    const int tty = console_open();
+    r = -1;
+    if (tty < 0) goto out;
+    for (int i = 0; i < 8 && r < 0; i++) {
+        if (write(tty, "\r", 1) != 1) break;
+        r = console_read(tty, o, sizeof o, 300) ? 0 : -1;
+    }
+    if (r < 0) { fail("no prompt from the boot loader"); goto out; }
+    r = -1;
+
+    for (size_t i = 0; i < sizeof STAGE_S2_LITE / sizeof *STAGE_S2_LITE; i++) {
+        if (stopped() || fb_file(fd, STAGE_S2_LITE[i].part, STAGE_S2_LITE[i].file) < 0) goto out;
+    }
+
+    if (stopped()) goto out;
+    if (stage_ram_bin(fd, tty, "l1c_hdz", l1c, l1c_n, 0x71000000u) < 0) goto out;
+
+    /* Release standalone L1C from reset via LK UART before chaining into AP. */
+    {
+        uint32_t v = 0u;
+        if (set_word(tty, 0x40001070u, 0u) < 0 ||
+            word_at(tty, 0x50013168u, &v) < 0 ||
+            set_word(tty, 0x50013160u, (~v) | (1u << 4)) < 0 ||
+            word_at(tty, 0x50013168u, &v) < 0 ||
+            set_word(tty, 0x50013164u, v | (1u << 4)) < 0 ||
+            set_word(tty, 0x4000106cu, 0u) < 0) {
+            fail("L1C AMT Lite kickoff failed");
+            goto out;
+        }
+    }
+
+    /* Confirm standalone L1C AMT Lite mailbox magic, version, and advancing heartbeat. */
+    {
+        uint32_t magic = 0u, ver = 0u, hb0 = 0u, hb1 = 0u;
+        int alive = 0;
+        for (int i = 0; i < 20 && !stopped(); i++) {
+            usleep(50000);
+            if (word_at(tty, 0x71200000u, &magic) == 0 && magic == 0x5332414cu &&
+                word_at(tty, 0x71200004u, &ver) == 0 && ver == 1u &&
+                word_at(tty, 0x71200008u, &hb1) == 0) {
+                if (hb0 == 0u) hb0 = hb1;
+                else if (hb1 != hb0) { alive = 1; break; }
+            }
+        }
+        if (!alive) {
+            fail("L1C AMT Lite did not publish advancing heartbeat (magic=0x%08x ver=%u hb=%u)",
+                 magic, ver, hb1);
+            goto out;
+        }
+        fprintf(stderr, "radio: L1C AMT Lite alive (ver=%u hb=%u->%u)\n", ver, hb0, hb1);
+    }
+
+    if (stopped()) goto out;
+    if (stage_ram_bin(fd, tty, "ap_hdz", ap, ap_n, 0x00000400u) < 0) goto out;
+
+    tcflush(tty, TCIFLUSH);
+    if (write(tty, "chain 0x400\r", 12) != 12) {
+        fail("chain 0x400 write failed");
+        goto out;
+    }
+    fprintf(stderr, "radio: chained into standalone ap_hdz @ 0x400 (L1C AMT Lite mode)\n");
+    r = 0;
+out:
+    if (tty >= 0) close(tty);
+    close(fd);
+    return r;
+}
+
+int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop) {
+    size_t ap_n = 0, l1c_n = 0;
+    uint8_t *ap = slurp(ap_path, 163840u, &ap_n);
+    uint8_t *l1c = ap ? slurp(l1c_path, 65536u, &l1c_n) : NULL;
+    if (!ap || !l1c) { free(ap); free(l1c); return -1; }
+    ap_n = (ap_n + 3u) & ~(size_t)3u;
+    l1c_n = (l1c_n + 3u) & ~(size_t)3u;
+    g_stop = stop;
+    if (ap_n < 1024u || l1c_n < 256u) {
+        free(ap); free(l1c);
+        return fail("invalid ap_hdz/l1c_hdz image sizes (%zu / %zu)", ap_n, l1c_n);
+    }
+    if (agent(0, AGENT_MS) < 0) {
+        free(ap); free(l1c);
+        return fail("the stock service does not stop");
+    }
+    int r = reset(2000) < 0 ? -1 : start_s2_lite(ap, ap_n, l1c, l1c_n);
+    free(ap);
+    free(l1c);
+    if (r < 0 || stopped()) return -1;
+
+    int fd = usb_wait(0x1209, 0x5332, 8000);
+    if (fd < 0) return stopped() ? -1 : fail("standalone ap_hdz USB 3.0 (1209:5332) did not enumerate");
+    close(fd);
+    fprintf(stderr, "radio: standalone Sparrow2 L1C AMT Lite USB 3.0 (1209:5332) ready\n");
+    return 0;
+}

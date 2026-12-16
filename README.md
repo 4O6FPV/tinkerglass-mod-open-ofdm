@@ -129,6 +129,7 @@ When `ap_hdz.bin`, `cp_hdz.bin`, `dsp_boot.bin`, and `dsp_rpc.bin` are present (
 - **2-bank overlapped AP + CEVA-XC DSP demodulator** (`hook/s2/s2_hdz_demod.h`): runs fused 2-antenna `OP_HDZ_FFT1024_2ANT`, gather, 16-wide Q15 MRC combining (`OP_HDZ_MRC_COMBINE`), and linear phase-slope derotation + 16-QAM slicing (`OP_HDZ_ROT_SLICE`) directly on Sparrow2's CEVA-XC DSP while AP executes pilot tracking, autonomous AGC/CP/NCO (`s2_auto_fe.h`), and incremental MRC weight updates concurrently.
 - **Zero-copy USB 3.0 SuperSpeed streaming** (`hook/s2/s2_dwc3.h`, `view/s2_radio.c`, `1209:5332`): streams 480 B/symbol `struct s2_hdz_sym_pkt` chunks (`15,360 B` = 32 symbols = `12.27 MB/s @ 27 MS/s`) directly into `hdz_frontend_push_s2_pkt()` -> `hdz_decode_frame_nv12()` -> `VIDEO0`.
 - **Legacy hook fallback**: pass `--engine hook` (or any explicit `--bw 20|27|27cp|30`) to run the original `radio_hook.bin` + `cp_hook.bin` raw-IQ path.
+- **WIP standalone L1C AMT Lite (`hook/l1c_hdz.c`, `hook/l1c/*`, `--l1c-lite`)**: experimental receive-only Band 4 AFE/PLL/RFIC/RXDFE driver replacing stock `l1c.img` + `cp.img` entirely (opt-in via `--l1c-lite` or `hdzero_view load-s2-lite`; stock `l1c.img` + `cp_hdz.bin` remains the default while RF bring-up is completed).
 - **Offline `.s2sym` replay**: `HDZ_DUMP=/tmp/cap.s2sym hdzero_view --engine s2 -f 5740` captures raw `s2_hdz_sym_pkt` packets and `hdzero_view --replay /tmp/cap.s2sym` replays them through the exact host framing/OSD/IDCT pipeline.
 
 ### Clean-room CEVA-XC DSP image (`dsp/`)

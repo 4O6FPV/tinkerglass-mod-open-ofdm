@@ -1,0 +1,311 @@
+/* SPDX-License-Identifier: MIT */
+/* Standalone RXDFE 27 MSPS descriptor ring & circular I/Q DMA driver for L1C AMT Lite. */
+#include "../s2/s2_cm7.h"
+#include "../s2/s2_hw.h"
+#include "rxdfe.h"
+
+#define RXDFE_GLOB_BASE   0x52040000u
+#define RXDFE_LANE2_BASE  0x52043000u
+#define RXDFE_LANE3_BASE  0x52044000u
+#define MDM_TMR_BASE      0x52000000u
+#define MDM_SEQ0_CTRL     0x52000800u
+#define MDM_SEQ0_RAM      0x5200d000u
+#define MDM_CLK_BASE      0x5200cc50u
+#define MDM_RST_BASE      0x50013000u
+#define DUMP_DMA_BASE     0x50020000u
+#define BUS_QOS_BASE      0x40005000u
+#define DTCM_TO_GLOBAL    0x51200000u /* 0x200xxxxx -> 0x712xxxxx */
+
+#define DESC_RING_SLOTS   32u
+#define STAT_RING_SLOTS   16u
+#define DESC_WORDS        40u
+#define STAT_WORDS        36u
+#define QUEUE_TARGET      1u
+
+#define IQ_RING_ADDR      S2_IQ_RING_SAFE_BASE /* 0x73280000 */
+#define IQ_RING_LEN       0x00080000u          /* 512 KiB circular I/Q ring */
+
+__attribute__((aligned(64)))
+static uint32_t g_desc_ring[2][DESC_RING_SLOTS][DESC_WORDS];
+
+__attribute__((aligned(64)))
+static uint32_t g_stat_ring[2][STAT_RING_SLOTS][STAT_WORDS];
+
+static uint32_t g_active_mask = 0u;
+static uint32_t g_resamp_step;
+static uint32_t g_submitted[2] = { 0u, 0u };
+static uint32_t g_seq[2] = { 0u, 0u };
+
+static const uint32_t k_desc_template[DESC_WORDS] = {
+    0x0140e090u, 0x100e0000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x2ab79f89u, 0xe146900cu,
+    0xc013c410u, 0xf0000000u, 0x01ff0000u, 0x00000000u,
+    0x0000b504u, 0x80000800u, 0xa0000000u, 0x56000000u,
+    0x00000000u, 0x00117001u, 0x00800000u, 0x04000000u,
+    0x04000400u, 0x04000000u, 0x04000400u, 0x10000000u,
+    0x88080800u, 0x3a000000u, 0x00004780u, 0x03c656c5u,
+    0x06b36424u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x2497b425u, 0x8d100000u, 0x80000400u, 0x0000000fu,
+    0x00000000u, 0x13001d0bu, 0x00010136u, 0x78000000u,
+};
+
+static uint32_t lane_base(unsigned idx)
+{
+    return (idx == 0u) ? RXDFE_LANE2_BASE : RXDFE_LANE3_BASE;
+}
+
+static void fill_slot(unsigned idx, uint32_t slot, uint32_t nco_step, uint32_t resamp_step)
+{
+    uint32_t *d = g_desc_ring[idx][slot];
+    for (unsigned i = 0u; i < DESC_WORDS; i++) {
+        d[i] = k_desc_template[i];
+    }
+    d[29] = nco_step;
+    d[32] = resamp_step;
+    uint32_t tag = (idx == 0u) ? 0x78000031u : 0x78000039u;
+    d[39] = tag | ((g_seq[idx] & 0xffu) << 8);
+    g_seq[idx]++;
+    if (g_seq[idx] >= 255u) g_seq[idx] = 0u;
+}
+
+static void init_lane(unsigned idx, uint32_t hw_lane, uint32_t nco_step, uint32_t resamp_step)
+{
+    uint32_t rst_bit = 1u << (hw_lane + 1u);
+    S2_REG32(MDM_RST_BASE + 0xf0u) = rst_bit;
+    S2_REG32(MDM_RST_BASE + 0xf4u) = rst_bit;
+    S2_REG32(MDM_RST_BASE + 0xe4u) = 0x1bffu;
+
+    for (unsigned i = 0u; i < STAT_RING_SLOTS * STAT_WORDS; i++) {
+        ((uint32_t *)g_stat_ring[idx])[i] = 0u;
+    }
+    g_seq[idx] = 0u;
+    for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
+        fill_slot(idx, s, nco_step, resamp_step);
+    }
+
+    uint32_t base = lane_base(idx);
+    for (uint32_t off = 0x800u; off < 0xa00u; off += 4u) {
+        S2_REG32(base + off) = 0u;
+    }
+    uint32_t desc_global = (uint32_t)(uintptr_t)g_desc_ring[idx] + DTCM_TO_GLOBAL;
+    uint32_t stat_global = (uint32_t)(uintptr_t)g_stat_ring[idx] + DTCM_TO_GLOBAL;
+
+    S2_REG32(base + 0xa4u) = desc_global;
+    S2_REG32(base + 0xa8u) = DESC_RING_SLOTS;
+    S2_REG32(base + 0xacu) = stat_global;
+    S2_REG32(base + 0xb0u) = STAT_RING_SLOTS;
+    S2_REG32(base + 0xa0u) = 1u;
+    S2_REG32(base + 0xb8u) = 0u;
+    S2_REG32(base + 0xbcu) = 0u;
+    S2_REG32(base + 0xc0u) = 0u;
+    S2_REG32(base + 0xc4u) = 0u;
+    g_submitted[idx] = 0u;
+    cm7_dsb();
+    cm7_isb();
+}
+
+static void start_modem_timer(void)
+{
+    /* Select fractional clock source 1 for modem timer 0 and enable divider ch1 */
+    uint32_t mux = S2_REG32(MDM_CLK_BASE + 0x00u);
+    S2_REG32(MDM_CLK_BASE + 0x00u) = (mux & ~3u) | 1u;
+    S2_REG32(MDM_CLK_BASE + 0x0cu) = 1u;
+    S2_REG32(MDM_CLK_BASE + 0x10u) = 0u;
+    S2_REG32(MDM_CLK_BASE + 0x14u) = 0x1014aaaau;
+
+    /* Route timer 0 compare channel 0 */
+    S2_REG32(MDM_TMR_BASE + 0x0048u) &= ~1u;
+    S2_REG32(MDM_TMR_BASE + 0x004cu) &= ~1u;
+    S2_REG32(MDM_TMR_BASE + 0x0120u) = 0u;
+    S2_REG32(MDM_TMR_BASE + 0x0124u) = 0u;
+    S2_REG32(MDM_TMR_BASE + 0x0054u) = 0xffffffffu;
+    S2_REG32(MDM_TMR_BASE + 0x0050u) = 3u;
+
+    /* Master 1 ms / 122,880-tick modem frame timer */
+    S2_REG32(MDM_TMR_BASE + 0x0010u) = 0u;
+    S2_REG32(MDM_TMR_BASE + 0x0018u) = ((0x400u - 1u) << 20) | (0x1e000u - 1u); /* 0x3ff1dfff */
+    S2_REG32(MDM_TMR_BASE + 0x001cu) = 0xffffu - 1u;
+    S2_REG32(MDM_TMR_BASE + 0x0010u) = (1u << 10) | 1u; /* 0x00000401 */
+    S2_REG32(MDM_TMR_BASE + 0x0130u) |= 1u;
+    cm7_dsb();
+}
+
+static void arm_dump_dma(void)
+{
+    for (uint32_t off = 0x4cu; off <= 0xb4u; off += 4u) {
+        S2_REG32(BUS_QOS_BASE + off) = 0x00040060u;
+    }
+    /* Reset and enable dump DMA block (stock L1C 0x6308..0x633c) */
+    S2_REG32(MDM_RST_BASE + 0x120u) = 3u;
+    S2_REG32(MDM_RST_BASE + 0x124u) = 3u;
+    cm7_dsb();
+    cm7_isb();
+    S2_REG32(DUMP_DMA_BASE + 0x08u) = 1u;
+    S2_REG32(DUMP_DMA_BASE + 0x14u) = 0x00001000u;
+    S2_REG32(DUMP_DMA_BASE + 0x18u) = 0x733c8278u;
+    S2_REG32(DUMP_DMA_BASE + 0x38u) = 1u;
+    cm7_dsb();
+    cm7_isb();
+    S2_REG32(DUMP_DMA_BASE + 0x38u) = 0u;
+    S2_REG32(DUMP_DMA_BASE + 0x20u) = 0x55aau;
+    S2_REG32(DUMP_DMA_BASE + 0x24u) = 0x00103100u; /* post-channel-filter W0/W1 tap */
+    S2_REG32(DUMP_DMA_BASE + 0x28u) = IQ_RING_LEN;
+    S2_REG32(DUMP_DMA_BASE + 0x2cu) = IQ_RING_ADDR;
+    S2_REG32(DUMP_DMA_BASE + 0x48u) = 0x4001e000u;
+    S2_REG32(DUMP_DMA_BASE + 0x4cu) = 0x0000ffffu;
+    (void)S2_REG32(DUMP_DMA_BASE + 0x5cu);
+    S2_REG32(DUMP_DMA_BASE + 0x5cu) = 0u;
+    S2_REG32(DUMP_DMA_BASE + 0x30u) = 1u;
+    cm7_isb();
+    cm7_dsb();
+    S2_REG32(DUMP_DMA_BASE + 0x30u) = 0u;
+}
+
+static void fire_rxdfe_sequencer(uint32_t ant_mask)
+{
+    uint32_t m = (ant_mask & 0x0fu) << 18;
+    /* Clear sequencer status/masks on ch0 and attach ch0 to modem timer 0 */
+    S2_REG32(0x52000c14u) = 0u;
+    S2_REG32(0x52000c10u) = 0xffff0000u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
+    S2_REG32(MDM_CLK_BASE + 0x04u) &= ~1u;
+
+    /* Program continuous RX-ON / RXDFE-START timed-event microcode (omits 1 ms shutoff) */
+    static const uint32_t k_seq_on[11] = {
+        0x00000001u, 0x23890001u, 0x238b0001u, 0x238d0001u,
+        0x238f0001u, 0x38800001u, 0x30010a8cu, 0x3800000au,
+        0x10000000u, 0x00000001u, 0x00000001u,
+    };
+    for (uint32_t i = 0u; i < 11u; i++) {
+        uint32_t w = k_seq_on[i];
+        if (i >= 5u && i <= 7u) w |= m;
+        S2_REG32(MDM_SEQ0_RAM + i * 4u) = w;
+    }
+    cm7_dsb();
+    cm7_isb();
+
+    /* Arm & trigger sequencer ch0 (stock L1C 0x14998(0, 1, 0xfff00000, 0)) */
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0xffffffffu;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0x00000010u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0x00000001u;
+    cm7_dsb();
+}
+
+enum s2_amt_lite_status s2_amt_lite_rxdfe_start(uint32_t ant_mask, uint32_t nco_step,
+                                                uint32_t resampler_step)
+{
+    g_active_mask = ant_mask & 0x0cu;
+    if (g_active_mask == 0u) return S2_AMT_LITE_BAD_ARGUMENT;
+    g_resamp_step = resampler_step;
+
+    start_modem_timer();
+
+    if (g_active_mask & 0x04u) init_lane(0u, 2u, nco_step, resampler_step);
+    if (g_active_mask & 0x08u) init_lane(1u, 3u, nco_step, resampler_step);
+
+    S2_REG32(RXDFE_GLOB_BASE + 0x20u) = 0x1010d0d0u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x24u) = 0xfbfbfbfbu;
+    S2_REG32(RXDFE_GLOB_BASE + 0x34u) = 0x1010d0d0u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x48u) = 0x1010d0d0u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x10u) = 0xffffffffu;
+    S2_REG32(RXDFE_GLOB_BASE + 0x38u) = 0xffffffffu;
+    S2_REG32(RXDFE_GLOB_BASE + 0x58u) = 0x00000060u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x5cu) = 0x733c9278u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x60u) = 0x00000010u;
+    cm7_dsb();
+
+    arm_dump_dma();
+
+    /* Submit initial batch of descriptors, then fire hardware start sequencer */
+    cm7_isb();
+    cm7_dsb();
+    if (g_active_mask & 0x04u) {
+        S2_REG32(RXDFE_LANE2_BASE + 0xb4u) = QUEUE_TARGET;
+        g_submitted[0] = QUEUE_TARGET;
+    }
+    if (g_active_mask & 0x08u) {
+        S2_REG32(RXDFE_LANE3_BASE + 0xb4u) = QUEUE_TARGET;
+        g_submitted[1] = QUEUE_TARGET;
+    }
+    cm7_dsb();
+
+    fire_rxdfe_sequencer(g_active_mask);
+    return S2_AMT_LITE_OK;
+}
+
+void s2_amt_lite_rxdfe_poll(uint32_t *done_ant2, uint32_t *done_ant3, uint32_t *dma_cursor)
+{
+    for (unsigned idx = 0u; idx < 2u; idx++) {
+        uint32_t mask = (idx == 0u) ? 0x04u : 0x08u;
+        if ((g_active_mask & mask) == 0u) continue;
+        uint32_t base = lane_base(idx);
+        uint32_t done = S2_REG32(base + 0xbcu);
+        uint32_t inflight = g_submitted[idx] - done;
+        if (inflight < QUEUE_TARGET) {
+            uint32_t add = QUEUE_TARGET - inflight;
+            cm7_isb();
+            cm7_dsb();
+            S2_REG32(base + 0xb4u) = add;
+            g_submitted[idx] += add;
+        }
+        if (idx == 0u && done_ant2) *done_ant2 = done;
+        if (idx == 1u && done_ant3) *done_ant3 = done;
+    }
+    if (dma_cursor) {
+        *dma_cursor = S2_REG32(DUMP_DMA_BASE + 0x5cu);
+    }
+}
+
+void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
+{
+    if (g_active_mask == 0u) {
+        for (unsigned idx = 0u; idx < 2u; idx++) {
+            for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
+                g_desc_ring[idx][s][29] = nco_step;
+            }
+        }
+        cm7_dsb();
+        return;
+    }
+
+    /* Deterministically reset & restart ONLY the digital RXDFE lane(s) with the new nco_step
+     * (~25 us, zero RFIC / AFE PLL / Dump DMA disruption, zero alternating toggle state). */
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
+    if (g_active_mask & 0x04u) S2_REG32(RXDFE_LANE2_BASE + 0xa0u) = 0u;
+    if (g_active_mask & 0x08u) S2_REG32(RXDFE_LANE3_BASE + 0xa0u) = 0u;
+    cm7_dsb();
+    cm7_isb();
+
+    if (g_active_mask & 0x04u) init_lane(0u, 2u, nco_step, g_resamp_step);
+    if (g_active_mask & 0x08u) init_lane(1u, 3u, nco_step, g_resamp_step);
+
+    if (g_active_mask & 0x04u) {
+        S2_REG32(RXDFE_LANE2_BASE + 0xb4u) = QUEUE_TARGET;
+        g_submitted[0] = QUEUE_TARGET;
+    }
+    if (g_active_mask & 0x08u) {
+        S2_REG32(RXDFE_LANE3_BASE + 0xb4u) = QUEUE_TARGET;
+        g_submitted[1] = QUEUE_TARGET;
+    }
+    cm7_dsb();
+    cm7_isb();
+    fire_rxdfe_sequencer(g_active_mask);
+}
+
+void s2_amt_lite_rxdfe_stop(void)
+{
+    g_active_mask = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
+    S2_REG32(DUMP_DMA_BASE + 0x38u) = 1u;
+    S2_REG32(RXDFE_LANE2_BASE + 0xa0u) = 0u;
+    S2_REG32(RXDFE_LANE3_BASE + 0xa0u) = 0u;
+    cm7_dsb();
+    cm7_isb();
+}

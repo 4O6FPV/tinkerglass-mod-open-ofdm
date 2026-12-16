@@ -9,6 +9,7 @@
 #include "s2_radio.h"
 #include "radio.h"
 #include "tg_contract.h"
+#include "../hook/s2/s2_l1c_amt_lite.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -33,6 +34,7 @@
 typedef struct {
     int             fd;
     unsigned int    iface;
+    int             amt_lite;
     int             streaming;
     volatile int    stop_req;
     int             thread_started;
@@ -202,22 +204,40 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
     pthread_mutex_init(&g_s2.mu, NULL);
     pthread_cond_init(&g_s2.cv, NULL);
 
-    /* Wait up to 3 s for CP <-> L1C IPC handshake to report ready. */
+    /* Detect standalone L1C AMT Lite mailbox at 0x71200000 before checking CP <-> stock L1C IPC. */
     struct s2_usb_rsp rsp;
-    int ipc_ok = 0;
-    for (int i = 0; i < 60; i++) {
+    memset(&rsp, 0, sizeof rsp);
+    if (s2_rpc(fd, S2_USB_OP_READ32, S2_AMT_LITE_MAILBOX_GLOBAL, 0u, 0u, 0u, &rsp, NULL, 0u) == 0 &&
+        rsp.status == 0u && rsp.v0 == S2_AMT_LITE_MAGIC) {
+        g_s2.amt_lite = 1;
         if (s2_rpc(fd, S2_USB_OP_PING, 0u, 0u, 0u, 0u, &rsp, NULL, 0u) == 0 && rsp.status == 0u) {
             g_s2.st.usb_speed = rsp.v2 >> 16;
-            if ((rsp.v2 & 0xffffu) != 0u) { ipc_ok = 1; break; }
         }
-        usleep(50000);
+        if (s2_rpc(fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_QUERY, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 ||
+            rsp.status != 0u) {
+            fprintf(stderr, "s2_radio: L1C AMT Lite QUERY failed (st=0x%08x)\n", rsp.status);
+            s2_radio_close();
+            return -1;
+        }
+        fprintf(stderr, "s2_radio: L1C AMT Lite detected (speed=%u state=%u hb=%u rc=%u)\n",
+                g_s2.st.usb_speed, rsp.v1, rsp.v2, rsp.v3);
+    } else {
+        /* Wait up to 3 s for CP <-> stock L1C IPC handshake to report ready. */
+        int ipc_ok = 0;
+        for (int i = 0; i < 60; i++) {
+            if (s2_rpc(fd, S2_USB_OP_PING, 0u, 0u, 0u, 0u, &rsp, NULL, 0u) == 0 && rsp.status == 0u) {
+                g_s2.st.usb_speed = rsp.v2 >> 16;
+                if ((rsp.v2 & 0xffffu) != 0u) { ipc_ok = 1; break; }
+            }
+            usleep(50000);
+        }
+        if (!ipc_ok) {
+            fprintf(stderr, "s2_radio: CP <-> L1C IPC not ready (v2=0x%08x v3=0x%08x)\n", rsp.v2, rsp.v3);
+            s2_radio_close();
+            return -1;
+        }
+        fprintf(stderr, "s2_radio: PING ok (speed=%u, cp_hb=%u)\n", g_s2.st.usb_speed, rsp.v3);
     }
-    if (!ipc_ok) {
-        fprintf(stderr, "s2_radio: CP <-> L1C IPC not ready (v2=0x%08x v3=0x%08x)\n", rsp.v2, rsp.v3);
-        s2_radio_close();
-        return -1;
-    }
-    fprintf(stderr, "s2_radio: PING ok (speed=%u, cp_hb=%u)\n", g_s2.st.usb_speed, rsp.v3);
 
     /* Upload clean-room dsp_boot.bin -> 0x73340000 and dsp_rpc.bin -> 0x73350000. */
     size_t boot_sz = 0u, rpc_sz = 0u;
@@ -247,10 +267,12 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
     fprintf(stderr, "s2_radio: CEVA-XC DSP booted in %.1f us (magic=0x%08x)\n",
             (double)rsp.v1 / 416.0, rsp.v0);
 
-    if (s2_rpc(fd, S2_USB_OP_AMT_MODE, 1u, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 || rsp.status != 0u) {
-        fprintf(stderr, "s2_radio: AMT_MODE(1) failed (st=0x%08x)\n", rsp.status);
-        s2_radio_close();
-        return -1;
+    if (!g_s2.amt_lite) {
+        if (s2_rpc(fd, S2_USB_OP_AMT_MODE, 1u, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 || rsp.status != 0u) {
+            fprintf(stderr, "s2_radio: AMT_MODE(1) failed (st=0x%08x)\n", rsp.status);
+            s2_radio_close();
+            return -1;
+        }
     }
 
     g_s2.ring = (uint8_t *)malloc((size_t)S2_RING_SLOTS * S2_DEMOD_CHUNK_SZ);
@@ -263,6 +285,45 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
 
 int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int use_nco, int do_iqmc) {
     if (g_s2.fd < 0 || g_s2.streaming) return -1;
+    struct s2_usb_rsp rsp;
+
+    if (g_s2.amt_lite) {
+        const uint32_t ant_mask = two_ant ? 0x0cu : 0x04u;
+        if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_QUERY, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 ||
+            rsp.status != 0u) {
+            fprintf(stderr, "s2_radio: AMT Lite QUERY failed st=0x%08x\n", rsp.status);
+            return -1;
+        }
+        if (rsp.v1 == S2_AMT_LITE_RUNNING) {
+            (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_STOP, 0u, 0u, 0u, &rsp, NULL, 0u);
+        }
+        if (rsp.v3 == 0xffffffffu) {
+            if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_CALIBRATION, 0u, 16u, 0u, &rsp, NULL, 0u) != 0 ||
+                rsp.status != 0u) {
+                fprintf(stderr, "s2_radio: AMT Lite SET_CALIBRATION failed st=0x%08x\n", rsp.status);
+                return -1;
+            }
+        }
+        if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE,
+                   (uint32_t)freq_mhz * 1000u, ant_mask, (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
+            rsp.status != 0u) {
+            fprintf(stderr, "s2_radio: AMT Lite CONFIGURE(%d MHz) failed st=0x%08x\n", freq_mhz, rsp.status);
+            return -1;
+        }
+        if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_START, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 ||
+            rsp.status != 0u) {
+            fprintf(stderr, "s2_radio: AMT Lite START failed st=0x%08x\n", rsp.status);
+            return -1;
+        }
+        if (!use_nco) {
+            (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_NCO, 0u, 0u, 0u, &rsp, NULL, 0u);
+        }
+        usleep(5000);
+        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (27.0 MS/s, %d-ant, gain=%d dB, nco=%d)\n",
+                freq_mhz, two_ant ? 2 : 1, gain_db, use_nco);
+        return 0;
+    }
+
     int nf_i = (int)llround((double)freq_mhz - 5470.5) + 0x08ec;
     if (nf_i < 0x08ec || nf_i > 0x0adf) {
         fprintf(stderr, "s2_radio: freq %d MHz out of Band 4 range\n", freq_mhz);
@@ -277,7 +338,6 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
     const uint32_t fs_hz = band_narrow ? 17000000u : 27000000u;
     const uint32_t filt_flags = two_ant ? 7u : 3u; /* ChFIR bypass + HW DCOC [+ BW5_2ANT] */
 
-    struct s2_usb_rsp rsp;
     (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_NCO_WRITE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
     if (do_iqmc) {
         (void)s2_rpc(g_s2.fd, S2_USB_OP_SET_IQMC, 0u, 0x08000000u, 0x000401ffu, 0u, &rsp, NULL, 0u);
@@ -569,10 +629,14 @@ void s2_radio_close(void) {
     if (g_s2.fd < 0) return;
     s2_radio_stop();
     struct s2_usb_rsp rsp;
-    (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_NCO_WRITE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
-    (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_RESAMP_WRITE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
-    (void)s2_rpc(g_s2.fd, S2_USB_OP_SET_RX_FILTER, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
-    (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_MODE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
+    if (g_s2.amt_lite) {
+        (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_STOP, 0u, 0u, 0u, &rsp, NULL, 0u);
+    } else {
+        (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_NCO_WRITE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
+        (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_RESAMP_WRITE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
+        (void)s2_rpc(g_s2.fd, S2_USB_OP_SET_RX_FILTER, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
+        (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_MODE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
+    }
     (void)s2_rpc(g_s2.fd, S2_USB_OP_DSP_HALT, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
     (void)ioctl(g_s2.fd, USBDEVFS_RELEASEINTERFACE, &g_s2.iface);
     close(g_s2.fd);

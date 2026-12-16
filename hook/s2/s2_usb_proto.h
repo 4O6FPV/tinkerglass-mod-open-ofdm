@@ -39,6 +39,8 @@
 #define S2_USB_OP_AUTO_IQMC          23u /* local SHARERAM Gram-Schmidt IQMC cal for ANT2+ANT3 -> programs 0x731948f0 */
 #define S2_USB_OP_DEMOD_STREAM       24u /* Phase C autonomous 2-ant MRC demod -> 480 B/sym packed cells (12.2 MB/s) */
 #define S2_USB_OP_DEMOD_BATCH        25u /* Phase C zero-VTX silicon loopback: feed 2-ant IQ -> demod -> 480 B/sym */
+#define S2_USB_OP_AMT_LITE           26u /* a0=AMT Lite command, a1..a3=args -> state, LO kHz, NCO, RC */
+#define S2_USB_OP_RFIC_DUMP          27u /* a0=port(0/1), a1=bank(0..15) -> extra_len=128 (regs 0x00..0x7f) */
 
 /* S2_USB_OP_FFT_STREAM a0 feature flags */
 #define S2_FFT_FLAG_CMUL             (1u << 8)  /* chain stock OP_CMUL_CONJ after FFT */

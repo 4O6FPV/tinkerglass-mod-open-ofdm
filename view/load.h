@@ -15,6 +15,8 @@ int radio_load(const char *hook, const volatile int *stop);
 /* Restarts the radio with standalone Sparrow2 Phase C firmware (ap_hdz.bin + cp_hdz.bin + stock l1c.img).
  * Exposes USB 3.0 SuperSpeed 1209:5332 with zero stock AP/CP/DSP code running. */
 int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *stop);
+/* WIP: Restarts the radio with standalone ap_hdz.bin + standalone l1c_hdz.bin (no stock l1c.img or cp.img). */
+int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop);
 /* Restarts the radio as the goggles do it themselves; wait: until it is back. */
 int radio_stock(int wait);
 #endif

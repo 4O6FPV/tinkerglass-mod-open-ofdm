@@ -17,6 +17,7 @@
 #include "s2/s2_uart.h"
 #include "s2/s2_rxdfe.h"
 #include "s2/s2_l1c_amt.h"
+#include "s2/s2_l1c_amt_lite.h"
 #include "s2/s2_dwc3.h"
 #include "s2/s2_usb_proto.h"
 #include "s2/s2_dsp_rpc.h"
@@ -50,7 +51,7 @@ static inline void midstream_ctl_init(struct midstream_agc *agc)
     agc->strobe_t0     = 0u;
     agc->strobe_cyc    = 0u;
     agc->updates       = 0u;
-    agc->shots0        = S2_REG32(S2_L1C_AMT_TRAMP_SHOTS);
+    agc->shots0        = s2_amt_lite_active() ? 0u : S2_REG32(S2_L1C_AMT_TRAMP_SHOTS);
     agc->pending_slip  = 0;
     agc->stop_req      = 0u;
     g_usb.ep1_out_done = 0u;
@@ -61,7 +62,8 @@ static inline void midstream_ctl_init(struct midstream_agc *agc)
 
 static inline void midstream_ctl_poll(struct midstream_agc *agc)
 {
-    if (agc->strobe_active && (uint32_t)(cm7_cycles() - agc->strobe_t0) >= agc->strobe_cyc) {
+    if (!s2_amt_lite_active() && agc->strobe_active &&
+        (uint32_t)(cm7_cycles() - agc->strobe_t0) >= agc->strobe_cyc) {
         s2_l1c_tramp_set_ctl(0xadu);
         agc->strobe_active = 0u;
     }
@@ -76,17 +78,22 @@ static inline void midstream_ctl_poll(struct midstream_agc *agc)
                 uint32_t ant_mask  = mc.a0 & 0xffu;
                 int16_t  gain_db   = (int16_t)(int32_t)mc.a1;
                 uint32_t strobe_ms = mc.a2; /* 0 = hardware one-shot 0x000100ac (recommended!), 1..50 = timed */
-                s2_l1c_set_ant_gain_db(ant_mask, gain_db);
-                if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR) {
-                    if (strobe_ms == 0u) {
-                        s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
-                        agc->strobe_active = 0u;
-                    } else {
-                        if (strobe_ms > 50u) strobe_ms = 50u;
-                        s2_l1c_tramp_set_ctl(0xacu);
-                        agc->strobe_active = 1u;
-                        agc->strobe_t0     = cm7_cycles();
-                        agc->strobe_cyc    = strobe_ms * 416000u;
+                if (s2_amt_lite_active()) {
+                    (void)s2_amt_lite_rpc_fast(S2_AMT_LITE_SET_GAIN, ant_mask,
+                                               (uint32_t)(int32_t)gain_db, (uint32_t)(int32_t)gain_db);
+                } else {
+                    s2_l1c_set_ant_gain_db(ant_mask, gain_db);
+                    if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR) {
+                        if (strobe_ms == 0u) {
+                            s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
+                            agc->strobe_active = 0u;
+                        } else {
+                            if (strobe_ms > 50u) strobe_ms = 50u;
+                            s2_l1c_tramp_set_ctl(0xacu);
+                            agc->strobe_active = 1u;
+                            agc->strobe_t0     = cm7_cycles();
+                            agc->strobe_cyc    = strobe_ms * 416000u;
+                        }
                     }
                 }
                 agc->updates++;
@@ -105,6 +112,10 @@ static inline void midstream_ctl_poll(struct midstream_agc *agc)
 
 static inline uint32_t midstream_ctl_finish(struct midstream_agc *agc)
 {
+    if (s2_amt_lite_active()) {
+        agc->strobe_active = 0u;
+        return agc->updates;
+    }
     if (agc->strobe_active || S2_REG32(S2_L1C_AMT_TRAMP_CTL) == S2_L1C_AMT_CTL_ONESHOT_AC) {
         s2_l1c_tramp_set_ctl(0xadu);
         agc->strobe_active = 0u;
@@ -712,6 +723,46 @@ static int cp_mbox_call(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2, uint
     return 0;
 }
 
+static void amt_lite_mbox_call(const struct s2_usb_cmd *cmd, struct s2_usb_rsp *rsp)
+{
+    volatile struct s2_amt_lite_mailbox *mb =
+        (volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+    rsp->v3 = UINT32_MAX;
+    if (mb->magic != S2_AMT_LITE_MAGIC || mb->version != S2_AMT_LITE_VERSION ||
+        mb->state == S2_AMT_LITE_FAULT) {
+        rsp->status = S2_AMT_LITE_UNAVAILABLE;
+        return;
+    }
+    uint32_t seq = mb->req_seq;
+    if (seq != mb->rsp_seq) {
+        rsp->status = S2_AMT_LITE_BUSY;
+        return;
+    }
+    seq++;
+    if (seq == 0u) seq = 1u;
+    mb->req_op = cmd->a0;
+    mb->req_args[0] = cmd->a1;
+    mb->req_args[1] = cmd->a2;
+    mb->req_args[2] = cmd->a3;
+    cm7_dmb();
+    mb->req_seq = seq;
+    cm7_dsb();
+
+    uint32_t spins = 30000000u;
+    while (mb->rsp_seq != seq && mb->state != S2_AMT_LITE_FAULT && --spins) {
+        (void)s2_dwc3_poll(&g_usb);
+    }
+    if (mb->rsp_seq != seq) {
+        rsp->status = mb->state == S2_AMT_LITE_FAULT ? S2_AMT_LITE_UNAVAILABLE : S2_AMT_LITE_TIMEOUT;
+        return;
+    }
+    cm7_dmb();
+    rsp->status = mb->rsp_status;
+    rsp->v0 = mb->state;
+    rsp->v1 = mb->tune.lo_khz;
+    rsp->v2 = mb->tune.nco_step;
+    rsp->v3 = mb->calibration_valid ? mb->rc_code : UINT32_MAX;
+}
 
 /* Synchronous zero-copy bulk IN transfer on EP1 IN (0x81) from AXI address `addr`. */
 static int usb_send_sync(uint32_t axi_addr, uint32_t len)
@@ -860,10 +911,21 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         send_rsp(&rsp);
         break;
 
+    case S2_USB_OP_AMT_LITE:
+        amt_lite_mbox_call(c, &rsp);
+        send_rsp(&rsp);
+        break;
 
     case S2_USB_OP_SET_GAIN:
-        (void)cp_mbox_call(S2_CP_CMD_SET_GAIN, c->a0, c->a1, 0u, 0u,
-                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        if (s2_amt_lite_active()) {
+            int rc = s2_amt_lite_rpc_fast(S2_AMT_LITE_SET_GAIN, c->a0, c->a1, c->a1);
+            rsp.status = (rc == 0) ? 0u : 0xe0000142u;
+            rsp.v0     = c->a0;
+            rsp.v1     = c->a1;
+        } else {
+            (void)cp_mbox_call(S2_CP_CMD_SET_GAIN, c->a0, c->a1, 0u, 0u,
+                               &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        }
         send_rsp(&rsp);
         break;
 
@@ -874,8 +936,30 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         if (nbytes < 0x10000u) nbytes = 0x10000u;
         if (nbytes > 0x100000u) nbytes = 0x100000u;
 
-        (void)cp_mbox_call(S2_CP_CMD_RXDFE_CAP, ant_mask, tap, nbytes, c->a3,
-                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        if (s2_amt_lite_active()) {
+            s2_rxdfe_arm_ring(S2_IQ_RING_SAFE_BASE, nbytes, ant_mask, tap);
+            uint32_t t0 = cm7_cycles();
+            uint32_t wr0 = 0u, wr_last = 0u;
+            uint32_t wraps = 0u;
+            while ((uint32_t)(cm7_cycles() - t0) < 250u * 416000u) {
+                (void)s2_dwc3_poll(&g_usb);
+                uint32_t cur = s2_rxdfe_write_ptr();
+                if (cur >= S2_IQ_RING_SAFE_BASE && cur < S2_IQ_RING_SAFE_BASE + nbytes) {
+                    if (wr0 == 0u) wr0 = cur;
+                    else if (cur < wr_last) { wraps++; if (wraps >= 1u) break; }
+                    wr_last = cur;
+                }
+            }
+            s2_rxdfe_stop();
+            rsp.status = (wraps >= 1u) ? 0u : 0xe0000008u;
+            rsp.v0 = wr0;
+            rsp.v1 = wr_last;
+            rsp.v2 = nbytes;
+            rsp.v3 = wraps;
+        } else {
+            (void)cp_mbox_call(S2_CP_CMD_RXDFE_CAP, ant_mask, tap, nbytes, c->a3,
+                               &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        }
         if (rsp.status == 0u) {
             rsp.extra_len = nbytes;
             send_rsp(&rsp);
@@ -1242,7 +1326,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
 
         /* Collision-free 3-stage ZERO-AP-COPY hardware pipeline layout:
          *   RXDFE IQ ring:  0x73280000..0x73300000 (512 KiB = 65,536 complex samples, circular cursor)
-         *   FFT TX buffers: 0x73300000..0x73340000 (256 KiB = 2 x 128 KiB ping-pong, below bootstrap @ 0x73340000)
+         *   FFT TX buffers: 0x73300000..0x73340000 (256 KiB = 2 x 128 KiB ping-pong, below sec 44 @ 0x73340000)
          *   DSP DMEM:       IN=0x30000 (32K), SCR=0x38000 (4K), EQW=0x3c000 (4K), RAW=0x40000 (72K), OUT=0x54000 (32K) */
         const uint32_t rx_ring_base = S2_IQ_RING_SAFE_BASE;  /* 0x73280000 */
         const uint32_t rx_ring_len  = 0x00080000u;           /* 512 KiB = 65,536 samples */
@@ -1535,6 +1619,18 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
 
     case S2_USB_OP_RXDFE_NCO_WRITE: {
         uint32_t nco_step = c->a0;
+        if (s2_amt_lite_active()) {
+            int rc = s2_amt_lite_rpc_fast(S2_AMT_LITE_SET_NCO, nco_step, 0u, 0u);
+            const volatile struct s2_amt_lite_mailbox *mb =
+                (const volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+            rsp.status = (rc == 0) ? 0u : 0xe0000141u;
+            rsp.v0 = nco_step;
+            rsp.v1 = mb->tune.nco_step;
+            rsp.v2 = mb->state;
+            rsp.v3 = mb->heartbeat;
+            send_rsp(&rsp);
+            break;
+        }
         /* Lock-free atomic SHARERAM NCO step @ 0x730689bc (installed by LK before L1C boots!) */
         if (!s2_auto_nco_sig_ok()) {
             rsp.status = 0xe0000141u;
@@ -1561,7 +1657,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         if (w4 == 0u) w4 = 0x01ffu;
         if (w6 == 0u) w6 = 0x0800u;
         if (w0 == 0u) w0 = 4u;
-        /* Program L1C's RX IQMC table @ 0x731948f0 (3 bands x 4 ants) read by stock L1C firmware @ 0x71034a34.
+        /* Program L1C's RX IQMC table @ 0x731948f0 (3 bands x 4 ants) read by stock L1C @ 0x71034a34.
          * a3 == 0 programs all 4 antennas; nonzero a3 is a bitmask (e.g. 0x04=ANT2, 0x08=ANT3). */
         uint32_t iqmc_ant_mask = (c->a3 & 0x0fu) ? (c->a3 & 0x0fu) : 0x0fu;
         for (uint32_t band = 0u; band < 3u; band++) {
@@ -1936,11 +2032,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 if (!s2_agc_ch_tick(&fe.agc_a2, rms_c, pk_c)) break;
                 fe.agc_a3.gain_db  = fe.agc_a2.gain_db;
                 fe.agc_a3.lna_high = fe.agc_a2.lna_high;
-                s2_l1c_set_ant_gain_db(fe.ant_mask, (int16_t)fe.agc_a2.gain_db);
-                if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR &&
-                    S2_REG32(S2_L1C_AMT_TRAMP_CTL) == 0xadu) {
-                    s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
-                }
+                s2_auto_apply_gain(fe.ant_mask, fe.agc_a2.gain_db);
                 fe.agc_updates++;
                 uint32_t t_set = cm7_cycles();
                 while ((uint32_t)(cm7_cycles() - t_set) < 12u * 416000u) {
@@ -2341,6 +2433,51 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         g_demod_avg_proc_us = (sent_chunks > 0u) ? (sum_proc_us / sent_chunks) : 0u;
         g_demod_avg_ap_us   = (sent_chunks > 0u) ? (sum_ap_us / sent_chunks) : 0u;
         g_demod_avg_dsp_us  = (sent_chunks > 0u) ? (sum_dsp_us / sent_chunks) : 0u;
+        break;
+    }
+
+    case S2_USB_OP_RFIC_DUMP: {
+        uint32_t port = c->a0 & 1u;
+        uint32_t bank = c->a1 & 0x0fu;
+        uint32_t addr = 0x52008800u + port * 0x800u;
+        uint32_t comp = 0x52100000u + port * 0x1000u;
+        uint32_t ctrl = (comp >> 8) << 1;
+        volatile uint8_t *out = (volatile uint8_t *)(uintptr_t)S2_SDK_SCRATCH_SRAM;
+        S2_REG32(comp + 0xf0u) = 1u;
+        /* Select requested bank via reg 0x7c */
+        S2_REG32(addr + 0x10u) = 0x00000780u;
+        S2_REG32(addr + 0x14u) = 0x7c00u | bank;
+        S2_REG32(addr + 0x1cu) = ctrl | 1u;
+        for (uint32_t t = 0u; t < 4096u && !(S2_REG32(addr + 0x44u) & 2u); t++) cm7_nop();
+        S2_REG32(addr + 0x50u) = 2u;
+        uint32_t errs = 0u;
+        for (uint32_t r = 0u; r < 128u; r++) {
+            S2_REG32(addr + 0x10u) = 0x00c00781u;
+            S2_REG32(addr + 0x14u) = 0x8000u | (r << 8);
+            S2_REG32(addr + 0x1cu) = ctrl | 1u;
+            uint32_t ok = 0u;
+            for (uint32_t t = 0u; t < 4096u; t++) {
+                if (S2_REG32(addr + 0x44u) & 4u) { ok = 1u; break; }
+                cm7_nop();
+            }
+            out[r] = ok ? S2_REG8(addr + 0x18u) : 0xeeu;
+            if (!ok) errs++;
+            S2_REG32(addr + 0x50u) = 4u;
+        }
+        /* Restore bank 0 */
+        S2_REG32(addr + 0x10u) = 0x00000780u;
+        S2_REG32(addr + 0x14u) = 0x7c00u;
+        S2_REG32(addr + 0x1cu) = ctrl | 1u;
+        for (uint32_t t = 0u; t < 4096u && !(S2_REG32(addr + 0x44u) & 2u); t++) cm7_nop();
+        S2_REG32(addr + 0x50u) = 2u;
+        cm7_dsb();
+        rsp.status    = errs ? 0xe0000008u : 0u;
+        rsp.extra_len = 128u;
+        rsp.v0        = port;
+        rsp.v1        = bank;
+        rsp.v2        = errs;
+        send_rsp(&rsp);
+        (void)usb_send_sync(S2_SDK_SCRATCH_SRAM, 128u);
         break;
     }
 

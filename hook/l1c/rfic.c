@@ -1,0 +1,532 @@
+/* SPDX-License-Identifier: MIT */
+/* The RFIC RC path comes from stock L1C 0x7301cffa and 0x73023cb4.
+ * Cold AFE 247 MHz PLL & RX ADC bring-up comes from stock L1C 0x730364e8
+ * and stock L1C tables 0x4825c / 0x48424 (strictly RX-only; TX DAC 0x9400..97ff omitted). */
+#include "../s2/s2_cm7.h"
+#include "rfic.h"
+
+#define AFE_BASE 0x48058000u
+#define AFE_PLL_EN_REGISTER 0x48058100u
+#define AFE_LOCK_REGISTER 0x48058180u
+#define PMU_AFE_HANDSHAKE 0x40004028u
+#define RFIC_SPI_BASE 0x52008800u
+#define RFIC_SPI_STRIDE 0x800u
+#define RFIC_SPI_COMPANION 0x52100000u
+#define RFIC_SPI_COMPANION_STRIDE 0x1000u
+#define SPI_WRITE_DONE (1u << 1)
+#define SPI_READ_DONE (1u << 2)
+#define SPI_POLL_LIMIT 4096u
+#define RC_POLL_LIMIT 100u
+#define RC_DONE (1u << 5)
+
+struct reg16_pair {
+    uint16_t off;
+    uint16_t val;
+};
+
+static void delay_us(uint32_t us)
+{
+    for (volatile uint32_t i = 0u; i < us * 100u; i++) cm7_nop();
+}
+
+/* RF GPIO controller at 0x5200c810 (stock L1C 0x11108 / 0x11b3c / 0x11b64). */
+static uint32_t rf_gpio_map(uint32_t pin)
+{
+    if (pin >= 24u) pin += 40u;
+    if (pin >= 72u && pin <= 80u) pin = 152u - pin;
+    return pin;
+}
+
+static void rf_gpio_set(uint32_t pin, int high)
+{
+    uint32_t m = rf_gpio_map(pin);
+    volatile uint32_t *reg = (volatile uint32_t *)(uintptr_t)(0x5200c810u + (m >> 3) * 4u);
+    uint32_t bit = 1u << (m & 7u);
+    if (high) *reg |= bit;
+    else      *reg &= ~bit;
+}
+
+/* Cold-boot RFIC power rails and hardware reset pulse (stock L1C 0x7303763c / 0x7301a1ac). */
+static void rfic_hw_power_reset(void)
+{
+    S2_REG32(0x520000f8u) = 0u;
+    S2_REG32(0x5200cc18u) = 0u;
+    S2_REG32(0x5200cc38u) = 0u;
+    /* Enable RF GPIO output drivers (stock L1C 0x71011da4: reset default 0xffffffff holds pads off/hw-muxed) */
+    S2_REG32(0x5200c868u) = 0u;
+    S2_REG32(0x5200c86cu) = 0u;
+    S2_REG32(0x5200c870u) = 0u;
+    rf_gpio_set(32u, 1);
+    rf_gpio_set(36u, 1);
+    delay_us(5000u);
+    rf_gpio_set(22u, 0);
+    rf_gpio_set(23u, 0);
+    for (uint32_t p = 37u; p <= 40u; p++) rf_gpio_set(p, 0);
+    delay_us(5000u);
+    rf_gpio_set(37u, 1);
+    rf_gpio_set(38u, 1);
+    delay_us(5000u);
+    /* Match live stock active RF GPIO state: 0x5200c82c=0xf0, c834=0x0c, c838=0x00 */
+    rf_gpio_set(32u, 0);
+    rf_gpio_set(36u, 0);
+    S2_REG32(0x5200c82cu) = 0x000000f0u;
+    cm7_dsb();
+}
+
+int s2_amt_lite_init_afe(void)
+{
+    static const struct reg16_pair pre_pll[] = {
+        { 0x0104u, 0x0001u }, { 0x0108u, 0x0001u }, { 0x0124u, 0x0000u },
+        { 0x0120u, 0x0025u }, /* 247 MHz ADC clock */
+        { 0x0128u, 0x0002u }, { 0x0130u, 0x0000u }, { 0x0134u, 0x0007u },
+        { 0x010cu, 0x0000u }, { 0x0110u, 0x0001u }, { 0x0114u, 0x0000u },
+        { 0x0160u, 0x0000u }, { 0x0164u, 0x0000u },
+    };
+    static const struct reg16_pair rx_adc_pre[] = {
+        { 0x0014u, 0x0080u }, { 0x0018u, 0x0080u }, { 0x001cu, 0x0003u },
+        { 0x0020u, 0x0000u }, { 0x0024u, 0x0006u }, { 0x0028u, 0x0004u },
+        { 0x002cu, 0x0000u }, { 0x0030u, 0x0000u }, { 0x0034u, 0x0001u },
+        { 0x0038u, 0x0000u }, { 0x003cu, 0x0000u }, { 0x0040u, 0x0001u },
+        { 0x0044u, 0x0000u }, { 0x0048u, 0x0000u }, { 0x004cu, 0x0000u },
+        { 0x0054u, 0x0001u }, { 0x0058u, 0x0000u }, { 0x005cu, 0x0001u },
+        { 0x0060u, 0x0000u }, { 0x0080u, 0x0000u }, { 0x0084u, 0x0001u },
+    };
+    static const struct reg16_pair rx_adc_en[] = {
+        { 0x0050u, 0x0000u }, { 0x0008u, 0x0001u }, { 0x000cu, 0x0001u },
+        { 0x0004u, 0x0001u }, { 0x0010u, 0x0000u }, { 0x0000u, 0x0001u },
+    };
+
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) != 0u) return 1;
+
+    for (size_t i = 0u; i < sizeof(pre_pll) / sizeof(pre_pll[0]); i++) {
+        S2_REG32(AFE_BASE + pre_pll[i].off) = pre_pll[i].val;
+    }
+    delay_us(10u);
+    S2_REG32(AFE_PLL_EN_REGISTER) = 1u;
+
+    int locked = 0;
+    for (unsigned t = 0u; t < 200u; t++) {
+        if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) != 0u) {
+            locked = 1;
+            break;
+        }
+        delay_us(5u);
+    }
+    if (!locked) return 0;
+
+    /* Global AFE bias/clock gates + 4x RX ADC blocks (0x48059000..0x480593ff). */
+    S2_REG32(AFE_BASE + 0x0204u) = 0x0008u;
+    S2_REG32(AFE_BASE + 0x0200u) = 0x0001u;
+    delay_us(100u);
+
+    for (size_t i = 0u; i < sizeof(rx_adc_pre) / sizeof(rx_adc_pre[0]); i++) {
+        for (uint32_t ch = 0u; ch < 4u; ch++) {
+            S2_REG32(AFE_BASE + 0x1000u + ch * 0x100u + rx_adc_pre[i].off) = rx_adc_pre[i].val;
+        }
+    }
+    for (uint32_t ch = 0u; ch < 4u; ch++) {
+        S2_REG32(AFE_BASE + 0x0080u + ch * 4u) = 1u;
+    }
+    for (size_t i = 0u; i < sizeof(rx_adc_en) / sizeof(rx_adc_en[0]); i++) {
+        for (uint32_t ch = 0u; ch < 4u; ch++) {
+            S2_REG32(AFE_BASE + 0x1000u + ch * 0x100u + rx_adc_en[i].off) = rx_adc_en[i].val;
+        }
+    }
+
+    /* PMU AFE domain acknowledge (stock L1C 0x73036596). */
+    S2_REG32(PMU_AFE_HANDSHAKE) |= 0x01000000u;
+    for (unsigned t = 0u; t < 10000u; t++) {
+        if ((int32_t)S2_REG32(PMU_AFE_HANDSHAKE) < 0) break;
+        delay_us(1u);
+    }
+
+    /* PMU modem / DSP / RXDFE PLL & clock mux bring-up (stock L1C 0x7301888e..0x730188a4). */
+    S2_REG32(0x40004008u) = 0x00736867u; /* unlock PMU */
+    S2_REG32(0x40004114u) = 0x0f000100u;
+    delay_us(10u);
+    S2_REG32(0x400040fcu) = 0x00300020u;
+    S2_REG32(0x400040fcu) = 0x00c00080u;
+    S2_REG32(0x40004020u) |= 0x01000000u; /* enable modem/DSP PLL */
+    S2_REG32(0x40004008u) = 0u;
+    for (unsigned t = 0u; t < 100000u; t++) {
+        if ((int32_t)S2_REG32(0x40004020u) < 0) break; /* bit 31 = PLL locked */
+        delay_us(1u);
+    }
+    S2_REG32(0x40004008u) = 0x00736867u;
+    S2_REG32(0x40004114u) = 0xf0001000u;
+    S2_REG32(0x40004020u) = (S2_REG32(0x40004020u) & ~0x0fffu) | 63u;
+    /* Match live stock PMU RXDFE/modem clock dividers (0x4114=0x1122, 0x4118=0x0000). */
+    S2_REG32(0x400040fcu) = 0x30000000u;
+    S2_REG32(0x40004118u) = 0x0f000000u;
+    S2_REG32(0x40004118u) = 0x00ff0000u;
+    S2_REG32(0x40004008u) = 0u;
+
+    /* Enable RXDFE clocks (stock L1C 0x30ac4 / 0x30b40). */
+    S2_REG32(0x50013160u) = 0x00f00000u;
+    if ((S2_REG32(0x50013014u) & 0x40u) == 0u) {
+        S2_REG32(0x5001300cu) = 0x40u;
+    }
+
+    rfic_hw_power_reset();
+    cm7_dsb();
+    return 1;
+}
+
+struct spi_port {
+    uint32_t addr;
+    uint32_t control;
+};
+
+#define SPI_CFG_WRITE 0x00000780u
+#define SPI_CFG_READ  0x00c00781u
+
+static struct spi_port init_port(uint32_t port)
+{
+    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * port;
+    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * port;
+    struct spi_port spi = { addr, (companion >> 8) << 1 };
+
+    S2_REG32(addr + 0x10u) = SPI_CFG_WRITE;
+    S2_REG32(addr + 0x1cu) = spi.control;
+    S2_REG32(addr + 0x20u) = 0x00040002u;
+    S2_REG32(addr + 0x24u) = 0x00100008u;
+    S2_REG32(addr + 0x28u) = 0x00400020u;
+    S2_REG32(addr + 0x2cu) = 0x01000080u;
+    S2_REG32(addr + 0x30u) = 0x00100010u;
+    S2_REG32(addr + 0x34u) = 0x00020002u;
+    S2_REG32(addr + 0x38u) = 0x00080008u;
+    S2_REG32(addr + 0x3cu) = 0x00400020u;
+    S2_REG32(companion + 0xf0u) = 1u;
+    return spi;
+}
+
+__attribute__((noinline))
+static int spi_wait(const struct spi_port *spi, uint32_t bit)
+{
+    S2_REG32(spi->addr + 0x1cu) = spi->control | 1u;
+    for (unsigned i = 0u; i < SPI_POLL_LIMIT; i++) {
+        if (S2_REG32(spi->addr + 0x44u) & bit) return 1;
+        cm7_nop();
+    }
+    return 0;
+}
+
+static int spi_write(const struct spi_port *spi, uint8_t reg, uint8_t value)
+{
+    S2_REG32(spi->addr + 0x10u) = SPI_CFG_WRITE;
+    S2_REG32(spi->addr + 0x14u) = ((uint32_t)reg << 8) | value;
+    if (!spi_wait(spi, SPI_WRITE_DONE)) return 0;
+    S2_REG32(spi->addr + 0x50u) = SPI_WRITE_DONE;
+    return 1;
+}
+
+static int spi_read(const struct spi_port *spi, uint8_t reg, uint8_t *value)
+{
+    S2_REG32(spi->addr + 0x10u) = SPI_CFG_READ;
+    S2_REG32(spi->addr + 0x14u) = 0x8000u | ((uint32_t)reg << 8);
+    if (!spi_wait(spi, SPI_READ_DONE)) {
+        S2_REG32(spi->addr + 0x10u) = SPI_CFG_WRITE;
+        return 0;
+    }
+    *value = S2_REG8(spi->addr + 0x18u);
+    S2_REG32(spi->addr + 0x50u) = SPI_READ_DONE;
+    S2_REG32(spi->addr + 0x10u) = SPI_CFG_WRITE;
+    return 1;
+}
+
+/* Cold-boot RFIC soft-reset, bias/LDO wake, and full RX-only analog init
+ * (stock L1C 0x2b50..0x2e94, stock L1C 0x0f68c/0x46a70, stock L1C 0x22b0/0x21fa/0x52ce). */
+static int rfic_cold_init(const struct spi_port *spi)
+{
+    if (!spi_write(spi, 0x7du, 0x01u)) return 0; /* soft reset */
+    delay_us(10u);
+
+    /* Bias / LDO wake (0x2aae) */
+    static const uint16_t wake_seq[] = {
+        0x7c01u, 0x4260u, 0x783cu, 0x7c04u, 0x4360u,
+        0x7c00u, 0x1c08u, 0x7800u,
+    };
+    for (size_t i = 0u; i < sizeof(wake_seq) / sizeof(wake_seq[0]); i++) {
+        if (!spi_write(spi, (uint8_t)(wake_seq[i] >> 8), (uint8_t)(wake_seq[i] & 0xffu))) return 0;
+    }
+    delay_us(1000u);
+
+    uint8_t reg5c = 0u;
+    if (!spi_write(spi, 0x7cu, 0x01u) || !spi_read(spi, 0x5cu, &reg5c)) return 0;
+    if (!spi_write(spi, 0x7cu, 0x00u) || !spi_write(spi, 0x00u, 0x01u)) return 0;
+    if (!spi_write(spi, 0x7cu, 0x01u) || !spi_write(spi, 0x5cu, (uint8_t)(reg5c | 0x10u)) ||
+        !spi_write(spi, 0x43u, 0x59u)) return 0;
+    delay_us(100u);
+
+    /* RX-only analog power-up (TX bank 2/3 completely omitted) */
+    static const uint16_t init_seq[] = {
+        /* 0x29bc: ref / charge-pump / LDO trims + stock B1 0x41=0x30, 0x4d=0x45 */
+        0x7c01u, 0x4130u, 0x4d45u, 0x4269u, 0x5d29u, 0x5eb9u, 0x4681u, 0x4a0fu, 0x4912u, 0x4800u,
+        0x783cu, 0x7c04u, 0x4369u, 0x7800u, 0x7c00u,
+        /* 0x297a: clear PLL enable */
+        0x0100u, 0x0000u, 0x7c01u, 0x5400u, 0x7c00u,
+        /* 0x2c88..0x2d74: bank 0x0f LDOs & RX front-end banks 4..7 enable */
+        0x7c0fu, 0x40ffu, 0x41ffu, 0x42ffu, 0x43ffu, 0x4480u, 0x4500u,
+        0x48ffu, 0x49ffu, 0x4affu, 0x4bffu,
+        0x7c07u, 0x4004u, 0x7c04u, 0x4004u, 0x7c05u, 0x4004u, 0x7c06u, 0x4004u,
+        0x7c00u,
+        /* stock L1C 0x0f68c + table 0x46a70: all 4 RX channels TIA/LNA/ADC-driver bias */
+        0x783cu, 0x7c04u, 0x44ffu, 0x4553u, 0x4a16u,
+        0x4002u, 0x4604u, 0x3805u, 0x3904u, 0x3a0cu,
+        0x3b10u, 0x3c08u, 0x3d08u, 0x3e08u, 0x3f08u,
+        0x7824u, 0x7c04u, 0x44fbu,
+        0x7c00u, 0x7800u,
+        /* 0x2d7e..0x2e94: RX baseband / TIA / filter bias defaults */
+        0x7818u, 0x7c05u, 0x4230u, 0x4369u, 0x488bu, 0x44ffu,
+        0x4e08u, 0x4f08u, 0x5108u, 0x5008u, 0x7800u,
+        0x7824u, 0x7c07u, 0x48dfu, 0x4204u, 0x4369u, 0x44fbu,
+        0x4e08u, 0x4f08u, 0x5108u, 0x5008u, 0x7800u, 0x7c00u,
+        /* stock L1C 0x22b0 + 0x21fa + 0x52ce: RX channel bank 0 enable & mode registers */
+        0x340bu, 0x3580u, 0x3203u, 0x3172u, 0x7c07u, 0x455fu, 0x7c00u,
+        0x1c0bu, 0x1d80u, 0x1a03u, 0x1972u, 0x7c04u, 0x455fu, 0x7c00u,
+        0x240bu, 0x2580u, 0x2203u, 0x2172u, 0x7c05u, 0x455fu, 0x7c00u,
+        0x2c0bu, 0x2d80u, 0x2a03u, 0x2972u, 0x7c06u, 0x455fu, 0x7c00u,
+        0x4270u, 0x460fu, 0x410bu,
+        0x0a70u, 0x0e0fu, 0x090bu,
+        0x1270u, 0x160fu, 0x110bu,
+        0x3a70u, 0x3e0fu, 0x390bu,
+    };
+    for (size_t i = 0u; i < sizeof(init_seq) / sizeof(init_seq[0]); i++) {
+        if (!spi_write(spi, (uint8_t)(init_seq[i] >> 8), (uint8_t)(init_seq[i] & 0xffu))) return 0;
+        if (i == 12u) delay_us(100u);
+    }
+    delay_us(100u);
+    return 1;
+}
+
+enum s2_amt_lite_status s2_amt_lite_measure_rc(uint32_t port, uint32_t *rc_code)
+{
+    /* The two-port RC path needs an already clocked RFIC control block. */
+    if (port >= 2u) return S2_AMT_LITE_BAD_ARGUMENT;
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
+
+    struct spi_port spi = init_port(port);
+    int began = rfic_cold_init(&spi) &&
+                spi_write(&spi, 0x7cu, 1u) && spi_write(&spi, 0x41u, 0x30u) &&
+                spi_write(&spi, 0x4du, 0x4du) && spi_write(&spi, 0x7cu, 0u) &&
+                spi_write(&spi, 0x00u, 0xc0u);
+    uint8_t result = 0u;
+    if (began) {
+        for (unsigned tries = 0u; tries < RC_POLL_LIMIT; tries++) {
+            /* Stock waits 2080 iterations before reading the RC status. */
+            for (volatile unsigned i = 0u; i < 2080u; i++) cm7_nop();
+            if (!spi_read(&spi, 0x02u, &result) || (result & RC_DONE) != 0u) break;
+        }
+    }
+
+    int restored = spi_write(&spi, 0x00u, 0u) && spi_write(&spi, 0x7cu, 1u) &&
+                   spi_write(&spi, 0x4du, 0x45u) && spi_write(&spi, 0x7cu, 0u);
+    if (!began || !restored || (result & RC_DONE) == 0u) return S2_AMT_LITE_TIMEOUT;
+
+    *rc_code = result & 31u;
+    return S2_AMT_LITE_OK;
+}
+
+static uint8_t gain_db_to_rfic_idx(int32_t gain_db)
+{
+    /* Live-verified Band 4 RFIC1 gain register table (0x73002e34..0x73002ee0, 44 monotonic steps
+     * across -15..+45 dB: bits[7:5] select 5 LNA/RF gain stages 0x00..0x80, bits[4:0] attenuation).
+     * LNA low->high transition (0x06 -> 0x28) occurs at idx 16->17 (+8 -> +9 dB), matching s2_auto_fe.h. */
+    static const uint8_t k_band4_gain[44] = {
+        0x16u, 0x15u, 0x14u, 0x13u, 0x12u, 0x11u, 0x10u, 0x0fu,
+        0x0eu, 0x0du, 0x0cu, 0x0bu, 0x0au, 0x09u, 0x08u, 0x07u, 0x06u,
+        0x28u, 0x27u, 0x26u,
+        0x48u, 0x47u, 0x46u, 0x45u, 0x44u, 0x43u,
+        0x6bu, 0x6au, 0x69u, 0x68u, 0x67u, 0x66u,
+        0x8bu, 0x8au, 0x89u, 0x88u, 0x87u, 0x86u,
+        0x85u, 0x84u, 0x83u, 0x82u, 0x81u, 0x80u,
+    };
+    if (gain_db < -41) gain_db = -41;
+    if (gain_db >  45) gain_db =  45;
+    /* Live-verified 2.0 dB/step Band 4 table (0x7300507c = 0x14 = 2.0 dB):
+     * +45 dB -> idx 0 (0x16), +35 dB -> idx 5 (0x11, exact match to stock 0x5200e904), -41 dB -> idx 43 (0x80). */
+    uint32_t idx = (uint32_t)(45 - gain_db) / 2u;
+    if (idx > 43u) idx = 43u;
+    return k_band4_gain[idx];
+}
+
+static void rx_adc_enable_lane(uint32_t lane, int enable)
+{
+    uint32_t base = AFE_BASE + 0x1000u + lane * 0x100u;
+    if (enable) {
+        /* Exact live stock Band 4 RX ADC sequence (0x5200e848..0x5200e8c4) */
+        S2_REG32(base + 0x20u) = 3u;
+        S2_REG32(base + 0x54u) = 1u;
+        S2_REG32(base + 0x5cu) = 0u;
+        S2_REG32(base + 0x50u) = 1u;
+        S2_REG32(base + 0x08u) = 1u;
+        S2_REG32(base + 0x0cu) = 1u;
+        S2_REG32(base + 0x04u) = 1u;
+        S2_REG32(base + 0x00u) = 1u;
+    } else {
+        /* Exact live stock RX ADC disable sequence (0x5200e9a0..0x5200e9fc) */
+        S2_REG32(base + 0x00u) = 0u;
+        S2_REG32(base + 0x04u) = 0u;
+        S2_REG32(base + 0x50u) = 0u;
+        S2_REG32(base + 0x08u) = 0u;
+        S2_REG32(base + 0x0cu) = 0u;
+        S2_REG32(base + 0x54u) = 0u;
+    }
+    cm7_dsb();
+}
+
+static int g_rfic1_awake = 0;
+
+/* Band 4 (5.8 GHz) RFIC1 (port 1 = ANT2/ANT3) RX-only tune & enable sequence.
+ * Verified against live timed SPI buffer capture (0x5200e800..0x5200e930) on Goggles 3. */
+enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_tune *tune,
+                                             uint32_t *rf_reg_check)
+{
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) {
+        if (!s2_amt_lite_init_afe()) return S2_AMT_LITE_CLOCK_UNLOCKED;
+    }
+
+    struct spi_port spi = init_port(1u); /* Port 1 (0x52009000) drives Band 4 ANT2 + ANT3 */
+    if (!g_rfic1_awake) {
+        if (!rfic_cold_init(&spi)) return S2_AMT_LITE_TIMEOUT;
+        g_rfic1_awake = 1;
+    }
+
+    /* 1. Band 4 PLL, VCO & LO distribution enable (stock L1C 0x7301a918: bank 1 0x47=0x1f, 0x54=0x1f;
+     *    live 0x5200e804..0x5200e83c). Without 0x47/0x54=0x1f, rfic_cold_init leaves 0x54=0x00! */
+    static const uint16_t pll_pre[] = {
+        0x7c01u, 0x471fu, 0x541fu, 0x4682u, 0x583cu, 0x4005u, 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
+        0x7c00u, 0x0000u,
+    };
+    for (size_t i = 0u; i < sizeof(pll_pre) / sizeof(pll_pre[0]); i++) {
+        if (!spi_write(&spi, (uint8_t)(pll_pre[i] >> 8), (uint8_t)(pll_pre[i] & 0xffu))) {
+            return S2_AMT_LITE_TIMEOUT;
+        }
+    }
+    for (unsigned i = 0u; i < 4u; i++) {
+        uint32_t w = tune->pll_words[i];
+        if (!spi_write(&spi, (uint8_t)(w >> 8), (uint8_t)(w & 0xffu))) {
+            return S2_AMT_LITE_TIMEOUT;
+        }
+    }
+    if (!spi_write(&spi, 0x01u, 0xddu)) return S2_AMT_LITE_TIMEOUT;
+    delay_us(300u);
+    if (!spi_write(&spi, 0x00u, 0x1fu)) return S2_AMT_LITE_TIMEOUT;
+    delay_us(100u);
+
+    /* Read back PLL words + status byte from RFIC bank 0 for hardware verification */
+    uint8_t r02 = 0u, r07 = 0u, r06 = 0u, r05 = 0u;
+    (void)spi_read(&spi, 0x02u, &r02);
+    (void)spi_read(&spi, 0x07u, &r07);
+    (void)spi_read(&spi, 0x06u, &r06);
+    (void)spi_read(&spi, 0x05u, &r05);
+    if (rf_reg_check) {
+        *rf_reg_check = ((uint32_t)r02 << 24) | ((uint32_t)r07 << 16) |
+                        ((uint32_t)r06 << 8) | (uint32_t)r05;
+    }
+
+    /* 2. Enable Band 4 external 5.8 GHz FEM RX LNAs (bank 1 @ 0x5200c814, stock L1C 0x71011de8 /
+     *    table 0x2000010c: ANT2 RX=0x14, ANT3 RX=0xa0, both=0xb4; TX bits 0x08/0x40 strictly 0!),
+     *    Band 4 LNA rail/switch pins 18 & 20 (0x5200c818 bits 0x14, stock L1C 0x71012060 / 0x200028c8)
+     *    + antenna switch pin 16 (bit 0x01), and selected RX ADCs (ANT2=lane 2, ANT3=lane 3). */
+    uint32_t fem_rx_b1 = 0u;
+    if (tune->ant_mask & 0x04u) fem_rx_b1 |= 0x14u;
+    if (tune->ant_mask & 0x08u) fem_rx_b1 |= 0xa0u;
+    S2_REG32(0x5200c868u) = 0u;
+    S2_REG32(0x5200c86cu) = 0u;
+    S2_REG32(0x5200c870u) = 0u;
+    S2_REG32(0x5200c814u) = fem_rx_b1;
+    S2_REG32(0x5200c818u) = 0x00000015u;
+    S2_REG32(0x5200c82cu) = 0x000000f0u;
+    if (tune->ant_mask & 0x04u) rx_adc_enable_lane(2u, 1);
+    if (tune->ant_mask & 0x08u) rx_adc_enable_lane(3u, 1);
+
+    /* 3. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C 0x7301a63e + table 0x46cc4:
+     *    both Band 4 RX banks 5 (ANT2) & 6 (ANT3) use 0x41=0x04, 0x47=0x04 at 5.8-5.9 GHz) */
+    static const uint16_t rx_fe[] = {
+        0x7c07u, 0x4103u, 0x4764u,
+        0x7c04u, 0x4103u, 0x4764u,
+        0x7c05u, 0x4104u, 0x4704u,
+        0x7c06u, 0x4104u, 0x4704u,
+        0x7c00u,
+    };
+    for (size_t i = 0u; i < sizeof(rx_fe) / sizeof(rx_fe[0]); i++) {
+        if (!spi_write(&spi, (uint8_t)(rx_fe[i] >> 8), (uint8_t)(rx_fe[i] & 0xffu))) {
+            return S2_AMT_LITE_TIMEOUT;
+        }
+    }
+
+    /* 4. Apply initial RX gain & RX-ON latch strobes (live 0x5200e8f0..0x5200e918) */
+    uint8_t gidx = gain_db_to_rfic_idx(tune->gain_db);
+    if (tune->ant_mask & 0x04u) {
+        if (!spi_write(&spi, 0x25u, gidx) ||
+            !spi_write(&spi, 0x20u, 0x01u) ||
+            !spi_write(&spi, 0x21u, 0x7du) ||
+            !spi_write(&spi, 0x21u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
+    }
+    if (tune->ant_mask & 0x08u) {
+        if (!spi_write(&spi, 0x2du, gidx) ||
+            !spi_write(&spi, 0x28u, 0x01u) ||
+            !spi_write(&spi, 0x29u, 0x7du) ||
+            !spi_write(&spi, 0x29u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
+    }
+
+    /* 5. Program calibrated RX LPF (lpf_words[1..5], skipping timed header 0x0780) */
+    for (unsigned i = 1u; i < 6u; i++) {
+        uint32_t w = tune->lpf_words[i];
+        if (!spi_write(&spi, (uint8_t)(w >> 8), (uint8_t)(w & 0xffu))) {
+            return S2_AMT_LITE_TIMEOUT;
+        }
+    }
+
+    /* 6. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (live RX-only 0x5200e948..0x5200e974) */
+    static const uint16_t rx_lna_5g[] = {
+        0x7c09u, 0x4565u, 0x4101u,
+        0x7c02u, 0x4525u, 0x4101u,
+        0x7c03u, 0x4500u, 0x4100u,
+        0x7c08u, 0x4500u, 0x4100u,
+        0x7c00u,
+    };
+    for (size_t i = 0u; i < sizeof(rx_lna_5g) / sizeof(rx_lna_5g[0]); i++) {
+        if (!spi_write(&spi, (uint8_t)(rx_lna_5g[i] >> 8), (uint8_t)(rx_lna_5g[i] & 0xffu))) {
+            return S2_AMT_LITE_TIMEOUT;
+        }
+    }
+    return S2_AMT_LITE_OK;
+}
+
+enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_ant2_db,
+                                                int32_t gain_ant3_db)
+{
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
+    struct spi_port spi = init_port(1u);
+    if (!spi_write(&spi, 0x7cu, 0x00u)) return S2_AMT_LITE_TIMEOUT;
+    if (ant_mask & 0x04u) {
+        uint8_t g2 = gain_db_to_rfic_idx(gain_ant2_db);
+        if (!spi_write(&spi, 0x25u, g2) ||
+            !spi_write(&spi, 0x21u, 0x7du) ||
+            !spi_write(&spi, 0x21u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
+    }
+    if (ant_mask & 0x08u) {
+        uint8_t g3 = gain_db_to_rfic_idx(gain_ant3_db);
+        if (!spi_write(&spi, 0x2du, g3) ||
+            !spi_write(&spi, 0x29u, 0x7du) ||
+            !spi_write(&spi, 0x29u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
+    }
+    return S2_AMT_LITE_OK;
+}
+
+void s2_amt_lite_rf_stop(uint32_t ant_mask)
+{
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return;
+    struct spi_port spi = init_port(1u);
+    (void)spi_write(&spi, 0x7cu, 0x00u);
+    if (ant_mask & 0x04u) (void)spi_write(&spi, 0x20u, 0x00u);
+    if (ant_mask & 0x08u) (void)spi_write(&spi, 0x28u, 0x00u);
+    (void)spi_write(&spi, 0x00u, 0x00u);
+    if (ant_mask & 0x04u) rx_adc_enable_lane(2u, 0);
+    if (ant_mask & 0x08u) rx_adc_enable_lane(3u, 0);
+    S2_REG32(0x5200c814u) = 0u;
+    S2_REG32(0x5200c818u) &= ~0x00000014u;
+    cm7_dsb();
+}

@@ -1363,7 +1363,7 @@ out_screen:
 
 /* ---- Live receiver (Sparrow2 Phase C standalone demodulator: ap_hdz + cp_hdz + CEVA-XC DSP) ---- */
 static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int show_osd,
-                       const char *ap_path, const char *cp_path,
+                       const char *ap_path, const char *cp_path, const char *l1c_path,
                        const char *boot_path, const char *rpc_path) {
     hdz_band_t band = (band_sel == HDZ_BAND_NARROW) ? HDZ_BAND_NARROW : HDZ_BAND_WIDE;
     const char *run_dir = getenv("TG_RUN_DIR");
@@ -1405,8 +1405,15 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
 
     int loaded_here = 0;
     if (!s2_radio_present()) {
-        fprintf(stderr, "hdzero: loading standalone Sparrow2 Phase C firmware (%s, %s)\n", ap_path, cp_path);
-        if (radio_load_s2(ap_path, cp_path, &g_stop) < 0) {
+        int lrc;
+        if (l1c_path) {
+            fprintf(stderr, "hdzero: loading WIP standalone L1C AMT Lite firmware (%s, %s)\n", ap_path, l1c_path);
+            lrc = radio_load_s2_lite(ap_path, l1c_path, &g_stop);
+        } else {
+            fprintf(stderr, "hdzero: loading standalone Sparrow2 Phase C firmware (%s, %s)\n", ap_path, cp_path);
+            lrc = radio_load_s2(ap_path, cp_path, &g_stop);
+        }
+        if (lrc < 0) {
             fprintf(stderr, "hdzero: failed to boot standalone Sparrow2 firmware\n");
             draw_status_screen(&lctx, "RADIO BOOT FAILED", HUD_RED, "SEE HDZERO LOG", NULL);
             usleep(2000000);
@@ -1683,11 +1690,13 @@ int main(int argc, char **argv) {
     const char *hook_path = TG_PATH_CURRENT "/mods/hdzero/assets/radio_hook.bin";
     const char *ap_path   = TG_PATH_CURRENT "/mods/hdzero/assets/ap_hdz.bin";
     const char *cp_path   = TG_PATH_CURRENT "/mods/hdzero/assets/cp_hdz.bin";
+    const char *l1c_path  = TG_PATH_CURRENT "/mods/hdzero/assets/l1c_hdz.bin";
     const char *boot_path = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_boot.bin";
     const char *rpc_path  = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_rpc.bin";
     if (argc >= 2 && strcmp(argv[1], "stock") == 0) return radio_stock(1) == 0 ? 0 : 1;
     if (argc >= 3 && strcmp(argv[1], "load") == 0) return radio_load(argv[2], &g_stop) == 0 ? 0 : 1;
     if (argc >= 4 && strcmp(argv[1], "load-s2") == 0) return radio_load_s2(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
+    if (argc >= 4 && strcmp(argv[1], "load-s2-lite") == 0) return radio_load_s2_lite(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
     if (argc >= 2 && strcmp(argv[1], "dsp-test") == 0) {
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
@@ -1718,6 +1727,7 @@ int main(int argc, char **argv) {
     int gain_db = 12, show_osd = 1, rf_bw = 0, use_nco = 1;
     int band_sel = -1;
     int engine_sel = 0; /* 0=auto (prefer s2 when Phase C assets present), 1=s2, 2=hook */
+    int use_l1c_lite = 0; /* WIP opt-in: standalone l1c_hdz.bin instead of stock l1c.img + cp_hdz.bin */
     const char *replay_path = NULL, *ppm_path = NULL;
     int bench_nv12 = 0;
     uint32_t replay_rate = 40000000u;
@@ -1743,6 +1753,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
         else if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
         else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
+        else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_l1c_lite = 1; }
+        else if (strcmp(argv[i], "--l1c-lite") == 0) use_l1c_lite = 1;
         else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
         else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) replay_path = argv[++i];
@@ -1759,10 +1771,12 @@ int main(int argc, char **argv) {
     }
     if (freq_mhz < TG_HDZERO_MIN_FREQ || freq_mhz > TG_HDZERO_MAX_FREQ) return 1;
 
-    const int s2_assets_ok = (access(ap_path, R_OK) == 0 && access(cp_path, R_OK) == 0 &&
+    const int s2_assets_ok = (access(ap_path, R_OK) == 0 &&
+                              access(use_l1c_lite ? l1c_path : cp_path, R_OK) == 0 &&
                               access(boot_path, R_OK) == 0 && access(rpc_path, R_OK) == 0);
     if (engine_sel == 1 || (engine_sel == 0 && rf_bw == 0 && (s2_radio_present() || s2_assets_ok))) {
-        return run_live_s2(freq_mhz, band_sel, use_nco, gain_db, show_osd, ap_path, cp_path, boot_path, rpc_path);
+        return run_live_s2(freq_mhz, band_sel, use_nco, gain_db, show_osd,
+                           ap_path, cp_path, use_l1c_lite ? l1c_path : NULL, boot_path, rpc_path);
     }
     return run_live(freq_mhz, band_sel, rf_bw, use_nco, gain_db, show_osd, hook_path);
 }
