@@ -218,7 +218,7 @@ def emit_sub_hdz_rot_slice(asm: ca.CevaAsm, label: str = "sub_hdz_rot_slice") ->
       +0x10: rot_lo_u32   (packed int16 {lo=cs_lo, hi=-sn_lo} in Q15 for bins 544..1023, K < 0)
       +0x14: thr_i32      (integer 16-QAM inner/outer magnitude threshold in Q15 output units)
       +0x18: base_f       (raw FFT bin index of carrier K=-444: `(1 + sh - 444) & 1023`, in [544..614])
-      +0x1c: reserved
+      +0x1c: drot_32_u32  (packed int16 {lo=cos(32*dg), hi=-sin(32*dg)} in Q15 per 32-bin pair; 0 => unity)
 
     Output:
       Writes 112 x uint32_t (448 bytes) to `nib_out_dmem`:
@@ -231,7 +231,7 @@ def emit_sub_hdz_rot_slice(asm: ca.CevaAsm, label: str = "sub_hdz_rot_slice") ->
     asm.vlbf(1, "vps0")                  # Q15: >> 15
     asm.vlbf(3, "vmsn0")                 # signed vector multiply
 
-    # Load 7 control words from param block at a0 (r5)
+    # Load 8 control words from param block at a0 (r5)
     asm.mov_d_to_r(5, 0)
     asm.nop(2)
     asm.ldw(5, 1, post_inc=True, unsigned=False)    # a1 = z_mrc_dmem
@@ -241,7 +241,28 @@ def emit_sub_hdz_rot_slice(asm: ca.CevaAsm, label: str = "sub_hdz_rot_slice") ->
     asm.ldw(5, 5, post_inc=True, unsigned=False)    # a5 = rot_lo_u32
     asm.ldw(5, 6, post_inc=True, unsigned=False)    # a6 = thr_i32
     asm.ldw(5, 7, post_inc=True, unsigned=False)    # a7 = base_f
+    asm.ldw(5, 8, post_inc=False, unsigned=False)   # a8 = drot_32_u32 (0 => 0x00007fff unity)
     asm.nop(4)
+
+    # Broadcast drot_32_u32 -> scratch[0..15] (unused low 64 B of scratch_dmem, r4 = scratch_dmem)
+    asm.cmp_eq_zero(8, pr=0)
+    asm.mov_d_to_r(4, 3)                 # r4 = scratch_dmem (constant pointer to drot_32 vector)
+    asm.nop(1)
+    asm.br(f"{label}_drot_z", cc="pr0")
+    asm.nop(2)
+    asm.br(f"{label}_drot_ok")
+    asm.nop(2)
+    asm.label(f"{label}_drot_z")
+    asm.mov32_d(0x00007FFF, 8)
+    asm.nop(4)
+    asm.label(f"{label}_drot_ok")
+    asm.mov_a_to_a(0, 8)
+    asm.nop(4)
+    asm.vmova_a0_vc0()
+    asm.nop(2)
+    asm.vfill(0, "vi2")
+    asm.nop(2)
+    asm.vstdw("vi2", 4, mode="none")     # scratch[0..15] = broadcast(drot_32_u32)
 
     # Vector constants:
     #   vc1 = +16, vc2 = -16, vc3 = -31
@@ -273,12 +294,14 @@ def emit_sub_hdz_rot_slice(asm: ca.CevaAsm, label: str = "sub_hdz_rot_slice") ->
         asm.nop(3)
         endl = f"{label}_vec_{pass_tag}"
         asm.bkrep(endl)
-        # Load & complex-derotate A and B (all operands in vi0..vi11!)
+        # Load & complex-derotate A and B (all operands in vi0..vi11!), then step vi11 *= exp(+j*32*dg)
         asm.vlddw(0, "vi0", mode="s0", unit=1)
         asm.vlddw(0, "vi6", mode="s0", unit=1)
+        asm.vlddw(4, "vi2", mode="none", unit=0)      # vi2 = drot_32 (unit=0, r4=scratch_dmem)
         asm.vmpyxp_conj("vi0", "vi11", "vi1")         # vi1 = z_rot_A
         asm.vmpyxp_conj("vi6", "vi11", "vi7")         # vi7 = z_rot_B
-        asm.nop(3)                                    # dist(vi1 -> VB) = 5!
+        asm.vmpyxp_conj("vi11", "vi2", "vi11")        # vi11 *= conj(drot_32) = exp(+j*32*dg) for next pair!
+        asm.nop(2)                                    # dist(vi1 -> VB) = 5, dist(vi7 -> VB) = 4 -> check!
         # Sign-extended 32-bit re (vi0/vi6) and im (vi1/vi7)
         asm.vshift("vi1", 1, "vi0", logical=False)    # vi0 = re_A << 16
         asm.vshift("vi7", 1, "vi6", logical=False)    # vi6 = re_B << 16
@@ -499,11 +522,22 @@ def _ref_rot_slice(
     rot_lo: tuple[int, int],
     thr: int,
     base_f: int,
+    drot_32: tuple[int, int] = (32767, 0),
 ) -> bytes:
+    rot_hi_tbl: list[tuple[int, int]] = []
+    r = rot_hi
+    for _ in range(15):
+        rot_hi_tbl.append(r)
+        r = _cmul_conj_q15(r, drot_32)
+    rot_lo_tbl: list[tuple[int, int]] = []
+    r = rot_lo
+    for _ in range(15):
+        rot_lo_tbl.append(r)
+        r = _cmul_conj_q15(r, drot_32)
     nibs: list[int] = []
     for j in range(889):
         f = (base_f + j) & 1023
-        rot = rot_hi if f < 512 else rot_lo
+        rot = rot_hi_tbl[f >> 5] if f < 512 else rot_lo_tbl[(f - 544) >> 5]
         re, im = _cmul_conj_q15(z_mrc[f], rot)
         b = 0
         if re >= 0:
@@ -654,21 +688,26 @@ def verify_hdz_kernels() -> None:
     rot_lo_u32 = (rot_lo[0] & 0xFFFF) | ((rot_lo[1] & 0xFFFF) << 16)
     thr = 2850
 
+    drot_ang = 0.21  # ~1.07 samples residual timing error (32 * 0.00656 rad)
+    drot_32 = (int(round(math.cos(drot_ang) * 32767.0)), int(round(-math.sin(drot_ang) * 32767.0)))
+    drot_u32 = (drot_32[0] & 0xFFFF) | ((drot_32[1] & 0xFFFF) << 16)
+
     for sh in (-6, 0, +6):
         base_f = (1 + sh - 444) & 1023
-        sim2 = cs.CevaSim(words2, base_addr=0x000002D0, strict_timing=True)
-        sim2.load_bytes(0x21000, _pack_iq(z_mrc))
-        sim2.load_bytes(
-            0x20000,
-            struct.pack("<8I", 0x21000, 0x22000, 0x24000, rot_hi_u32, rot_lo_u32, thr, base_f, 0),
-        )
-        steps_s = sim2.run(max_packets=100000)
-        got_nib = sim2.dump_bytes(0x22000, 448)
-        exp_nib = _ref_rot_slice(z_mrc, rot_hi, rot_lo, thr, base_f)
-        bad_b = sum(1 for a, b in zip(got_nib, exp_nib) if a != b)
-        assert bad_b == 0, f"sub_hdz_rot_slice(sh={sh}): {bad_b}/448 byte mismatches!"
+        for test_drot, test_u32 in (((32767, 0), 0), (drot_32, drot_u32)):
+            sim2 = cs.CevaSim(words2, base_addr=0x000002D0, strict_timing=True)
+            sim2.load_bytes(0x21000, _pack_iq(z_mrc))
+            sim2.load_bytes(
+                0x20000,
+                struct.pack("<8I", 0x21000, 0x22000, 0x24000, rot_hi_u32, rot_lo_u32, thr, base_f, test_u32),
+            )
+            steps_s = sim2.run(max_packets=100000)
+            got_nib = sim2.dump_bytes(0x22000, 448)
+            exp_nib = _ref_rot_slice(z_mrc, rot_hi, rot_lo, thr, base_f, drot_32=test_drot)
+            bad_b = sum(1 for a, b in zip(got_nib, exp_nib) if a != b)
+            assert bad_b == 0, f"sub_hdz_rot_slice(sh={sh}, drot={test_u32:#x}): {bad_b}/448 byte mismatches!"
         print(
-            f"[PASS] sub_hdz_rot_slice(sh={sh:+d}): {steps_s:4d} pkts "
+            f"[PASS] sub_hdz_rot_slice(sh={sh:+d}, linear-slope): {steps_s:4d} pkts "
             f"(~{steps_s/624.0:.2f} us @ 624 MHz), 0/448 byte mismatches! (code={len(pmem2)} B)"
         )
 
