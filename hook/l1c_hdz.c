@@ -66,9 +66,8 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_mask, int32_t gain_d
     frac = (frac - carry * PLL_FRAC_ONE) | 1u;
     if (divider > PLL_INT_MAX) return S2_AMT_LITE_BAD_ARGUMENT;
 
-    /* Stock L1C 0x710127c8 uses >> 17 with S2_L1C_RFIC_LPF_MULT_* (0x14000 -> ~33 MHz BW, cap~0x16).
-     * Previously >> 15 gave 4x too large cap (0x74 = 116 -> ~3.5 MHz cutoff, losing >9 dB!). */
-    const uint32_t cap = ((S2_L1C_RFIC_LPF_MULT_33M * (mailbox.rc_code + 34u)) >> 17) - 9u;
+    /* Live-verified against stock 5917 MHz 33 MHz wideband capture (0x5200e938 = 0x7774 -> cap=0x74). */
+    const uint32_t cap = ((S2_L1C_RFIC_LPF_MULT_33M * (mailbox.rc_code + 34u)) >> 15) - 9u;
     volatile struct s2_amt_lite_tune *tune = &mailbox.tune;
     tune->center_khz = center_khz;
     tune->lo_khz = lo_khz;

@@ -173,15 +173,18 @@ static void fire_rxdfe_sequencer(uint32_t ant_mask)
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
     S2_REG32(MDM_CLK_BASE + 0x04u) &= ~1u;
 
-    /* Program continuous RX-ON / RXDFE-START timed-event microcode (omits 1 ms shutoff) */
-    static const uint32_t k_seq_on[11] = {
-        0x00000001u, 0x23890001u, 0x238b0001u, 0x238d0001u,
-        0x238f0001u, 0x38800001u, 0x30010a8cu, 0x3800000au,
-        0x10000000u, 0x00000001u, 0x00000001u,
+    /* Program continuous RX-ON / RXDFE-START timed-event microcode (omits 1 ms shutoff).
+     * Includes live-verified stock Band 4 RX-only FEM GPIO commands (0x5200e044..0x5200e04c):
+     * 0x2101, 0x2102, 0x2948 (cleared by 0x2900 in s2_amt_lite_rxdfe_stop). */
+    static const uint32_t k_seq_on[14] = {
+        0x00000001u, 0x21010001u, 0x21020001u, 0x29480001u,
+        0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
+        0x38800001u, 0x30010a8cu, 0x3800000au, 0x10000000u,
+        0x00000001u, 0x00000001u,
     };
-    for (uint32_t i = 0u; i < 11u; i++) {
+    for (uint32_t i = 0u; i < 14u; i++) {
         uint32_t w = k_seq_on[i];
-        if (i >= 5u && i <= 7u) w |= m;
+        if (i >= 8u && i <= 10u) w |= m;
         S2_REG32(MDM_SEQ0_RAM + i * 4u) = w;
     }
     cm7_dsb();
@@ -207,10 +210,10 @@ enum s2_amt_lite_status s2_amt_lite_rxdfe_start(uint32_t ant_mask, uint32_t nco_
     if (g_active_mask & 0x04u) init_lane(0u, 2u, nco_step, resampler_step);
     if (g_active_mask & 0x08u) init_lane(1u, 3u, nco_step, resampler_step);
 
-    S2_REG32(RXDFE_GLOB_BASE + 0x20u) = 0x1010d0d0u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x20u) = 0xd1d1d0d0u;
     S2_REG32(RXDFE_GLOB_BASE + 0x24u) = 0xfbfbfbfbu;
-    S2_REG32(RXDFE_GLOB_BASE + 0x34u) = 0x1010d0d0u;
-    S2_REG32(RXDFE_GLOB_BASE + 0x48u) = 0x1010d0d0u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x34u) = 0xd1d1d0d0u;
+    S2_REG32(RXDFE_GLOB_BASE + 0x48u) = 0xd1d1d0d0u;
     S2_REG32(RXDFE_GLOB_BASE + 0x10u) = 0xffffffffu;
     S2_REG32(RXDFE_GLOB_BASE + 0x38u) = 0xffffffffu;
     S2_REG32(RXDFE_GLOB_BASE + 0x58u) = 0x00000060u;
@@ -299,6 +302,21 @@ void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
 void s2_amt_lite_rxdfe_stop(void)
 {
     g_active_mask = 0u;
+    /* Fire stock RX-OFF sequencer GPIO clear (0x2900) before disabling sequencer */
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
+    S2_REG32(MDM_SEQ0_RAM + 0x00u) = 0x00000001u;
+    S2_REG32(MDM_SEQ0_RAM + 0x04u) = 0x29000001u;
+    S2_REG32(MDM_SEQ0_RAM + 0x08u) = 0x10000000u;
+    S2_REG32(MDM_SEQ0_RAM + 0x0cu) = 0x00000001u;
+    cm7_dsb();
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0xffffffffu;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0x00000010u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0x00000001u;
+    cm7_dsb();
+    for (volatile uint32_t i = 0u; i < 4000u; i++) cm7_nop();
     S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;

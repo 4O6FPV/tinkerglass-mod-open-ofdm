@@ -276,10 +276,13 @@ static int rfic_cold_init(const struct spi_port *spi)
         0x3b10u, 0x3c08u, 0x3d08u, 0x3e08u, 0x3f08u,
         0x7824u, 0x7c04u, 0x44fbu,
         0x7c00u, 0x7800u,
-        /* 0x2d7e..0x2e94: RX baseband / TIA / filter bias defaults */
-        0x7818u, 0x7c05u, 0x4230u, 0x4369u, 0x488bu, 0x44ffu,
+        /* stock L1C 0x0f774 + stock L1C 0x30b0: Bank 2/3/8/9 bias (B0 TX enables 0x08/10/38/40 stay 0x00!) */
+        0x78c3u, 0x7c02u, 0x4035u, 0x4269u, 0x4307u, 0x4422u, 0x46f3u, 0x470fu, 0x4b16u,
+        0x7c00u, 0x7800u, 0x7c09u, 0x4402u, 0x7c02u, 0x4402u, 0x7c00u,
+        /* 0x2d7e..0x2e94: RX baseband / TIA / filter bias defaults (stock live 5917 MHz: B4..B7 0x44=0xfd) */
+        0x7818u, 0x7c05u, 0x4230u, 0x4369u, 0x488bu, 0x44fdu,
         0x4e08u, 0x4f08u, 0x5108u, 0x5008u, 0x7800u,
-        0x7824u, 0x7c07u, 0x48dfu, 0x4204u, 0x4369u, 0x44fbu,
+        0x7824u, 0x7c07u, 0x48dfu, 0x4204u, 0x4369u, 0x44fdu,
         0x4e08u, 0x4f08u, 0x5108u, 0x5008u, 0x7800u, 0x7c00u,
         /* stock L1C 0x22b0 + 0x21fa + 0x52ce: RX channel bank 0 enable & mode registers */
         0x340bu, 0x3580u, 0x3203u, 0x3172u, 0x7c07u, 0x455fu, 0x7c00u,
@@ -425,18 +428,19 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
                         ((uint32_t)r06 << 8) | (uint32_t)r05;
     }
 
-    /* 2. Enable Band 4 external 5.8 GHz FEM RX LNAs (bank 1 @ 0x5200c814, stock L1C 0x71011de8 /
-     *    table 0x2000010c: ANT2 RX=0x14, ANT3 RX=0xa0, both=0xb4; TX bits 0x08/0x40 strictly 0!),
-     *    Band 4 LNA rail/switch pins 18 & 20 (0x5200c818 bits 0x14, stock L1C 0x71012060 / 0x200028c8)
-     *    + antenna switch pin 16 (bit 0x01), and selected RX ADCs (ANT2=lane 2, ANT3=lane 3). */
+    /* 2. Enable Band 4 external 5.8 GHz FEM RX LNAs in full high-gain mode:
+     *    - Bank 1 (0x5200c814) = 0x48 (ANT2 RX=0x08, ANT3 RX=0x40; live-verified from stock
+     *      strictly-RX 5917 MHz sequencer cmd 0x29480096).
+     *    - Bank 2 (0x5200c818) = 0x01 (pin 16 antenna switch = 1; pins 18 & 20 [0x14] = 0 so
+     *      5.8 GHz FEMs stay in full RX LNA high-gain instead of LNA bypass!). */
     uint32_t fem_rx_b1 = 0u;
-    if (tune->ant_mask & 0x04u) fem_rx_b1 |= 0x14u;
-    if (tune->ant_mask & 0x08u) fem_rx_b1 |= 0xa0u;
+    if (tune->ant_mask & 0x04u) fem_rx_b1 |= 0x08u;
+    if (tune->ant_mask & 0x08u) fem_rx_b1 |= 0x40u;
     S2_REG32(0x5200c868u) = 0u;
     S2_REG32(0x5200c86cu) = 0u;
     S2_REG32(0x5200c870u) = 0u;
     S2_REG32(0x5200c814u) = fem_rx_b1;
-    S2_REG32(0x5200c818u) = 0x00000015u;
+    S2_REG32(0x5200c818u) = 0x00000001u;
     S2_REG32(0x5200c82cu) = 0x000000f0u;
     if (tune->ant_mask & 0x04u) rx_adc_enable_lane(2u, 1);
     if (tune->ant_mask & 0x08u) rx_adc_enable_lane(3u, 1);

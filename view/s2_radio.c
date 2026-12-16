@@ -219,8 +219,8 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
             s2_radio_close();
             return -1;
         }
-        fprintf(stderr, "s2_radio: L1C AMT Lite detected (speed=%u state=%u hb=%u rc=%u)\n",
-                g_s2.st.usb_speed, rsp.v1, rsp.v2, rsp.v3);
+        fprintf(stderr, "s2_radio: L1C AMT Lite detected (speed=%u state=%u lo=%u kHz rc=%d)\n",
+                g_s2.st.usb_speed, rsp.v0, rsp.v1, (int32_t)rsp.v3);
     } else {
         /* Wait up to 3 s for CP <-> stock L1C IPC handshake to report ready. */
         int ipc_ok = 0;
@@ -294,7 +294,7 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             fprintf(stderr, "s2_radio: AMT Lite QUERY failed st=0x%08x\n", rsp.status);
             return -1;
         }
-        if (rsp.v1 == S2_AMT_LITE_RUNNING) {
+        if (rsp.v0 == S2_AMT_LITE_RUNNING) {
             (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_STOP, 0u, 0u, 0u, &rsp, NULL, 0u);
         }
         if (rsp.v3 == 0xffffffffu) {
@@ -319,8 +319,8 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_NCO, 0u, 0u, 0u, &rsp, NULL, 0u);
         }
         usleep(5000);
-        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (27.0 MS/s, %d-ant, gain=%d dB, nco=%d)\n",
-                freq_mhz, two_ant ? 2 : 1, gain_db, use_nco);
+        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (lo=%u kHz, nco_step=0x%08x, 27.0 MS/s, %d-ant, gain=%d dB, nco=%d)\n",
+                freq_mhz, rsp.v1, rsp.v2, two_ant ? 2 : 1, gain_db, use_nco);
         return 0;
     }
 
