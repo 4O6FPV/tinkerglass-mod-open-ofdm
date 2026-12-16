@@ -31,6 +31,7 @@ extern "C" {
 #define CP_HDZ27_NEED_S8
 #include "../hook/cp_hdz27.h"
 }
+#include "../hook/s2/s2_hdz_demod.h"
 
 struct CheckCtx {
     int frames = 0;
@@ -1117,6 +1118,181 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
     return pass ? 0 : 1;
 }
 
+/* Phase C end-to-end test: 2-antenna 27.000 MS/s TX -> Sparrow2 AP+DSP s2_hdz_demod.h
+ * (gather + Q15 MRC + rot_slice -> 480 B/sym s2_hdz_sym_pkt) -> host hdz_frontend_push_s2_pkt(). */
+static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode,
+                                     hdz_band_t band, uint8_t exp_status, double cfo_hz) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = cfo_hz;
+    opt.status = exp_status;
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+
+    /* Resample 40.00 -> 27.000 MS/s and build 2-antenna complex baseband with distinct
+     * gain/phase and independent AWGN (simulating ANT2 + ANT3 at ~280 LSB RMS sweet spot). */
+    std::vector<int16_t> iq27;
+    resample_40_to_2700_hq(iq40, iq27);
+    const size_t n27 = iq27.size() / 2;
+
+    double rms_acc = 0.0;
+    for (size_t i = 0; i < n27; i += 8) {
+        double r = double(iq27[2 * i]), q = double(iq27[2 * i + 1]);
+        rms_acc += r * r + q * q;
+    }
+    const double sc = 280.0 / std::sqrt(rms_acc / double(n27 / 8) + 1e-9);
+    const double g_ant[2] = { 1.00 * sc, 0.78 * sc };
+    const double ph_ant[2] = { 0.0, 1.35 }; /* 77 deg inter-antenna phase shift */
+    const double cr[2] = { g_ant[0] * std::cos(ph_ant[0]), g_ant[1] * std::cos(ph_ant[1]) };
+    const double ci[2] = { g_ant[0] * std::sin(ph_ant[0]), g_ant[1] * std::sin(ph_ant[1]) };
+
+    std::mt19937 rng(7331u);
+    std::normal_distribution<double> awgn(0.0, 10.0); /* ~26 dB SNR per antenna */
+    std::vector<int16_t> ant_iq(n27 * 4u);
+    for (size_t i = 0; i < n27; i++) {
+        double r = double(iq27[2 * i]), q = double(iq27[2 * i + 1]);
+        for (int a = 0; a < 2; a++) {
+            double xr = r * cr[a] - q * ci[a] + awgn(rng);
+            double xi = r * ci[a] + q * cr[a] + awgn(rng);
+            ant_iq[i * 4u + 2 * a + 0] = int16_t(std::clamp(std::lround(xr), -2047L, 2047L));
+            ant_iq[i * 4u + 2 * a + 1] = int16_t(std::clamp(std::lround(xi), -2047L, 2047L));
+        }
+    }
+
+    /* Coarse 8-symbol CP acquire + HW NCO center (identical to Sparrow2 AP s2_auto_cp_acquire) */
+    const double fs = 27000000.0;
+    double best_m = -1.0;
+    int best_off = 0;
+    std::complex<double> best_c(0.0, 0.0);
+    for (int off = 0; off < hdz::T; off += 2) {
+        std::complex<double> acc(0.0, 0.0);
+        for (int sym = 0; sym < 8; sym++) {
+            size_t b = size_t(sym * hdz::T + off);
+            for (int k = 0; k < hdz::CP; k++) {
+                std::complex<double> x0(ant_iq[(b + k) * 4u], ant_iq[(b + k) * 4u + 1]);
+                std::complex<double> x1(ant_iq[(b + k + hdz::N) * 4u], ant_iq[(b + k + hdz::N) * 4u + 1]);
+                acc += std::conj(x0) * x1;
+            }
+        }
+        if (std::abs(acc) > best_m) { best_m = std::abs(acc); best_off = off; best_c = acc; }
+    }
+    const double cfo_est = std::atan2(best_c.imag(), best_c.real()) * fs / (2.0 * M_PI * double(hdz::N));
+    const double w_nco = -2.0 * M_PI * cfo_est / fs;
+
+    struct s2_hdz_demod dem;
+    s2_hdz_demod_init(&dem, 2);
+    int16_t w0_q15[2048] = {}, w1_q15[2048] = {};
+    int16_t y0[2048], y1[2048], z_mrc[2048];
+    int16_t g0_buf[S2_HDZ_GATHER_PRE_FULL_N * 2], g1_buf[S2_HDZ_GATHER_PRE_FULL_N * 2];
+    int16_t z_post[S2_HDZ_GATHER_POST_N * 2];
+    uint32_t tbl_full[S2_HDZ_GATHER_PRE_FULL_N];
+    uint32_t tbl_fast[4][S2_HDZ_GATHER_PRE_FAST_N];
+    uint32_t tbl_post[S2_HDZ_GATHER_POST_N];
+    uint8_t  post_half[S2_HDZ_POST_DATA_N];
+    float xr[1024], xi[1024], yr[1024], yi[1024];
+
+    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
+    if (!fe) return 1;
+    CheckCtx ctx;
+    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+
+    auto q16_shl3 = [](float v) -> int16_t {
+        float s = v / 8.0f; /* OP_VSHL3_16 (x8) -> OP_FFT1024 (/64) => net /8 */
+        if (s > 32767.0f) s = 32767.0f;
+        if (s < -32768.0f) s = -32768.0f;
+        return int16_t(std::lrintf(s));
+    };
+
+    std::vector<int16_t> probe_ffts;
+    probe_ffts.reserve(16u * 2048u);
+    size_t pos = size_t(best_off);
+    uint32_t syms_out = 0u;
+    while (pos + size_t(hdz::T + 16) <= n27) {
+        size_t base = pos + size_t(hdz::CP - 8);
+        for (int a = 0; a < 2; a++) {
+            for (int k = 0; k < 1024; k++) {
+                size_t idx = base + size_t(k);
+                double di = double(ant_iq[idx * 4u + 2 * a]);
+                double dq = double(ant_iq[idx * 4u + 2 * a + 1]);
+                double ang = w_nco * double(idx);
+                double cs = std::cos(ang), sn = std::sin(ang);
+                xr[k] = float(di * cs - dq * sn);
+                xi[k] = float(di * sn + dq * cs);
+            }
+            hdz::fft1024(xr, xi, yr, yi);
+            int16_t *dst = (a == 0) ? y0 : y1;
+            for (int k = 0; k < 1024; k++) { dst[2 * k] = q16_shl3(yr[k]); dst[2 * k + 1] = q16_shl3(yi[k]); }
+        }
+        if (!dem.locked) {
+            probe_ffts.insert(probe_ffts.end(), y0, y0 + 2048);
+            if (probe_ffts.size() >= 16u * 2048u) {
+                (void)s2_hdz_demod_detect_shift(&dem, probe_ffts.data(), 16u);
+                s2_hdz_demod_build_gather_tables(&dem, tbl_full, tbl_fast, tbl_post, post_half);
+            }
+            pos += size_t(hdz::T);
+            continue;
+        }
+
+        int use_full = 1;
+        uint8_t pred_ph = 0u;
+        s2_hdz_demod_predict_gather(&dem, 0u, &use_full, &pred_ph);
+        const uint32_t *gtbl = use_full ? tbl_full : tbl_fast[pred_ph];
+        uint32_t gcnt = use_full ? S2_HDZ_GATHER_PRE_FULL_N : S2_HDZ_GATHER_PRE_FAST_N;
+        s2_hdz_gather_emu(y0, g0_buf, gtbl, gcnt);
+        s2_hdz_gather_emu(y1, g1_buf, gtbl, gcnt);
+
+        float c = 0.0f, g = 0.0f, bpwr = 0.0f;
+        int good = 0, need_w = 0, slip_req = 0;
+        uint8_t ph = 0u;
+        uint32_t sym_idx = 0u;
+        s2_hdz_demod_pre_mrc_gathered(&dem, g0_buf, g1_buf, use_full, pred_ph,
+                                      &c, &g, &good, &ph, &bpwr, &need_w, &slip_req, &sym_idx);
+        if (need_w) {
+            s2_hdz_demod_build_mrc_weights(&dem, g, w0_q15, w1_q15);
+        }
+        s2_hdz_mrc_q15_emu(w0_q15, y0, w1_q15, y1, z_mrc, 1);
+        s2_hdz_gather_emu(z_mrc, z_post, tbl_post, S2_HDZ_GATHER_POST_N);
+
+        struct s2_hdz_sym_pkt pkt;
+        struct s2_hdz_rot_slice_params rsp;
+        std::memset(&pkt, 0, sizeof pkt);
+        std::memset(&rsp, 0, sizeof rsp);
+        s2_hdz_demod_prep_slice_dg(&dem, z_post, post_half, c, g - dem.g_baked,
+                                   good, ph, bpwr, sym_idx, &pkt, &rsp);
+        s2_hdz_rot_slice_emu(z_mrc, &rsp, pkt.nib);
+
+        /* Match ap_hdz.c's 2-bank (8-symbol) pre-stream warm-start before emitting USB chunks */
+        if (sym_idx >= 8u) {
+            hdz_frontend_push_s2_pkt(fe, pkt.sym_idx, pkt.ph, pkt.flags, pkt.inner_q15, pkt.evm_q15,
+                                     pkt.band_pwr, pkt.dl_iq, pkt.nib, on_frame_check, &ctx);
+            syms_out++;
+        }
+        pos += size_t(hdz::T);
+        if (slip_req != 0) {
+            if (slip_req < 0 && pos >= size_t(-slip_req)) pos -= size_t(-slip_req);
+            else if (slip_req > 0) pos += size_t(slip_req);
+        }
+    }
+
+    hdz_status_t st;
+    hdz_frontend_status(fe, &st);
+    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    const uint64_t max_drop = (&tx_mode == &hdz::k720p60) ? 0u : 2u;
+    const bool pass = st.locked && st.dropped <= max_drop &&
+                      ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
+                      st.evm_db <= -18.0 && osd->have_status && osd->status[0] == exp_status;
+    std::printf("[%s] syms=%u sh=%d locked=%d mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d row_mis=%d %s\n",
+                label, syms_out, dem.sh, st.locked, st.mode ? st.mode->name : "?",
+                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
+                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0,
+                ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
+    hdz_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     hdz_blocks_init();
     if (argc >= 3 && std::strcmp(argv[1], "--gen-iq66") == 0) {
@@ -1168,6 +1344,9 @@ int main(int argc, char **argv) {
     fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 +NCO",   hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, false);
     fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 Mirror", hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, true);
     fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 540p90 +NCO",   hdz::k540p90, HDZ_BAND_WIDE, 0xEE, -15500.0, false);
+    /* Sparrow2 Phase C standalone 2-ant MRC demodulator (AP+DSP -> 480 B/sym s2_hdz_sym_pkt -> thin host) */
+    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60",      hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0);
+    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90",      hdz::k540p90, HDZ_BAND_WIDE, 0xEE,  +8200.0);
     std::printf("RESULT: %s\n", fail ? "FAIL" : "ALL PASS");
     return fail;
 }

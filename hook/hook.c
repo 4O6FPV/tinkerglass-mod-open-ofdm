@@ -149,21 +149,21 @@ COLD static void map_l1c_itcm_mpu_r15(void)
  * On any mismatched firmware, all checks fail cleanly with zero writes and the hook falls back to stock.
  *
  * 1. Wideband RX passband (Door 1 RFIC analog LPF + Door 2 RXDFE ChFIR bypass):
- *    - Door 1: l1c_bllk @ 0x710129c0 holds the bw=5 RX-only analog baseband LPF multiplier
+ *    - Door 1: stock L1C @ 0x710129c0 holds the bw=5 RX-only analog baseband LPF multiplier
  *      (stock 0x0002127f -> fc ~ +/-10.1 MHz; 0x00014000 -> fc ~ +/-16.5 MHz, ~33 MHz RF BW).
  *      Only read inside L1C's [r1,#2]==1 RX SPI branch; never touches TX LPF registers.
  *      0x710129e0 low16 (0x2000 -> 0x2001) disables the freq_same && bw_same SPI cache-skip so L1C
  *      re-commits 0x7700|r7 when toggling narrowband <-> wideband on the same channel.
- *    - Door 2: l1c_bllk @ 0x71015d44 (`bic #8` 0x0008f020 -> `orr #8` 0x0008f040) sets RXDFE
+ *    - Door 2: stock L1C @ 0x71015d44 (`bic #8` 0x0008f020 -> `orr #8` 0x0008f040) sets RXDFE
  *      descriptor +0x18 bit 3 to bypass the +/-9.5 MHz LTE Channel FIR (+38.8 dB at +/-11.72 MHz)
  *      while preserving the /8 Half-Band Decimators.
  * 2. Native RXDFE hardware 27.000 MS/s fractional resampler:
- *    - l1c_bllk @ 0x71015dbc holds the bw=5 target sample rate literal (stock 30720000 Hz, bracketed
+ *    - stock L1C @ 0x71015dbc holds the bw=5 target sample rate literal (stock 30720000 Hz, bracketed
  *      by 61440000 at 0x71015db8 and 15360000 at 0x71015dc0). Writing 27000000 makes L1C program
  *      RXDFE_STEP = 0x2497b425 (247 MHz / 8 / 27 MHz * 2^29) for exact 27.000 MS/s straight out of
  *      hardware at 0% CP/AP resampling cost.
  * 3. Hardware RXDFE +500 kHz NCO:
- *    - l1c_bllk @ 0x71016862..0x71016869 computes desc[+0x74] (NCO step). Replacing the 8-byte
+ *    - stock L1C @ 0x71016862..0x71016869 computes desc[+0x74] (NCO step). Replacing the 8-byte
  *      bl; bl with `movw r0, #lo; movt r0, #hi` shifts Sparrow2's X.5 MHz Band 4 LO grid onto
  *      exact integer-MHz HDZero channels (f_NCO = f_ADC = 247.000 MHz -> +500 kHz = 0x0084a9fa). */
 #define L1C_RFIC_RC_CAL       0x7120109eu  /* uint16_t rc_cal[2] */

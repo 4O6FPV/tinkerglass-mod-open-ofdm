@@ -39,7 +39,9 @@
     },
     "images": {
       "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 },
-      "cp_hook.bin": { "src": "hook/cp_hook.c", "ld": "hook/cp_hook.ld", "max": 6912 }
+      "cp_hook.bin": { "src": "hook/cp_hook.c", "ld": "hook/cp_hook.ld", "max": 6912 },
+      "ap_hdz.bin": { "src": "hook/ap_hdz.c", "ld": "hook/ap_hdz.ld", "max": 163840 },
+      "cp_hdz.bin": { "src": "hook/cp_hdz.c", "ld": "hook/cp_hdz.ld", "max": 32768 }
     }
   },
   "config": {

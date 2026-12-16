@@ -2694,3 +2694,131 @@ void hdz_frontend_antenna_changed(hdz_frontend_t *fe) {
     fe_fresh_symbols(fe);
     eq_reset(fe, 0, 1, ++fe->moves);
 }
+
+static float s2_own_const(const void *arg) {
+    return *(const float *)arg;
+}
+
+void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
+                              uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
+                              const int16_t dl_iq[6], const uint8_t nib[448],
+                              hdz_frame_cb_t on_frame, void *ctx) {
+    (void)sym_idx;
+    if (!fe || !nib) return;
+
+    if (flags & 4u) { /* S2_HDZ_SYM_FLAG_LOCK_RESET */
+        fe->in_frame    = 0;
+        fe->special_run = 0;
+        fe->have_start  = 0;
+        fe->rhythm      = 0;
+        fe->fly         = 0;
+        fe->have_odd    = 0;
+        fe->n_cells     = 0;
+        fe->rows_emitted = 0;
+        fe->frame_sched = 0;
+        fe->frame_syms  = fe->frame_bad = fe->frame_noise = 0;
+        sk_reset(&fe->kinds);
+        hdz_datalink_reset(&fe->dl);
+    }
+
+    const uint64_t s = fe->eq_sym_in++;
+    const int good = (flags & 1u) != 0u; /* S2_HDZ_SYM_FLAG_GOOD */
+    fe->bad = good ? 0 : (fe->bad + 1);
+    if (good) {
+        fe->locked = 1;
+        fe->acq_cp = 0.95f;
+        fe->acq_pil = 0.95f;
+        fe->acq_hole = 0.02f;
+    } else if (fe->bad >= HOLD_SYMS) {
+        fe->locked = 0;
+    }
+
+    /* Unpack 889 4-bit 16-QAM nibbles into fe->eq_qcode[B0..END_BIN-1] and compute exact
+     * full-carrier inner-ring share over all ~744 data carriers (eliminating 40-bin jitter). */
+    uint32_t in_cnt = 0u;
+    for (int j = 0; j < HDZ_EQ_NB; j++) {
+        const uint8_t b = (j & 1) ? (uint8_t)(nib[j >> 1] >> 4) : (uint8_t)(nib[j >> 1] & 0x0fu);
+        const int idx = B0 + j;
+        fe->eq_qcode[idx] = b;
+        if (g_lay.all_data[idx] && (b & 0x0cu) == 0u) in_cnt++;
+    }
+    const float inner = (g_lay.n_all_data > 0)
+                      ? ((float)in_cnt / (float)g_lay.n_all_data)
+                      : ((float)inner_q15 / 32768.0f);
+
+    if (dl_iq) {
+        hdz_cf_t dlc[3];
+        for (int i = 0; i < 3; i++) {
+            dlc[i].re = (float)dl_iq[2 * i]     * (1.0f / 4096.0f);
+            dlc[i].im = (float)dl_iq[2 * i + 1] * (1.0f / 4096.0f);
+        }
+        hdz_datalink_push(&fe->dl, dlc);
+    }
+
+    sk_came(&fe->kinds, s, band_pwr);
+    const shares_t sh = { inner, 0.0f };
+    const int picture = sk_picture(&fe->kinds, s, sh);
+    const double err = (double)evm_q15 / 32768.0;
+    if (picture && good) {
+        const double div = fe->frame_sched ? 256.0 : 64.0;
+        fe->evm_acc = fe->evm_acc >= 0.0 ? fe->evm_acc + (err - fe->evm_acc) / div : err;
+    }
+
+    fe_start_frame(fe, s, picture);
+    if (fe->in_frame && !fe->frame_sched && !vm_symbol(&fe->vtx_mode, (int)(s - fe->frame_start), picture)) {
+        fe->in_frame = 0;
+        fe->dropped++;
+    }
+
+    const hdz_mode_t *m = vm_mode(&fe->vtx_mode);
+    int deliver = 0;
+    if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
+        const int noise = inner > SK_NOISE;
+        fe->frame_syms++;
+        if (fe->frame_sched && err > (double)BAD_SYM) fe->frame_bad++;
+        if (noise) fe->frame_noise++;
+        ps_symbol(&fe->picture, (int)(s - fe->frame_start), picture, sk_quiet(&fe->kinds));
+        const place_t at = (fe->picture.run < 3) ? PLACE_BEFORE
+                         : (s + 2 < fe->frame_start + (uint64_t)m->frame) ? PLACE_INSIDE : PLACE_END;
+        if (s >= fe->frame_start + (uint64_t)fe->picture.from &&
+            sk_picture_cells(&fe->kinds, s, sh, at, s2_own_const, &inner)) {
+            fe_take_cells(fe, (int)(ph & 3u));
+        }
+
+        if (fe->on_row && !is_undecoded_mode(&fe->dl.osd)) {
+            const size_t rc = hdz_mode_row_cells(m);
+            while (fe->rows_emitted < m->rows && fe->n_cells >= (size_t)(fe->rows_emitted + 1) * rc) {
+                fe->on_row(fe->row_ctx, fe->rows_emitted, fe->cells + (size_t)fe->rows_emitted * rc, rc, m);
+                fe->rows_emitted++;
+            }
+        }
+
+        if (fe->n_cells >= hdz_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + HDZ_TAIL_END + 1u) {
+            fe->in_frame = 0;
+            if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
+                fe->dropped++;
+            } else {
+                __atomic_store_n(&fe->frames, fe->frames + 1u, __ATOMIC_RELAXED);
+                deliver = 1;
+            }
+        }
+    }
+
+    if (fe->dl.osd.packets != fe->told_packets) {
+        fe->told_packets = fe->dl.osd.packets;
+        const hdz_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
+        if (tm && vm_told(&fe->vtx_mode, tm)) {
+            if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
+            fe_mode_changed(fe);
+            return;
+        }
+    }
+
+    if (deliver) {
+        if (!is_undecoded_mode(&fe->dl.osd)) {
+            if (on_frame) on_frame(ctx, fe->cells, fe->n_cells, m);
+        } else {
+            fe->held++;
+        }
+    }
+}

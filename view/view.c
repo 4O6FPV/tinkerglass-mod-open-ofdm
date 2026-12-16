@@ -47,6 +47,7 @@
 #include "later.h"
 #include "load.h"
 #include "radio.h"
+#include "s2_radio.h"
 #include "screen.h"
 #include "settings.h"
 #include "../hook/dsp_offload.h"
@@ -552,6 +553,43 @@ static int run_replay(const char *path, uint32_t in_hz, int band_sel, double off
     if (!f) { fprintf(stderr, "hdzero: cannot open %s: %s\n", path, strerror(errno)); return 1; }
     replay_ctx_t rctx = { .ppm_path = ppm_path, .bench_nv12 = bench_nv12 };
     uint32_t magic = 0;
+    if (fread(&magic, sizeof magic, 1, f) == 1 && (uint16_t)(magic & 0xffffu) == S2_HDZ_SYM_PKT_MAGIC) {
+        /* Phase C Sparrow2 demodulated symbol stream (.s2sym: 480 B/sym `struct s2_hdz_sym_pkt`) */
+        rewind(f);
+        hdz_band_t band = (band_sel >= 0) ? (hdz_band_t)band_sel : HDZ_BAND_WIDE;
+        const uint32_t rate = (band == HDZ_BAND_NARROW) ? 17000000u : RADIO_RATE_HDZ27;
+        hdz_frontend_t *fe = hdz_frontend_create(rate, 0.0, 8, band);
+        if (!fe) { fclose(f); return 1; }
+        struct s2_hdz_sym_pkt pkts[32];
+        uint64_t syms = 0u;
+        const uint64_t t0 = now_us();
+        for (;;) {
+            size_t got = fread(pkts, sizeof pkts[0], 32u, f);
+            if (got == 0u) break;
+            for (size_t i = 0; i < got; i++) {
+                if (pkts[i].magic != S2_HDZ_SYM_PKT_MAGIC) continue;
+                hdz_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
+                                         pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
+                                         pkts[i].dl_iq, pkts[i].nib, on_replay_frame, &rctx);
+                syms++;
+            }
+        }
+        const double secs = (double)(now_us() - t0) / 1e6;
+        const double sig = (double)syms * 1056.0 / (double)rate;
+        hdz_status_t st;
+        hdz_frontend_status(fe, &st);
+        const hdz_osd_t *osd = hdz_frontend_osd(fe);
+        fprintf(stderr, "hdzero replay (s2sym): %llu syms (%.2f s) in %.3f s (%.1f%% RT, idct=%.2fs -> %.1f fps)\n",
+                (unsigned long long)syms, sig, secs, 100.0 * secs / (sig + 1e-9),
+                (double)rctx.idct_us / 1e6, (double)st.frames / (secs + 1e-9));
+        fprintf(stderr, "hdzero replay (s2sym): frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB osd_pkts=%llu status=0x%02x\n",
+                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
+                st.mode ? st.mode->name : "?", st.evm_db,
+                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0u);
+        free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); hdz_frontend_destroy(fe); fclose(f);
+        return st.frames > 0 ? 0 : 2;
+    }
+    rewind(f);
     if (fread(&magic, sizeof magic, 1, f) == 1 && magic == IQP_MAGIC) {
         /* the radio's frames as HDZ_DUMP wrote them: the live path, frame by frame (resampler with each frame's
          * shift, the equalizer on its own thread), timed against the samples' own time */
@@ -1323,6 +1361,266 @@ out_screen:
     return 0;
 }
 
+/* ---- Live receiver (Sparrow2 Phase C standalone demodulator: ap_hdz + cp_hdz + CEVA-XC DSP) ---- */
+static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int show_osd,
+                       const char *ap_path, const char *cp_path,
+                       const char *boot_path, const char *rpc_path) {
+    hdz_band_t band = (band_sel == HDZ_BAND_NARROW) ? HDZ_BAND_NARROW : HDZ_BAND_WIDE;
+    const char *run_dir = getenv("TG_RUN_DIR");
+    if (run_dir && run_dir[0] && !isatty(STDERR_FILENO)) {
+        char logp[256];
+        snprintf(logp, sizeof logp, "%s/%s", run_dir, TG_HDZERO_LOG_FILE);
+        if (freopen(logp, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+    }
+
+    char lockp[256];
+    snprintf(lockp, sizeof lockp, "%s/view.lock", (run_dir && run_dir[0]) ? run_dir : "/tmp");
+    int lock_fd = open(lockp, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        fprintf(stderr, "hdzero: another instance is already running\n");
+        close(lock_fd);
+        return 1;
+    }
+
+    hdz_settings_t set;
+    const char *cfg_path = TG_PATH_CONFIG "/" HDZ_SETTINGS_FILE;
+    hdz_settings_read(cfg_path, &set);
+    __atomic_store_n(&g_show_osd, access(cfg_path, F_OK) == 0 ? set.osd : show_osd, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diversity, access(cfg_path, F_OK) == 0 ? set.diversity : 1, __ATOMIC_RELAXED);
+
+    live_ctx_t lctx = { .freq_mhz = freq_mhz, .band = band };
+    pthread_mutex_init(&lctx.screen_mu, NULL);
+    keys_start();
+    later_start();
+    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "BOOTING SPARROW2 PHASE C DEMODULATOR", NULL);
+    if (!lctx.screen_ok) {
+        fprintf(stderr, "hdzero: failed to open display\n");
+        goto out_screen;
+    }
+    hud_start(hud_sample, cfg_path, on_hud_settings);
+
+    char detail[96];
+    snprintf(detail, sizeof detail, "%s %d MHz (%s S2)", hdz_ch_label(freq_mhz), freq_mhz, hdz_band_name(band));
+    write_home_status("amber", "Starting", detail, "Start", 0);
+
+    int loaded_here = 0;
+    if (!s2_radio_present()) {
+        fprintf(stderr, "hdzero: loading standalone Sparrow2 Phase C firmware (%s, %s)\n", ap_path, cp_path);
+        if (radio_load_s2(ap_path, cp_path, &g_stop) < 0) {
+            fprintf(stderr, "hdzero: failed to boot standalone Sparrow2 firmware\n");
+            draw_status_screen(&lctx, "RADIO BOOT FAILED", HUD_RED, "SEE HDZERO LOG", NULL);
+            usleep(2000000);
+            goto out_screen;
+        }
+        loaded_here = 1;
+    }
+
+    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "BOOTING CEVA-XC DSP", NULL);
+    if (s2_radio_open(boot_path, rpc_path) < 0) {
+        fprintf(stderr, "hdzero: s2_radio_open failed\n");
+        draw_status_screen(&lctx, "DSP BOOT FAILED", HUD_RED, "SEE HDZERO LOG", NULL);
+        usleep(2000000);
+        if (loaded_here) radio_stock(1);
+        goto out_screen;
+    }
+
+    int ch_idx = hdz_ch_index(freq_mhz);
+    if (ch_idx < 0) ch_idx = 0;
+
+    while (!g_stop) {
+        lctx.freq_mhz = freq_mhz;
+        lctx.band = band;
+        lctx.tuned_us = now_us();
+        const int two_ant = __atomic_load_n(&g_diversity, __ATOMIC_RELAXED) ? 1 : 0;
+        __atomic_store_n(&g_div_changed, 0, __ATOMIC_RELAXED);
+        hud_update_state(0u, gain_db, 2, 0, NULL, 0.0, ch_idx);
+        snprintf(detail, sizeof detail, "%s %d MHz (%s %d-ant S2)",
+                 hdz_ch_label(freq_mhz), freq_mhz, hdz_band_name(band), two_ant ? 2 : 1);
+        draw_status_screen(&lctx, "TUNING", HUD_WHITE, NULL, NULL);
+
+        if (s2_radio_tune(freq_mhz, band == HDZ_BAND_NARROW, two_ant, gain_db, use_nco, 1) < 0 ||
+            s2_radio_start(two_ant, 1) < 0) {
+            fprintf(stderr, "hdzero: s2_radio tune/start failed at %d MHz\n", freq_mhz);
+            draw_status_screen(&lctx, "TUNE FAILED", HUD_RED, "SEE HDZERO LOG", NULL);
+            usleep(2000000);
+            break;
+        }
+
+        const uint32_t rate = (band == HDZ_BAND_NARROW) ? 17000000u : RADIO_RATE_HDZ27;
+        hdz_frontend_t *fe = hdz_frontend_create(rate, 0.0, 8, band);
+        if (!fe) { s2_radio_stop(); break; }
+        lctx.fe = fe;
+        __atomic_store_n(&lctx.last_frame_us, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&lctx.shown_frames, 0u, __ATOMIC_RELAXED);
+
+        pic_worker_t pic;
+        memset(&pic, 0, sizeof pic);
+        pthread_mutex_init(&pic.mu, NULL);
+        pthread_cond_init(&pic.cv, NULL);
+        pic.lctx = &lctx;
+        for (int s = 0; s < PIC_SLOTS; s++) pic.cells[s] = (uint8_t *)malloc(HDZ_MAX_STREAM);
+        pthread_t pic_th;
+        pthread_create(&pic_th, NULL, pic_worker_fn, &pic);
+
+        static FILE *s2_dump;
+        static int s2_dumped;
+        static uint64_t s2_dump_bytes, s2_dump_limit;
+        if (!s2_dumped && getenv("HDZ_DUMP")) {
+            s2_dump = fopen(getenv("HDZ_DUMP"), "wb");
+            s2_dumped = 1;
+            long mb = getenv("HDZ_DUMP_MB") ? atol(getenv("HDZ_DUMP_MB")) : 16L;
+            if (mb < 1L) mb = 1L;
+            if (mb > 512L) mb = 512L;
+            s2_dump_limit = (uint64_t)mb << 20;
+        }
+
+        write_home_status("amber", "Searching", detail, "Search", 0);
+        uint64_t last_ui = 0u, last_hud = now_us(), last_log = last_hud;
+        uint64_t prev_chunks = 0u;
+        float last_bpwr = 0.0f;
+        int div_restart = 0;
+
+        while (!g_stop) {
+            int delta = __atomic_exchange_n(&g_ch_delta, 0, __ATOMIC_RELAXED);
+            if (delta != 0) {
+                ch_idx = ((ch_idx + delta) % HDZ_NUM_CH + HDZ_NUM_CH) % HDZ_NUM_CH;
+                freq_mhz = HDZ_CH[ch_idx].freq_mhz;
+                break;
+            }
+            if (__atomic_exchange_n(&g_div_changed, 0, __ATOMIC_RELAXED)) { div_restart = 1; break; }
+
+            size_t cnt = 0u;
+            const struct s2_hdz_sym_pkt *pkts = s2_radio_next(200, &cnt);
+            if (!pkts) {
+                s2_radio_stats_t rst;
+                s2_radio_stats(&rst);
+                if (rst.failed) {
+                    fprintf(stderr, "hdzero (s2): USB 3.0 stream lost\n");
+                    draw_status_screen(&lctx, "STREAM LOST", HUD_RED, "PRESS BACK AND START AGAIN", NULL);
+                    usleep(2000000);
+                    break;
+                }
+                continue;
+            }
+
+            if (s2_dump && cnt > 0u) {
+                size_t bytes = cnt * sizeof pkts[0];
+                if (fwrite(pkts, 1, bytes, s2_dump) == bytes) s2_dump_bytes += bytes;
+                if (s2_dump_bytes >= s2_dump_limit) {
+                    fclose(s2_dump);
+                    s2_dump = NULL;
+                    fprintf(stderr, "hdzero (s2): dump done (%llu MiB)\n", (unsigned long long)(s2_dump_bytes >> 20));
+                }
+            }
+
+            for (size_t i = 0; i < cnt; i++) {
+                if (pkts[i].magic != S2_HDZ_SYM_PKT_MAGIC) continue;
+                last_bpwr = pkts[i].band_pwr;
+                hdz_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
+                                         pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
+                                         pkts[i].dl_iq, pkts[i].nib, on_live_frame, &pic);
+            }
+            s2_radio_done();
+
+            const uint64_t now = now_us();
+            if (now - last_hud >= 150000u) {
+                last_hud = now;
+                hdz_status_t ast;
+                hdz_frontend_status(fe, &ast);
+                uint32_t pk_est = (last_bpwr > 1.0f) ? (uint32_t)sqrtf(last_bpwr) : 0u;
+                if (pk_est > 2048u) pk_est = 2048u;
+                hud_update_state(pk_est, gain_db, 2, ast.locked, ast.mode, ast.evm_db, ch_idx);
+            }
+
+            const uint64_t last_f = __atomic_load_n(&lctx.last_frame_us, __ATOMIC_ACQUIRE);
+            const uint64_t shown_f = __atomic_load_n(&lctx.shown_frames, __ATOMIC_RELAXED);
+            const uint64_t grace_us = shown_f ? 1500000u : 500000u;
+            if (now - last_ui >= 250000u && (last_f == 0u || (now > last_f && now - last_f >= grace_us))) {
+                last_ui = now;
+                hdz_status_t st;
+                hdz_frontend_status(fe, &st);
+                uint32_t pk_est = (last_bpwr > 1.0f) ? (uint32_t)sqrtf(last_bpwr) : 0u;
+                if (pk_est > 2048u) pk_est = 2048u;
+                live_info_t in = { .gain_db = gain_db, .peak = pk_est, .sync = st.locked,
+                                   .locked = st.locked, .video = 0, .evm_db = st.evm_db, .cp = st.acq_cp };
+                const char *hint = st.locked ? "WAITING FOR A WHOLE FRAME"
+                                 : (now - lctx.tuned_us > 4000000u) ? "NO SIGNAL: CHECK VTX CHANNEL AND POWER"
+                                 : "SPARROW2 PHASE C SEARCHING";
+                draw_status_screen(&lctx, shown_f ? "PICTURE LOST" : st.locked ? "LOCKED" : "SEARCHING",
+                                   shown_f ? HUD_RED : st.locked ? HUD_GREEN : HUD_AMBER, hint, &in);
+            }
+
+            if (now - last_log >= 2000000u) {
+                last_log = now;
+                hdz_status_t st;
+                hdz_frontend_status(fe, &st);
+                s2_radio_stats_t rst;
+                s2_radio_stats(&rst);
+                uint64_t dc = rst.chunks - prev_chunks;
+                prev_chunks = rst.chunks;
+                const uint64_t log_shown = __atomic_load_n(&lctx.shown_frames, __ATOMIC_RELAXED);
+                char logline[384];
+                snprintf(logline, sizeof logline,
+                         "hdzero (s2): %dMHz %d-ant chunks/2s=%llu rdrop=%u locked=%d mode=%s frames=%llu shown=%llu rep=%llu drop=%llu evm=%.1fdB\n",
+                         freq_mhz, two_ant ? 2 : 1, (unsigned long long)dc, rst.ring_drops,
+                         st.locked, st.mode ? st.mode->name : "?",
+                         (unsigned long long)st.frames, (unsigned long long)log_shown,
+                         (unsigned long long)__atomic_load_n(&pic.replaced, __ATOMIC_RELAXED),
+                         (unsigned long long)st.dropped, st.evm_db);
+                if (g_later.running) later_to(LATER_LOG, "", logline, 0);
+                else fputs(logline, stderr);
+                if (st.locked) {
+                    char val[64];
+                    snprintf(val, sizeof val, "%s %.0fdB", st.mode ? st.mode->name : "HDZ", -st.evm_db);
+                    write_home_status("green", val, detail, "Live", link_bars(st.evm_db));
+                } else {
+                    write_home_status("amber", "Searching", detail, "Wait", 0);
+                }
+            }
+        }
+
+        hud_update_state(0u, gain_db, 2, 0, NULL, 0.0, ch_idx);
+        s2_radio_stop();
+        {
+            s2_radio_stats_t fst;
+            s2_radio_stats(&fst);
+            fprintf(stderr, "hdzero (s2): stopped (chunks=%llu ap_ovr=%u ap_avg=%u us [dsp=%u ap=%u] max=%u us)\n",
+                    (unsigned long long)fst.chunks, fst.ap_overruns, fst.ap_avg_proc_us,
+                    fst.ap_avg_dsp_us, fst.ap_avg_ap_us, fst.ap_max_proc_us);
+        }
+        pthread_mutex_lock(&pic.mu);
+        pic.stop = 1;
+        pthread_cond_signal(&pic.cv);
+        pthread_mutex_unlock(&pic.mu);
+        pthread_join(pic_th, NULL);
+        for (int s = 0; s < PIC_SLOTS; s++) free(pic.cells[s]);
+        pthread_mutex_destroy(&pic.mu);
+        pthread_cond_destroy(&pic.cv);
+        hdz_frontend_destroy(fe);
+        lctx.fe = NULL;
+        __atomic_store_n(&lctx.shown_frames, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&lctx.last_frame_us, 0u, __ATOMIC_RELEASE);
+        if (lctx.freq_mhz == freq_mhz && !div_restart) break;
+    }
+
+    s2_radio_close();
+    if (loaded_here) {
+        draw_status_screen(&lctx, "STOPPING", HUD_WHITE, "RESTORING THE O4 RADIO", NULL);
+        fprintf(stderr, "hdzero: restoring stock O4 radio firmware\n");
+        radio_stock(1);
+    }
+
+out_screen:
+    hud_stop();
+    if (lctx.screen_ok) screen_close();
+    pthread_mutex_destroy(&lctx.screen_mu);
+    keys_stop();
+    later_stop();
+    write_home_status("grey", "Off", "Stock O4 restored", "Off", 0);
+    if (lock_fd >= 0) close(lock_fd);
+    return 0;
+}
+
 static int run_dsp_test(const char *hook_path, const char *boot_path, const char *rpc_path) {
     int loaded_here = 0, rc = 1;
     if (!radio_hooked()) {
@@ -1383,11 +1681,14 @@ int main(int argc, char **argv) {
     hdz_blocks_init();
 
     const char *hook_path = TG_PATH_CURRENT "/mods/hdzero/assets/radio_hook.bin";
+    const char *ap_path   = TG_PATH_CURRENT "/mods/hdzero/assets/ap_hdz.bin";
+    const char *cp_path   = TG_PATH_CURRENT "/mods/hdzero/assets/cp_hdz.bin";
+    const char *boot_path = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_boot.bin";
+    const char *rpc_path  = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_rpc.bin";
     if (argc >= 2 && strcmp(argv[1], "stock") == 0) return radio_stock(1) == 0 ? 0 : 1;
     if (argc >= 3 && strcmp(argv[1], "load") == 0) return radio_load(argv[2], &g_stop) == 0 ? 0 : 1;
+    if (argc >= 4 && strcmp(argv[1], "load-s2") == 0) return radio_load_s2(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
     if (argc >= 2 && strcmp(argv[1], "dsp-test") == 0) {
-        const char *boot_path = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_boot.bin";
-        const char *rpc_path  = TG_PATH_CURRENT "/mods/hdzero/assets/dsp_rpc.bin";
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
             else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
@@ -1416,6 +1717,7 @@ int main(int argc, char **argv) {
     int freq_mhz = TG_HDZERO_DEFAULT_FREQ;
     int gain_db = 12, show_osd = 1, rf_bw = 0, use_nco = 1;
     int band_sel = -1;
+    int engine_sel = 0; /* 0=auto (prefer s2 when Phase C assets present), 1=s2, 2=hook */
     const char *replay_path = NULL, *ppm_path = NULL;
     int bench_nv12 = 0;
     uint32_t replay_rate = 40000000u;
@@ -1427,6 +1729,10 @@ int main(int argc, char **argv) {
             const char *b = argv[++i];
             band_sel = (strcmp(b, "wide") == 0) ? HDZ_BAND_WIDE : (strcmp(b, "narrow") == 0) ? HDZ_BAND_NARROW : -1;
         }
+        else if (strcmp(argv[i], "--engine") == 0 && i + 1 < argc) {
+            const char *e = argv[++i];
+            engine_sel = (strcmp(e, "s2") == 0) ? 1 : (strcmp(e, "hook") == 0) ? 2 : 0;
+        }
         else if (strcmp(argv[i], "--bw") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             rf_bw = (strcmp(v, "27cp") == 0) ? 270 : atoi(v);
@@ -1435,6 +1741,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) gain_db = atoi(argv[++i]);
         else if (strcmp(argv[i], "--osd") == 0 && i + 1 < argc) show_osd = atoi(argv[++i]);
         else if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
+        else if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
+        else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
+        else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
+        else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) replay_path = argv[++i];
         else if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) replay_rate = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) offset_hz = atof(argv[++i]);
@@ -1448,5 +1758,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (freq_mhz < TG_HDZERO_MIN_FREQ || freq_mhz > TG_HDZERO_MAX_FREQ) return 1;
+
+    const int s2_assets_ok = (access(ap_path, R_OK) == 0 && access(cp_path, R_OK) == 0 &&
+                              access(boot_path, R_OK) == 0 && access(rpc_path, R_OK) == 0);
+    if (engine_sel == 1 || (engine_sel == 0 && rf_bw == 0 && (s2_radio_present() || s2_assets_ok))) {
+        return run_live_s2(freq_mhz, band_sel, use_nco, gain_db, show_osd, ap_path, cp_path, boot_path, rpc_path);
+    }
     return run_live(freq_mhz, band_sel, rf_bw, use_nco, gain_db, show_osd, hook_path);
 }

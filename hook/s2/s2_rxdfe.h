@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * s2_rxdfe.h — Sparrow2 RXDFE I/Q capture DMA driver (collision-free SHARERAM 0x73280000).
+ *
+ * Verified live on Goggles 3 Goggles 3 (Sparrow2 RXDFE).
+ */
+#ifndef S2_RXDFE_H
+#define S2_RXDFE_H
+
+#include <stdint.h>
+#include "s2_hw.h"
+#include "s2_cm7.h"
+#include "s2_l1c_amt.h"
+
+#define S2_RXDFE_DUMP_FALLBACK 0x50020000u
+
+static inline uint32_t s2_rxdfe_dump_base(void)
+{
+    uint32_t p = S2_REG32(S2_L1C_DUMP_BASE_PTR);
+    if ((p & 0xffff0000u) == 0x50020000u || (p & 0xffff0000u) == 0x52040000u) {
+        return p;
+    }
+    return S2_RXDFE_DUMP_FALLBACK;
+}
+
+/* Arm RXDFE circular I/Q DMA into SHARERAM (typically S2_IQ_RING_SAFE_BASE 0x73280000).
+ * tap: 1 = post-channel-filter W0/W1 decimated I/Q (0x00103100u),
+ *      0 = pre-channel-filter tap (0x00123100u, bits[17:16]=2 per stock L1C segment @ 0x7301e3f0/0x7301e87c). */
+static inline void s2_rxdfe_arm_ring(uint32_t ring_base, uint32_t ring_len,
+                                     uint32_t ant_mask, uint32_t tap)
+{
+    uint32_t base = s2_rxdfe_dump_base();
+    if (ant_mask == 0u) ant_mask = 0x04u;
+    ant_mask &= 0x0fu;
+
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    S2_REG32(base + 0x38u) = 1u;
+    cm7_dsb(); cm7_isb();
+    S2_REG32(base + 0x38u) = 0u;
+    S2_REG32(base + 0x20u) = 0x55aau;
+    S2_REG32(base + 0x24u) = tap ? 0x00103100u : 0x00123100u;
+    S2_REG32(base + 0x28u) = ring_len;
+    S2_REG32(base + 0x2cu) = ring_base;
+    (void)S2_REG32(base + 0x5cu);
+    S2_REG32(base + 0x5cu) = 0u;
+    S2_REG32(base + 0x30u) = 1u;
+    cm7_isb(); cm7_dsb();
+    S2_REG32(base + 0x30u) = 0u;
+
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+    cm7_dsb();
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | ((tap ? 1u : 0u) << 8) | (ant_mask << 16);
+    cm7_dsb();
+}
+
+static inline void s2_rxdfe_stop(void)
+{
+    uint32_t base = s2_rxdfe_dump_base();
+    S2_REG32(S2_L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    S2_REG32(base + 0x38u) = 1u;
+    cm7_dsb(); cm7_isb();
+}
+
+static inline uint32_t s2_rxdfe_write_ptr(void)
+{
+    return S2_REG32(s2_rxdfe_dump_base() + 0x5cu);
+}
+
+static inline uint32_t s2_isqrt32(uint32_t x)
+{
+    uint32_t r = 0u;
+    uint32_t bit = 1u << 30;
+    while (bit > x) bit >>= 2;
+    while (bit != 0u) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* Compute integer RMS amplitude over `nsamples` W0 complex pairs (8 B stride) at `ring_base`. */
+static inline uint32_t s2_rxdfe_rms_w0(uint32_t ring_base, uint32_t nsamples)
+{
+    if (nsamples == 0u) return 0u;
+    const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)ring_base;
+    int32_t si = 0, sq = 0;
+    for (uint32_t k = 0u; k < nsamples; k++) {
+        uint32_t w = src[k << 1];
+        si += (int16_t)(w & 0xffffu);
+        sq += (int16_t)(w >> 16);
+    }
+    int32_t mi = si / (int32_t)nsamples;
+    int32_t mq = sq / (int32_t)nsamples;
+    uint64_t acc = 0u;
+    for (uint32_t k = 0u; k < nsamples; k++) {
+        uint32_t w = src[k << 1];
+        int32_t di = (int16_t)(w & 0xffffu) - mi;
+        int32_t dq = (int16_t)(w >> 16) - mq;
+        acc += (uint64_t)(uint32_t)(di * di + dq * dq);
+    }
+    return s2_isqrt32((uint32_t)(acc / nsamples));
+}
+
+#endif /* S2_RXDFE_H */
+

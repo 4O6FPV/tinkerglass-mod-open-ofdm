@@ -6,9 +6,11 @@
 HDZero 5.8 GHz digital FPV receiver for **DJI Goggles 3** (`fw 01.00.1600`), built on the **tinkerglass** mod platform using the goggles' own onboard **Sparrow2 O4 radio** (no external receiver module).
 
 ```
-HDZero VTX ))) Sparrow2 O4 radio (bw=5: narrow 20.48 MS/s IQ44; wide 33 MHz RX LPF + ChFIR bypass + HW +500 kHz NCO)
-                 └─ Cortex-M7 AP/CP hook (single-ant native 27.000 MS/s IQ66 or quad MRC4 27.000 MS/s IQ66)
-                      └─ USB bulk ─► hdzero_view (C11 OFDM + Viterbi OSD + DCT -> NV12) ─► VIDEO0
+HDZero VTX ))) Sparrow2 O4 radio (wideband 33 MHz RX LPF + ChFIR bypass + HW DCOC + HW +500 kHz NCO + HW IQMC)
+                 ├─ [Default: Phase C standalone] ap_hdz.bin + cp_hdz.bin + clean-room CEVA-XC DSP (dsp_rpc.bin)
+                 │    └─ 2-ant MRC FFT1024 + tracking + EQ + 16-QAM slicing on Sparrow2
+                 │         └─ USB 3.0 (1209:5332, 12.27 MB/s, 480 B/sym) ─► hdzero_view (framing + OSD + NV12 IDCT) ─► VIDEO0
+                 └─ [Legacy fallback: --engine hook] radio_hook.bin + cp_hook.bin (IQ44/IQ66 raw stream ─► host OFDM)
 ```
 
 Status: **alpha** (host-tested end-to-end against `fpvDROID`'s synthetic HDZero transmitter; **not yet validated on physical Goggles 3 hardware**).
@@ -118,6 +120,16 @@ bits (blocks, DC) as the link weakens.
 # RAM-install on connected Goggles 3 (reboot undoes it; alpha mods need --experimental)
 ./tg dev push hdzero --experimental
 ```
+
+### Sparrow2 Phase C Standalone Receiver (`hook/ap_hdz.c`, `hook/cp_hdz.c`, `view/s2_radio.c`)
+
+When `ap_hdz.bin`, `cp_hdz.bin`, `dsp_boot.bin`, and `dsp_rpc.bin` are present (default `--engine auto`, or forced via `--engine s2`), `hdzero_view` moves the entire OFDM front-end, tracking, and 2-antenna MRC demodulation onto Sparrow2 — leaving the Goggles 3 Cortex-A55 host doing only lightweight frame timing, Viterbi OSD, and NV12 IDCT:
+
+- **Standalone bare-metal Sparrow2 AP + CP firmware** (`hook/ap_hdz.c`, `hook/cp_hdz.c`, `hook/s2/*.h`): replaces stock `ap.img`, `cp.img`, and `dsp.img` in volatile RAM (strictly receive-only, zero flash writes, stock O4 firmware cleanly restored on exit). Uses stock `l1c.img` with RX-only AMT mode (`cp_hdz.c`), lock-free atomic RXDFE NCO (`0x730689bc`), and Band 4 expansion (`5470.5..5969.5 MHz`).
+- **2-bank overlapped AP + CEVA-XC DSP demodulator** (`hook/s2/s2_hdz_demod.h`): runs fused 2-antenna `OP_HDZ_FFT1024_2ANT`, gather, 16-wide Q15 MRC combining (`OP_HDZ_MRC_COMBINE`), and linear phase-slope derotation + 16-QAM slicing (`OP_HDZ_ROT_SLICE`) directly on Sparrow2's CEVA-XC DSP while AP executes pilot tracking, autonomous AGC/CP/NCO (`s2_auto_fe.h`), and incremental MRC weight updates concurrently.
+- **Zero-copy USB 3.0 SuperSpeed streaming** (`hook/s2/s2_dwc3.h`, `view/s2_radio.c`, `1209:5332`): streams 480 B/symbol `struct s2_hdz_sym_pkt` chunks (`15,360 B` = 32 symbols = `12.27 MB/s @ 27 MS/s`) directly into `hdz_frontend_push_s2_pkt()` -> `hdz_decode_frame_nv12()` -> `VIDEO0`.
+- **Legacy hook fallback**: pass `--engine hook` (or any explicit `--bw 20|27|27cp|30`) to run the original `radio_hook.bin` + `cp_hook.bin` raw-IQ path.
+- **Offline `.s2sym` replay**: `HDZ_DUMP=/tmp/cap.s2sym hdzero_view --engine s2 -f 5740` captures raw `s2_hdz_sym_pkt` packets and `hdzero_view --replay /tmp/cap.s2sym` replays them through the exact host framing/OSD/IDCT pipeline.
 
 ### Clean-room CEVA-XC DSP image (`dsp/`)
 

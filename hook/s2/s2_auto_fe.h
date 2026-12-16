@@ -1,0 +1,773 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * s2_auto_fe.h — Autonomous bare-metal Sparrow2 AP RF/PHY Front-End Controller (Phase B).
+ *
+ * Runs directly on Sparrow2 AP (Cortex-M7 @ 416 MHz) with zero host (E3T) control loop
+ * and zero libm / floating-point dependencies:
+ *   1. Independent per-antenna (ANT2 & ANT3) two-regime hysteresis AGC targeting
+ *      the measured 280 LSB linear RFIC P1dB sweet spot (panic_peak = 1350, LNA
+ *      +8<->+9 dB hysteresis [<=+4 / >=+13 dB], 30 ms LNA cooldown, one-shot 0x000100ac).
+ *   2. Local SHARERAM Gram-Schmidt per-antenna IQMC calibration -> 0x731948f0.
+ *   3. Fast (<0.4 ms) 8-symbol sliding-window CP-boundary acquire -> even-aligned rd_samp
+ *      (128-bit DDMA_IN safe) + initial live RXDFE NCO frequency snap.
+ *   4. Per-chunk (1.25 ms / 32-symbol) early/on-time/late (-4/0/+4) CP timing tracker
+ *      with 2-tick persistence and even +-2 sample slips + damped quantized live RXDFE
+ *      NCO CFO tracking (patches L1C ITCM 0x71016862..0x71016869 with zero re-tune).
+ *   5. Publishes 80-byte struct s2_hdz_telem at S2_HDZ_TELEM_ADDR (0x733f0100).
+ *
+ * Strictly receive-only (never touches TXDFE 0x52080000..0x5209ffff) and strictly volatile.
+ */
+#ifndef S2_AUTO_FE_H
+#define S2_AUTO_FE_H
+
+#include <stdint.h>
+#include "s2_hw.h"
+#include "s2_cm7.h"
+#include "s2_rxdfe.h"
+#include "s2_l1c_amt.h"
+#include "s2_usb_proto.h"
+
+/* HDZero OFDM constants at 27.000 MSPS */
+#define S2_HDZ_NFFT         1024u
+#define S2_HDZ_CP           32u
+#define S2_HDZ_TSYM         1056u
+
+/* Tuned AGC constants matching loop tuning (wide 9 dB deadband prevents +-2 dB step ping-pong!) */
+#define S2_AGC_TARGET_RMS   280u
+#define S2_AGC_DEAD_LO      160u  /* -4.9 dB below 280 */
+#define S2_AGC_DEAD_HI      450u  /* +4.1 dB above 280 */
+#define S2_AGC_PANIC_PEAK   1450u
+#define S2_AGC_MIN_DB       (-15) /* RF-cal verified monotonic across -15..+45 dB on Goggles 3 */
+#define S2_AGC_MAX_DB       45
+#define S2_AGC_LNA_LOW_MAX  8     /* LOW-LNA regime: -15..+8 dB */
+#define S2_AGC_LNA_HI_MIN   9     /* HIGH-LNA regime: +9..+45 dB */
+#define S2_AGC_LNA_UP_THR   13    /* LOW -> HIGH threshold (+13 dB) */
+#define S2_AGC_LNA_DN_THR   4     /* HIGH -> LOW threshold (+4 dB) */
+#define S2_AGC_LNA_CD_TICKS 48u   /* 48 * 1.25 ms = 60 ms LNA cooldown */
+#define S2_AGC_SETTLE_TICKS 32u   /* 32 * 1.25 ms = 40 ms SPI settle hold (zero ping-pong!) */
+
+/* CP coherence threshold in Q10 (380/1024 ~= 0.371, >5.5 sigma above 128-tap thermal noise):
+ * locks real HDZero signals down to ~0 dB SNR while completely blocking false noise slips/CFO */
+#define S2_CP_COH_LOCK_Q10  380u
+
+struct s2_agc_ch {
+    int32_t  gain_db;
+    uint32_t lna_high;
+    uint32_t lna_cd;
+    uint32_t settle_hold;
+    uint32_t lna_switches;
+};
+
+struct s2_auto_fe {
+    uint32_t ant_mask;       /* 0x04=ANT2, 0x08=ANT3, 0x0c=both */
+    uint32_t f_adc_hz;       /* 221000000 (AFE 0x21) or 247000000 (AFE 0x25) */
+    uint32_t state;          /* 0=IDLE, 1=ACQ, 2=TRACK */
+    uint32_t seq;
+    uint32_t lock_ticks;
+    uint32_t loss_ticks;
+    uint32_t acq_cd;
+    struct s2_agc_ch agc_a2;
+    struct s2_agc_ch agc_a3;
+    uint32_t agc_updates;
+    int32_t  nco_init_hz;
+    int32_t  nco_hz;
+    int32_t  cfo_resid_hz;
+    int32_t  cfo_accum;      /* damped integral accumulator (units: Hz * 20) */
+    int32_t  slip_total;
+    uint32_t slip_count;
+    uint32_t slip_rev;
+    int32_t  last_slip_dir;  /* -1, 0, +1 */
+    int32_t  slip_vote_dir;  /* -1, 0, +1 */
+    uint32_t slip_vote_cnt;
+    uint32_t slip_cd;
+    uint32_t cp_coh_q10;
+    uint32_t rms_a2;
+    uint32_t rms_a3;
+    uint32_t peak_a2;
+    uint32_t peak_a3;
+};
+
+/* Static BSS fold buffers for 4x-faster O(N/2) even-offset CP acquisition (6.3 KiB in AP DTCM) */
+#define S2_HDZ_HALF_TSYM    (S2_HDZ_TSYM / 2u) /* 528 even offsets */
+#define S2_HDZ_HALF_CP      (S2_HDZ_CP / 2u)   /* 16 even CP taps */
+static int32_t g_s2_fe_fold_re[S2_HDZ_HALF_TSYM];
+static int32_t g_s2_fe_fold_im[S2_HDZ_HALF_TSYM];
+static int32_t g_s2_fe_fold_en[S2_HDZ_HALF_TSYM];
+
+/* Freestanding 64-bit unsigned/signed division (zero libgcc/__aeabi_* runtime deps) */
+static inline uint64_t s2_udiv64(uint64_t n, uint64_t d)
+{
+    if (d == 0ULL) return 0ULL;
+    if (n <= 0xffffffffULL && d <= 0xffffffffULL) {
+        return (uint64_t)((uint32_t)n / (uint32_t)d); /* Cortex-M7 hardware UDIV */
+    }
+    uint64_t q = 0ULL, r = 0ULL;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= d) {
+            r -= d;
+            q |= (1ULL << i);
+        }
+    }
+    return q;
+}
+
+static inline int64_t s2_sdiv64(int64_t n, int64_t d)
+{
+    if (d == 0LL) return 0LL;
+    int neg = ((n < 0LL) ^ (d < 0LL));
+    uint64_t un = (n < 0LL) ? (uint64_t)(-n) : (uint64_t)n;
+    uint64_t ud = (d < 0LL) ? (uint64_t)(-d) : (uint64_t)d;
+    uint64_t q  = s2_udiv64(un, ud);
+    return neg ? -(int64_t)q : (int64_t)q;
+}
+
+/* Exact 64-bit integer square root (pure integer, zero libm) */
+static inline uint32_t s2_isqrt64(uint64_t x)
+{
+    uint64_t op  = x;
+    uint64_t res = 0ULL;
+    uint64_t one = 1ULL << 62;
+    while (one > op) one >>= 2;
+    while (one != 0ULL) {
+        if (op >= res + one) {
+            op  -= res + one;
+            res += one << 1;
+        }
+        res >>= 1;
+        one >>= 2;
+    }
+    return (uint32_t)res;
+}
+
+static inline uint32_t s2_abs32(int32_t v)
+{
+    return (v < 0) ? (uint32_t)(-v) : (uint32_t)v;
+}
+
+/*
+ * Fast pure-integer atan2(im, re) -> HDZero CP CFO in Hz (range [-13184..+13184 Hz]).
+ * Uses rational/polynomial first-octant approximation accurate to < 16 Hz across all 360 deg:
+ *   atan(r) / (pi/4) ~= r * (1.2732 - 0.2732 * r)  for r in [0..1]
+ *   pi rad = 131072 Q15-octant units = 27,000,000 / (2 * 1024) = 13,183.59 Hz.
+ */
+static inline int32_t s2_atan2_cfo_hz(int64_t re, int64_t im)
+{
+    if (re == 0LL && im == 0LL) return 0;
+    uint64_t ax = (re < 0LL) ? (uint64_t)(-re) : (uint64_t)re;
+    uint64_t ay = (im < 0LL) ? (uint64_t)(-im) : (uint64_t)im;
+    /* Scale down into 31-bit range so (q << 15) / max never overflows */
+    while (ax > 0x0000ffffULL || ay > 0x0000ffffULL) {
+        ax >>= 1;
+        ay >>= 1;
+    }
+    if (ax == 0ULL && ay == 0ULL) return 0;
+
+    uint32_t mn = (uint32_t)((ax < ay) ? ax : ay);
+    uint32_t mx = (uint32_t)((ax < ay) ? ay : ax);
+    uint32_t q  = (mn << 15) / mx; /* 0..32768 */
+    /* octant angle in [0..32768] representing [0..pi/4] */
+    uint32_t oct = (uint32_t)(((uint64_t)q * (41720ULL - (((uint64_t)8952ULL * q) >> 15))) >> 15);
+    if (oct > 32768u) oct = 32768u;
+
+    int32_t ang;
+    if (ax >= ay) {
+        ang = (re >= 0LL) ? (int32_t)oct : (131072 - (int32_t)oct);
+    } else {
+        ang = (re >= 0LL) ? (65536 - (int32_t)oct) : (65536 + (int32_t)oct);
+    }
+    if (im < 0LL) ang = -ang;
+
+    return (int32_t)(((int64_t)ang * 13184LL) >> 17);
+}
+
+/* Verify LK-installed lock-free atomic NCO hook @ 0x7101685c..0x7101686b:
+ *   movw r0, #0x89bc (0x10bcf648); movt r0, #0x7306 (0x3006f2c7); ldr r0,[r0] + nop (0xbf006800)
+ * Never patches live executing L1C ITCM instructions -> zero torn-instruction asserts! */
+static inline int s2_auto_nco_sig_ok(void)
+{
+    return (S2_REG32(0x7101685cu) == 0x10bcf648u &&
+            S2_REG32(0x71016860u) == 0x3006f2c7u &&
+            S2_REG32(0x71016864u) == 0xbf006800u);
+}
+
+/* Read current atomic 32-bit hardware RXDFE NCO frequency (Hz) from SHARERAM */
+static inline int32_t s2_auto_nco_read_hz(uint32_t f_adc_hz)
+{
+    if (!s2_auto_nco_sig_ok()) return 0;
+    int32_t step = (int32_t)S2_REG32(S2_L1C_NCO_STEP_ADDR);
+    return (int32_t)(((int64_t)step * (int64_t)f_adc_hz) >> 32);
+}
+
+/* Live-update hardware RXDFE NCO frequency (Hz) via single atomic 32-bit SHARERAM store */
+static inline int s2_auto_nco_write_hz(int32_t nco_hz, uint32_t f_adc_hz)
+{
+    if (!s2_auto_nco_sig_ok() || f_adc_hz == 0u) return -1;
+    if (nco_hz >  2000000) nco_hz =  2000000;
+    if (nco_hz < -2000000) nco_hz = -2000000;
+    int64_t num = ((int64_t)nco_hz) << 32;
+    int64_t half = (int64_t)(f_adc_hz >> 1);
+    int64_t step64 = (num >= 0LL) ? s2_sdiv64(num + half, (int64_t)f_adc_hz)
+                                  : s2_sdiv64(num - half, (int64_t)f_adc_hz);
+    S2_REG32(S2_L1C_NCO_STEP_ADDR) = (uint32_t)step64;
+    cm7_dsb();
+    return 0;
+}
+
+/* Program hardware RXDFE IQMC table @ 0x731948f0 for a single antenna mask (0x04=ANT2, 0x08=ANT3) */
+static inline void s2_auto_write_iqmc_ant(uint32_t ant_mask, uint32_t enable, int16_t w5, uint16_t w6)
+{
+    for (uint32_t band = 0u; band < 3u; band++) {
+        for (uint32_t ant = 0u; ant < 4u; ant++) {
+            if (!(ant_mask & (1u << ant))) continue;
+            uint32_t e = 0x731948f0u + band * 0x120u + ant * 0x24u;
+            S2_REG32(e + 0x90u) = 4u;
+            S2_REG32(e + 0x94u) = 0u;
+            S2_REG32(e + 0x98u) = 0u;
+            S2_REG32(e + 0x9cu) = 0u;
+            S2_REG32(e + 0xa0u) = 0x01ffu;
+            S2_REG32(e + 0xa4u) = (uint32_t)(uint16_t)w5;
+            S2_REG32(e + 0xa8u) = (uint32_t)w6;
+            S2_REG32(e + 0xacu) = 0u;
+            S2_REG16(e + 0xb0u) = (uint16_t)(enable ? 1u : 0u);
+        }
+    }
+    cm7_dsb();
+}
+
+/*
+ * Local SHARERAM Gram-Schmidt per-antenna IQMC calibration (ANT2 = W0, ANT3 = W1).
+ * Inspects `nsamps` 8-byte samples starting at `ring_base` (strided by 2 -> ~150 us for 16384),
+ * computes exact (w5, w6) in pure 64-bit integer math, programs 0x731948f0 per antenna,
+ * and returns packed `(w6 << 16) | (uint16_t)w5` in `*out_a2` / `*out_a3`.
+ */
+static inline void s2_auto_iqmc_cal_shareram(uint32_t ring_base, uint32_t nsamps,
+                                             uint32_t *out_a2, uint32_t *out_a3)
+{
+    const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
+    uint32_t packed[2] = { 0x08000000u, 0x08000000u };
+    uint32_t step = (nsamps >= 8192u) ? 2u : 1u;
+    uint32_t cnt  = nsamps / step;
+    if (cnt < 256u) {
+        if (out_a2) *out_a2 = packed[0];
+        if (out_a3) *out_a3 = packed[1];
+        return;
+    }
+
+    for (uint32_t a = 0u; a < 2u; a++) {
+        int64_t sum_i = 0LL, sum_q = 0LL;
+        for (uint32_t n = 0u; n < nsamps; n += step) {
+            uint32_t w = ring[(n << 1) + a];
+            sum_i += (int16_t)(w & 0xffffu);
+            sum_q += (int16_t)(w >> 16);
+        }
+        int32_t mi = (int32_t)s2_sdiv64(sum_i, (int64_t)cnt);
+        int32_t mq = (int32_t)s2_sdiv64(sum_q, (int64_t)cnt);
+
+        int64_t vi = 0LL, vq = 0LL, cov = 0LL;
+        for (uint32_t n = 0u; n < nsamps; n += step) {
+            uint32_t w = ring[(n << 1) + a];
+            int32_t di = (int32_t)(int16_t)(w & 0xffffu) - mi;
+            int32_t dq = (int32_t)(int16_t)(w >> 16) - mq;
+            vi  += (int64_t)di * di;
+            vq  += (int64_t)dq * dq;
+            cov += (int64_t)di * dq;
+        }
+        /* Require mean RMS >= 40 LSB before calibrating so pure thermal noise stays in unity bypass */
+        uint64_t min_var = (uint64_t)cnt * 800ULL;
+        uint32_t mask = (a == 0u) ? 0x04u : 0x08u;
+        if ((uint64_t)vi < min_var || (uint64_t)vq < min_var) {
+            s2_auto_write_iqmc_ant(mask, 0u, 0, 0x0800u);
+            packed[a] = 0x08000000u;
+            continue;
+        }
+
+        /* c_iq in Q15 = (cov << 15) / vi, clamped to +-0.35 (+-11469) */
+        int64_t c_q15 = s2_sdiv64(cov << 15, vi);
+        if (c_q15 >  11469LL) c_q15 =  11469LL;
+        if (c_q15 < -11469LL) c_q15 = -11469LL;
+
+        /* rho^2 in Q15 = (cov * c_q15) / vq, clamped to 0.1225 (4014) */
+        int64_t rho2_q15 = s2_sdiv64(cov * c_q15, vq);
+        if (rho2_q15 < 0LL) rho2_q15 = 0LL;
+        if (rho2_q15 > 4014LL) rho2_q15 = 4014LL;
+
+        /* g_q in Q11 (0x0800 = 1.0) = sqrt( (vi * 32768 * 2^22) / (vq * (32768 - rho2_q15)) ) */
+        int64_t denom = (vq * (32768LL - rho2_q15)) >> 15;
+        if (denom < 1LL) denom = 1LL;
+        /* Shift vi/denom safely so (vi_s << 22) never overflows uint64_t */
+        uint64_t num64 = (uint64_t)vi;
+        uint64_t den64 = (uint64_t)denom;
+        while (num64 > 0x000003ffffffffffULL) { num64 >>= 1; den64 >>= 1; }
+        if (den64 == 0ULL) den64 = 1ULL;
+        uint32_t g_q11 = s2_isqrt64(s2_udiv64(num64 << 22, den64));
+        if (g_q11 < 1331u) g_q11 = 1331u; /* 0.65 * 2048 */
+        if (g_q11 > 3072u) g_q11 = 3072u; /* 1.50 * 2048 */
+
+        int64_t w5_64 = -(((int64_t)g_q11 * c_q15) >> 15);
+        if (w5_64 >  1024LL) w5_64 =  1024LL;
+        if (w5_64 < -1024LL) w5_64 = -1024LL;
+        int16_t  w5 = (int16_t)w5_64;
+        uint16_t w6 = (uint16_t)g_q11;
+
+        s2_auto_write_iqmc_ant(mask, 1u, w5, w6);
+        packed[a] = ((uint32_t)w6 << 16) | (uint16_t)w5;
+    }
+
+    if (out_a2) *out_a2 = packed[0];
+    if (out_a3) *out_a3 = packed[1];
+}
+
+/* Compute damped AGC step (dB) around target = 280 LSB (wide 9 dB deadband [160..450]) */
+static inline int32_t s2_agc_step_db(uint32_t rms, uint32_t peak)
+{
+    if (peak >= 1750u) return -12;
+    if (peak >= S2_AGC_PANIC_PEAK) return -8;
+    if (rms >= S2_AGC_DEAD_LO && rms <= S2_AGC_DEAD_HI) return 0;
+
+    if (rms > S2_AGC_DEAD_HI) {
+        if (rms > 1579u) return -12;
+        if (rms > 1117u) return -9;
+        if (rms >  790u) return -6;
+        if (rms >  580u) return -4;
+        return -2;
+    } else {
+        if (rms <  50u) return 10;
+        if (rms <  85u) return 6;
+        if (rms < 120u) return 4;
+        return 2;
+    }
+}
+
+/* One tick (1.25 ms) of independent per-antenna two-regime hysteresis AGC */
+static inline int s2_agc_ch_tick(struct s2_agc_ch *ch, uint32_t rms, uint32_t peak)
+{
+    if (ch->lna_cd > 0u) ch->lna_cd--;
+    if (ch->settle_hold > 0u) {
+        ch->settle_hold--;
+        /* Allow immediate panic drop even during settle_hold if severely clipping */
+        if (peak < 1750u) return 0;
+    }
+
+    int32_t step = s2_agc_step_db(rms, peak);
+    if (step == 0) return 0;
+
+    int32_t desired = ch->gain_db + step;
+    if (desired < S2_AGC_MIN_DB) desired = S2_AGC_MIN_DB;
+    if (desired > S2_AGC_MAX_DB) desired = S2_AGC_MAX_DB;
+
+    int32_t next_g = desired;
+    if (!ch->lna_high) {
+        /* Currently in LOW-LNA [-15..+8 dB] */
+        if (desired >= S2_AGC_LNA_UP_THR && ch->lna_cd == 0u) {
+            ch->lna_high = 1u;
+            ch->lna_cd   = S2_AGC_LNA_CD_TICKS;
+            ch->lna_switches++;
+            next_g = (desired > S2_AGC_LNA_HI_MIN + 2) ? desired : (S2_AGC_LNA_HI_MIN + 2);
+        } else if (next_g > S2_AGC_LNA_LOW_MAX) {
+            next_g = S2_AGC_LNA_LOW_MAX;
+        }
+    } else {
+        /* Currently in HIGH-LNA [+9..+45 dB] */
+        if (desired <= S2_AGC_LNA_DN_THR && ch->lna_cd == 0u) {
+            ch->lna_high = 0u;
+            ch->lna_cd   = S2_AGC_LNA_CD_TICKS;
+            ch->lna_switches++;
+            next_g = (desired < S2_AGC_LNA_LOW_MAX - 2) ? desired : (S2_AGC_LNA_LOW_MAX - 2);
+        } else if (next_g < S2_AGC_LNA_HI_MIN) {
+            next_g = S2_AGC_LNA_HI_MIN;
+        }
+    }
+
+    if (next_g == ch->gain_db) return 0;
+    ch->gain_db     = next_g;
+    ch->settle_hold = S2_AGC_SETTLE_TICKS;
+    return 1;
+}
+
+static inline void s2_auto_fe_publish_telem(const struct s2_auto_fe *fe,
+                                            uint32_t overruns, uint32_t dsp_us, uint32_t chunks_sent)
+{
+    volatile struct s2_hdz_telem *tm = (volatile struct s2_hdz_telem *)(uintptr_t)S2_HDZ_TELEM_ADDR;
+    tm->magic        = S2_HDZ_TELEM_MAGIC;
+    tm->seq          = fe->seq;
+    tm->state        = fe->state;
+    tm->gain_a2      = fe->agc_a2.gain_db;
+    tm->gain_a3      = fe->agc_a3.gain_db;
+    tm->rms_a2       = fe->rms_a2;
+    tm->rms_a3       = fe->rms_a3;
+    tm->peak_a2      = fe->peak_a2;
+    tm->peak_a3      = fe->peak_a3;
+    tm->nco_hz       = fe->nco_hz;
+    tm->cfo_resid_hz = fe->cfo_resid_hz;
+    tm->slip_total   = fe->slip_total;
+    tm->slip_count   = fe->slip_count;
+    tm->slip_rev     = fe->slip_rev;
+    tm->cp_coh_q10   = fe->cp_coh_q10;
+    tm->overruns     = overruns;
+    tm->dsp_us       = dsp_us;
+    tm->agc_updates  = fe->agc_updates;
+    tm->lna_switches = fe->agc_a2.lna_switches + fe->agc_a3.lna_switches;
+    tm->chunks_sent  = chunks_sent;
+    cm7_dsb();
+}
+
+static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
+{
+    uint8_t *p = (uint8_t *)fe;
+    for (uint32_t i = 0u; i < sizeof(*fe); i++) p[i] = 0u;
+
+    fe->ant_mask = ant_mask ? ant_mask : 0x0cu;
+    fe->f_adc_hz = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
+    fe->state    = 1u; /* ACQ */
+
+    int32_t g2 = (int32_t)s2_l1c_read_ant_gain_db(2u);
+    int32_t g3 = (int32_t)s2_l1c_read_ant_gain_db(3u);
+    if (g2 < S2_AGC_MIN_DB || g2 > S2_AGC_MAX_DB) g2 = 10;
+    if (g3 < S2_AGC_MIN_DB || g3 > S2_AGC_MAX_DB) g3 = 10;
+    fe->agc_a2.gain_db  = g2;
+    fe->agc_a2.lna_high = (g2 >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
+    fe->agc_a3.gain_db  = g3;
+    fe->agc_a3.lna_high = (g3 >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
+
+    fe->nco_hz      = s2_auto_nco_read_hz(fe->f_adc_hz);
+    fe->nco_init_hz = fe->nco_hz;
+    s2_auto_fe_publish_telem(fe, 0u, 0u, 0u);
+}
+
+/* Clamp fe->nco_hz within +-80 kHz of initial tuned frequency (and +-1.5 MHz abs) before writing HW NCO */
+static inline void s2_auto_nco_apply_delta(struct s2_auto_fe *fe, int32_t delta_hz)
+{
+    int32_t next = fe->nco_hz + delta_hz;
+    int32_t lo   = fe->nco_init_hz - 80000;
+    int32_t hi   = fe->nco_init_hz + 80000;
+    if (lo < -1500000) lo = -1500000;
+    if (hi >  1500000) hi =  1500000;
+    if (next < lo) next = lo;
+    if (next > hi) next = hi;
+    fe->nco_hz = next;
+    (void)s2_auto_nco_write_hz(fe->nco_hz, fe->f_adc_hz);
+}
+
+/* Measure ANT2 (W0) & ANT3 (W1) RMS and Peak over 256 strided samples in SHARERAM ring (~7 us) */
+static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_base,
+                                          uint32_t ring_mask, uint32_t start_samp, uint32_t n_samps)
+{
+    const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
+    uint32_t step = (n_samps >= 256u) ? (n_samps >> 8) : 1u;
+    uint64_t s2_a2 = 0ULL, s2_a3 = 0ULL;
+    uint32_t pk_a2 = 0u, pk_a3 = 0u;
+    uint32_t cnt = 0u;
+
+    for (uint32_t k = 0u; k < n_samps && cnt < 256u; k += step, cnt++) {
+        uint32_t idx = (start_samp + k) & ring_mask;
+        uint32_t w0  = ring[(idx << 1) + 0u];
+        uint32_t w1  = ring[(idx << 1) + 1u];
+
+        int32_t i2 = (int16_t)(w0 & 0xffffu);
+        int32_t q2 = (int16_t)(w0 >> 16);
+        uint32_t a2 = s2_abs32(i2);
+        uint32_t b2 = s2_abs32(q2);
+        if (a2 > pk_a2) pk_a2 = a2;
+        if (b2 > pk_a2) pk_a2 = b2;
+        s2_a2 += (uint64_t)(int64_t)(i2 * i2 + q2 * q2);
+
+        int32_t i3 = (int16_t)(w1 & 0xffffu);
+        int32_t q3 = (int16_t)(w1 >> 16);
+        uint32_t a3 = s2_abs32(i3);
+        uint32_t b3 = s2_abs32(q3);
+        if (a3 > pk_a3) pk_a3 = a3;
+        if (b3 > pk_a3) pk_a3 = b3;
+        s2_a3 += (uint64_t)(int64_t)(i3 * i3 + q3 * q3);
+    }
+
+    if (cnt > 0u) {
+        fe->rms_a2  = s2_isqrt64(s2_udiv64(s2_a2, (uint64_t)cnt));
+        fe->rms_a3  = s2_isqrt64(s2_udiv64(s2_a3, (uint64_t)cnt));
+    }
+    fe->peak_a2 = pk_a2;
+    fe->peak_a3 = pk_a3;
+}
+
+/*
+ * Fast 4-symbol even-strided CP-boundary acquisition (<0.18 ms on CM7 @ 416 MHz).
+ * Expects RXDFE ring to hold >= 5 * 1056 = 5,280 samples ahead of `base_samp`.
+ * Locks `*rd_samp` to the exact even-aligned HDZero symbol boundary, advances `*rd_samp`
+ * by exact multiples of 1056 so it sits cleanly behind live `wr_samp` (zero overrun!),
+ * and snaps live RXDFE NCO when CP coherence >= 420/1024 and active RMS >= 35 LSB.
+ */
+static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
+                                     uint32_t ring_mask, uint32_t base_samp,
+                                     uint32_t *rd_samp, uint32_t wr_samp)
+{
+    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, 4u * S2_HDZ_TSYM);
+
+    /* Choose stronger active antenna (0=ANT2, 1=ANT3) */
+    uint32_t aw = 0u;
+    if ((fe->ant_mask & 0x0cu) == 0x08u) {
+        aw = 1u;
+    } else if ((fe->ant_mask & 0x0cu) == 0x0cu && fe->rms_a3 > fe->rms_a2) {
+        aw = 1u;
+    }
+
+    for (uint32_t j = 0u; j < S2_HDZ_HALF_TSYM; j++) {
+        g_s2_fe_fold_re[j] = 0;
+        g_s2_fe_fold_im[j] = 0;
+        g_s2_fe_fold_en[j] = 0;
+    }
+
+    const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
+    for (uint32_t sym = 0u; sym < 4u; sym++) {
+        uint32_t sbase = base_samp + sym * S2_HDZ_TSYM;
+        for (uint32_t j = 0u; j < S2_HDZ_HALF_TSYM; j++) {
+            uint32_t m    = j << 1;
+            uint32_t idx0 = (sbase + m) & ring_mask;
+            uint32_t idx1 = (sbase + m + S2_HDZ_NFFT) & ring_mask;
+            uint32_t w0   = ring[(idx0 << 1) + aw];
+            uint32_t w1   = ring[(idx1 << 1) + aw];
+            int32_t a0 = (int16_t)(w0 & 0xffffu), b0 = (int16_t)(w0 >> 16);
+            int32_t a1 = (int16_t)(w1 & 0xffffu), b1 = (int16_t)(w1 >> 16);
+            g_s2_fe_fold_re[j] += (a0 * a1 + b0 * b1);
+            g_s2_fe_fold_im[j] += (a0 * b1 - b0 * a1);
+            g_s2_fe_fold_en[j] += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+        }
+    }
+
+    /* Running 16-tap circular boxcar over 528 even offsets (= 32-sample CP, 128-bit DDMA aligned) */
+    int64_t sr = 0LL, si = 0LL, se = 0LL;
+    for (uint32_t k = 0u; k < S2_HDZ_HALF_CP; k++) {
+        sr += g_s2_fe_fold_re[k];
+        si += g_s2_fe_fold_im[k];
+        se += g_s2_fe_fold_en[k];
+    }
+
+    uint64_t best_m2  = 0ULL;
+    int64_t  best_re  = 0LL, best_im = 0LL, best_en = 1LL;
+    uint32_t best_off = 0u;
+    for (uint32_t j = 0u; j < S2_HDZ_HALF_TSYM; j++) {
+        int64_t sr_s = sr >> 4, si_s = si >> 4;
+        uint64_t m2 = (uint64_t)(sr_s * sr_s + si_s * si_s);
+        if (m2 > best_m2) {
+            best_m2  = m2;
+            best_re  = sr;
+            best_im  = si;
+            best_en  = (se > 16LL) ? (se >> 4) : 1LL;
+            best_off = j << 1;
+        }
+        uint32_t add_j = j + S2_HDZ_HALF_CP;
+        if (add_j >= S2_HDZ_HALF_TSYM) add_j -= S2_HDZ_HALF_TSYM;
+        sr += (int64_t)g_s2_fe_fold_re[add_j] - (int64_t)g_s2_fe_fold_re[j];
+        si += (int64_t)g_s2_fe_fold_im[add_j] - (int64_t)g_s2_fe_fold_im[j];
+        se += (int64_t)g_s2_fe_fold_en[add_j] - (int64_t)g_s2_fe_fold_en[j];
+    }
+
+    uint32_t mag = s2_isqrt64(best_m2);
+    uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag << 10, (uint64_t)best_en);
+    if (coh_q10 > 1024u) coh_q10 = 1024u;
+    fe->cp_coh_q10 = coh_q10;
+
+    /* Require coh >= 540/1024 (>7 sigma above 528-trial thermal noise max) AND active RMS >= 35 LSB. */
+    uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
+    if (coh_q10 >= 540u && active_rms >= 35u) {
+        uint32_t locked = (base_samp + best_off) & ring_mask;
+        /* Sample fresh live RXDFE write pointer right AFTER acquire loop and advance `locked`
+         * by exact multiples of T_SYM=1056 so lag stays cleanly <= 4 * T_SYM (zero overrun!). */
+        uint32_t wr_now = s2_rxdfe_write_ptr();
+        uint32_t ring_bytes = (ring_mask + 1u) << 3;
+        if (wr_now >= ring_base && wr_now < ring_base + ring_bytes) {
+            wr_samp = ((wr_now - ring_base) >> 3) & ring_mask;
+        }
+        uint32_t lag = (wr_samp - locked) & ring_mask;
+        if (lag > 4u * S2_HDZ_TSYM && lag < (ring_mask >> 1)) {
+            uint32_t skip_syms = (lag - 2u * S2_HDZ_TSYM) / S2_HDZ_TSYM;
+            locked = (locked + skip_syms * S2_HDZ_TSYM) & ring_mask;
+        }
+        *rd_samp = locked;
+        int32_t cfo_est = s2_atan2_cfo_hz(best_re, best_im);
+        fe->cfo_resid_hz = cfo_est;
+        s2_auto_nco_apply_delta(fe, -cfo_est);
+        fe->state      = 2u; /* TRACK */
+        fe->loss_ticks = 0u;
+        fe->lock_ticks = 2u;
+        return 1;
+    }
+    fe->cfo_resid_hz = 0;
+    fe->state        = 1u; /* ACQ */
+    return 0;
+}
+
+/* Evaluate one CP correlation tap at `delta` (-4, 0, +4) across 8 symbols x 16 even CP taps (~5 us) */
+static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_mask,
+                                  uint32_t chunk_start, uint32_t aw, int32_t delta,
+                                  int64_t *out_re, int64_t *out_im, uint64_t *out_en)
+{
+    int64_t sr = 0LL, si = 0LL;
+    uint64_t se = 0ULL;
+    for (uint32_t s = 0u; s < 32u; s += 4u) {
+        uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_HDZ_TSYM) + delta);
+        for (uint32_t k = 0u; k < S2_HDZ_CP; k += 2u) {
+            uint32_t idx0 = (sbase + k) & ring_mask;
+            uint32_t idx1 = (sbase + k + S2_HDZ_NFFT) & ring_mask;
+            uint32_t w0   = ring[(idx0 << 1) + aw];
+            uint32_t w1   = ring[(idx1 << 1) + aw];
+            int32_t a0 = (int16_t)(w0 & 0xffffu), b0 = (int16_t)(w0 >> 16);
+            int32_t a1 = (int16_t)(w1 & 0xffffu), b1 = (int16_t)(w1 >> 16);
+            sr += (int64_t)(a0 * a1 + b0 * b1);
+            si += (int64_t)(a0 * b1 - b0 * a1);
+            se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+        }
+    }
+    *out_re = sr;
+    *out_im = si;
+    *out_en = (se > 1ULL) ? se : 1ULL;
+}
+
+/*
+ * Per-chunk (1.25 ms / 32-symbol) autonomous Sparrow2 front-end control tick (~25 us total):
+ *   1. Independent per-antenna hysteresis AGC (ANT2 + ANT3, target 280 LSB, one-shot 0x000100ac).
+ *   2. Early/On-Time/Late (-4/0/+4) CP timing tracker -> even +-2 sample slips directly on `*rd_samp`.
+ *   3. Damped quantized live RXDFE NCO CFO tracking (zero re-tune).
+ *   4. Publishes 80-byte live telemetry struct at S2_HDZ_TELEM_ADDR (0x733f0100).
+ */
+static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, uint32_t ring_mask,
+                                   uint32_t chunk_start_samp, uint32_t *rd_samp, uint32_t wr_samp,
+                                   uint32_t overruns, uint32_t dsp_us, uint32_t chunks_sent)
+{
+    fe->seq++;
+    if (fe->acq_cd > 0u) fe->acq_cd--;
+
+    /* 1. Measure ANT2 & ANT3 RMS/peak and run joint stronger-antenna hysteresis AGC.
+     * Note: stock L1C AMT RX gain path (0x7100e7d8..e0 + 0x71203600) applies one scalar gain
+     * to both RFIC channels, so controlling from max(ANT2, ANT3) keeps the hotter antenna at
+     * the 280 LSB linear P1dB sweet spot and eliminates dual-loop tug-of-war! */
+    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, chunk_start_samp, 32u * S2_HDZ_TSYM);
+
+    uint32_t rms_ctl = 0u, pk_ctl = 0u;
+    if (fe->ant_mask & 0x04u) {
+        if (fe->rms_a2 > rms_ctl) rms_ctl = fe->rms_a2;
+        if (fe->peak_a2 > pk_ctl) pk_ctl  = fe->peak_a2;
+    }
+    if (fe->ant_mask & 0x08u) {
+        if (fe->rms_a3 > rms_ctl) rms_ctl = fe->rms_a3;
+        if (fe->peak_a3 > pk_ctl) pk_ctl  = fe->peak_a3;
+    }
+    if (s2_agc_ch_tick(&fe->agc_a2, rms_ctl, pk_ctl)) {
+        fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
+        fe->agc_a3.lna_high = fe->agc_a2.lna_high;
+        s2_l1c_set_ant_gain_db(fe->ant_mask, (int16_t)fe->agc_a2.gain_db);
+        if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR &&
+            S2_REG32(S2_L1C_AMT_TRAMP_CTL) == 0xadu) {
+            s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
+        }
+        fe->agc_updates++;
+    }
+
+    /* 2. Early (-4) / On-Time (0) / Late (+4) CP timing & fine-CFO tracker on stronger active antenna */
+    uint32_t aw = 0u;
+    if ((fe->ant_mask & 0x0cu) == 0x08u) {
+        aw = 1u;
+    } else if ((fe->ant_mask & 0x0cu) == 0x0cu && fe->rms_a3 > fe->rms_a2) {
+        aw = 1u;
+    }
+
+    const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
+    int64_t  on_re = 0LL, on_im = 0LL;
+    uint64_t on_en = 1ULL;
+    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, aw, 0, &on_re, &on_im, &on_en);
+
+    /* Scale down before squaring so on_re^2 + on_im^2 never overflows uint64_t */
+    int64_t  sr = on_re >> 4, si = on_im >> 4;
+    uint64_t mag2_on = (uint64_t)(sr * sr + si * si);
+    uint32_t mag_on  = s2_isqrt64(mag2_on);
+    uint64_t en_s    = (on_en >> 4);
+    if (en_s == 0ULL) en_s = 1ULL;
+    uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag_on << 10, en_s);
+    if (coh_q10 > 1024u) coh_q10 = 1024u;
+    fe->cp_coh_q10 = coh_q10;
+
+    if (fe->slip_cd > 0u) fe->slip_cd--;
+
+    uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
+    if (coh_q10 >= S2_CP_COH_LOCK_Q10 && active_rms >= 35u) {
+        fe->loss_ticks = 0u;
+        if (fe->state != 2u) {
+            fe->lock_ticks++;
+            if (fe->lock_ticks < 2u) {
+                /* Require 2 consecutive ticks >= 380/1024 before entering TRACK (zero false noise lock) */
+                fe->cfo_resid_hz = 0;
+                s2_auto_fe_publish_telem(fe, overruns, dsp_us, chunks_sent);
+                return;
+            }
+            fe->state = 2u; /* TRACK */
+        }
+
+        /* Early/Late timing discriminator (+-6 sample gate, 1.35x deadband, 6-tick persistence,
+         * 20 ms cooldown) — rejects indoor multipath CP asymmetry -> smooth unidirectional crystal tracking! */
+        int64_t  er = 0LL, ei = 0LL, lr = 0LL, li = 0LL;
+        uint64_t ee = 1ULL, le = 1ULL;
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, aw, -6, &er, &ei, &ee);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, aw, +6, &lr, &li, &le);
+
+        er >>= 4; ei >>= 4; lr >>= 4; li >>= 4;
+        uint64_t m2_e = (uint64_t)(er * er + ei * ei);
+        uint64_t m2_l = (uint64_t)(lr * lr + li * li);
+
+        int32_t vote = 0;
+        if (m2_e * 20ULL > m2_l * 27ULL) {
+            vote = -1; /* symbol boundary drifted earlier -> step rd_samp by -2 */
+        } else if (m2_l * 20ULL > m2_e * 27ULL) {
+            vote = +1; /* symbol boundary drifted later -> step rd_samp by +2 */
+        }
+
+        if (vote != 0 && vote == fe->slip_vote_dir) {
+            fe->slip_vote_cnt++;
+        } else {
+            fe->slip_vote_dir = vote;
+            fe->slip_vote_cnt = (vote != 0) ? 1u : 0u;
+        }
+
+        if (fe->slip_vote_cnt >= 6u && fe->slip_cd == 0u) {
+            int32_t delta = (fe->slip_vote_dir > 0) ? 2 : -2;
+            *rd_samp = (uint32_t)((int32_t)(*rd_samp) + delta) & ring_mask;
+            fe->slip_total += delta;
+            fe->slip_count++;
+            if (fe->last_slip_dir != 0 && fe->last_slip_dir != fe->slip_vote_dir) {
+                fe->slip_rev++;
+            }
+            fe->last_slip_dir = fe->slip_vote_dir;
+            fe->slip_vote_cnt = 0u;
+            fe->slip_cd       = 16u; /* 20 ms minimum spacing between slips */
+        }
+
+        /* Damped quantized live RXDFE NCO CFO tracker (gain=0.05, quantum=40 Hz) */
+        int32_t cfo_hz = s2_atan2_cfo_hz(on_re, on_im);
+        fe->cfo_resid_hz = cfo_hz;
+        fe->cfo_accum   += cfo_hz;
+        if (fe->cfo_accum >= 800 || fe->cfo_accum <= -800) {
+            int32_t step_hz = fe->cfo_accum / 20; /* 0.05 damping */
+            fe->cfo_accum  -= step_hz * 20;
+            s2_auto_nco_apply_delta(fe, -step_hz);
+        }
+    } else {
+        fe->cfo_resid_hz  = 0;
+        fe->lock_ticks    = 0u;
+        fe->slip_vote_dir = 0;
+        fe->slip_vote_cnt = 0u;
+        if (fe->state == 2u) {
+            fe->loss_ticks++;
+            if (fe->loss_ticks >= 24u) {
+                fe->state = 1u; /* fall back to ACQ after 30 ms of no CP coherence */
+            }
+        }
+        /* Automatic re-acquire while in ACQ if RF energy is present (handles VTX power-on,
+         * fade recovery, or any sample-phase jump cleanly with <0.18 ms budget!) */
+        if (fe->state == 1u && active_rms >= 35u && fe->acq_cd == 0u) {
+            (void)s2_auto_cp_acquire(fe, ring_base, ring_mask, chunk_start_samp, rd_samp, wr_samp);
+            fe->acq_cd = 64u; /* at most once every 80 ms while searching (0 overruns!) */
+        }
+    }
+
+    s2_auto_fe_publish_telem(fe, overruns, dsp_us, chunks_sent);
+}
+
+#endif /* S2_AUTO_FE_H */

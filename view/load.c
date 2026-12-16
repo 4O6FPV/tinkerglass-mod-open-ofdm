@@ -283,7 +283,7 @@ static int reset(int ms) {
     close(fd);
     /* the kernel notices a little later; until then the old device is still listed */
     char path[64];
-    for (int i = 0; i < ms / 20 && usb_find(0x2ca3, 0x1020, path); i++) usleep(20000);
+    for (int i = 0; i < ms / 20 && (usb_find(0x2ca3, 0x1020, path) || usb_find(0x1209, 0x5332, path)); i++) usleep(20000);
     return ok ? 0 : -1;
 }
 
@@ -420,4 +420,155 @@ int radio_load(const char *path, const volatile int *stop) {
         usleep(100000);
     }
     return stopped() ? -1 : radio_hooked() ? 0 : fail("the hook does not answer");
+}
+
+/* ---- Standalone Sparrow2 Phase C boot (stock l1c.img + standalone cp_hdz.bin + ap_hdz.bin) ---- */
+static const struct { const char *part, *file; } STAGE_S2[] = {
+    { "modem-pub_key",        FW   "bootarea.img"   },
+    { "modem-sparrow-scp",    SET  "scp.img"        },
+    { "modem-sparrow-info",   SET  "share_info.bin" },
+    { "modem-sparrow-amt",    CALI "amt.bin"        },
+    { "modem-sparrow-pwr",    SET  "pwr.bin"        },
+    { "modem-sparrow-cpnvram",SET  "cp_nvram.bin"   },
+    { "modem-sparrow-rfnvram",CALI "rf_nvram.bin"   },
+    { "modem-sparrow-ipc",    SET  "ipc.bin"        },
+    { "modem-sparrow-l1c",    SET  "l1c.img"        },
+};
+
+/* Band 4 expansion with base_khz = 5470500 (0x00537924) so NF = 0x08ec + (mhz - 5470) puts
+ * LO at mhz + 0.5 MHz and the lock-free +500 kHz atomic RXDFE NCO centers the channel off DC. */
+static const struct { uint32_t addr, val; } BAND_S2[] = {
+    { 0x71047078u, 0x00000000u },
+    { 0x71047084u, 0x0adf08ecu },
+    { 0x71047088u, 0x00537924u },
+    { 0x71047090u, 0x00000000u },
+    { 0x710493f4u, 0x00000888u },
+    { 0x710493f8u, 0x000008ecu },
+    { 0x71049408u, 0x01f40000u },
+    { 0x7104940cu, 0x02270000u },
+};
+
+static int stage_ram_bin(int fd, int tty, const char *label, const uint8_t *buf, size_t n, uint32_t dst_addr) {
+    char o[1024];
+    uint32_t copy_sz = (uint32_t)((n + 0xfffu) & ~0xfffu);
+    uint32_t vec[2] = { 0u, 0u };
+    memcpy(vec, buf, sizeof vec);
+    if (fb_send(fd, NULL, buf, n) < 0) return fail("%s download failed", label);
+    if (console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, dst_addr, copy_sz) < 0)
+        return fail("%s copy to 0x%08x failed", label, dst_addr);
+    if (!word_is(tty, dst_addr, vec[0]) || !word_is(tty, dst_addr + 4u, vec[1]))
+        return fail("%s vector verify failed at 0x%08x", label, dst_addr);
+    fprintf(stderr, "radio: staged %s (%zu B -> 0x%08x, sp=0x%08x pc=0x%08x)\n",
+            label, n, dst_addr, vec[0], vec[1]);
+    return 0;
+}
+
+static int start_s2(const uint8_t *ap, size_t ap_n, const uint8_t *cp, size_t cp_n) {
+    char o[1024];
+    int fd = usb_wait(0x2ca3, 0x0040, 8000);
+    if (fd < 0) return fail("it did not come up after the reset");
+    int r = send_bootloader(fd);
+    close(fd);
+    if (r < 0) return -1;
+    if ((fd = usb_wait(0x18d1, 0xd00d, 8000)) < 0) return fail("its boot loader did not come up");
+    const int tty = console_open();
+    r = -1;
+    if (tty < 0) goto out;
+    for (int i = 0; i < 8 && r < 0; i++) {
+        if (write(tty, "\r", 1) != 1) break;
+        r = console_read(tty, o, sizeof o, 300) ? 0 : -1;
+    }
+    if (r < 0) { fail("no prompt from the boot loader"); goto out; }
+    r = -1;
+
+    /* Clear DSP staging header at 0x73200000 so stock L1C skips stale SHARERAM bytes cleanly. */
+    if (set_word(tty, 0x73200000u, 0u) < 0 || set_word(tty, 0x73200004u, 0u) < 0) goto out;
+
+    for (size_t i = 0; i < sizeof STAGE_S2 / sizeof *STAGE_S2; i++) {
+        if (stopped() || fb_file(fd, STAGE_S2[i].part, STAGE_S2[i].file) < 0) goto out;
+    }
+
+    /* Install lock-free atomic RXDFE NCO hook at 0x7101685c..0x7101686b (reads step from 0x730689bc). */
+    {
+        uint32_t w5c = 0u, w68 = 0u;
+        if (word_at(tty, 0x7101685cu, &w5c) == 0 && word_at(tty, 0x71016868u, &w68) == 0 &&
+            w5c == 0x4628221fu && (w68 >> 16) == 0x6760u) {
+            if (set_word(tty, 0x730689bcu, 0x00000000u) < 0 ||
+                set_word(tty, 0x7101685cu, 0x10bcf648u) < 0 ||
+                set_word(tty, 0x71016860u, 0x3006f2c7u) < 0 ||
+                set_word(tty, 0x71016864u, 0xbf006800u) < 0 ||
+                set_word(tty, 0x71016868u, 0x6760bf00u) < 0) goto out;
+            fprintf(stderr, "radio: installed lock-free atomic RXDFE NCO hook\n");
+        }
+    }
+
+    /* Expand L1C Band 4 to 5470.5..5969.5 MHz (NF 0x08ec..0x0adf). */
+    if (word_is(tty, 0x71047084u, 0x0a8009ebu)) {
+        for (size_t i = 0; i < sizeof BAND_S2 / sizeof *BAND_S2; i++) {
+            if (set_word(tty, BAND_S2[i].addr, BAND_S2[i].val) < 0) goto out;
+        }
+        fprintf(stderr, "radio: expanded L1C Band 4 to 5470.5..5969.5 MHz\n");
+    } else {
+        fprintf(stderr, "radio: L1C Band 4 signature not matched, keeping stock table\n");
+    }
+
+    if (stopped()) goto out;
+    if (stage_ram_bin(fd, tty, "cp_hdz", cp, cp_n, 0x70000000u) < 0) goto out;
+
+    /* Release CP from reset via LK UART before chaining into AP. */
+    {
+        uint32_t v = 0u;
+        if (set_word(tty, 0x40001068u, 0u) < 0 ||
+            word_at(tty, 0x50013158u, &v) < 0 ||
+            set_word(tty, 0x50013150u, (~v) | (1u << 4)) < 0 ||
+            word_at(tty, 0x50013158u, &v) < 0 ||
+            set_word(tty, 0x50013154u, v | (1u << 4)) < 0 ||
+            set_word(tty, 0x40001064u, 0u) < 0) {
+            fail("CP kickoff failed");
+            goto out;
+        }
+    }
+
+    if (stopped()) goto out;
+    if (stage_ram_bin(fd, tty, "ap_hdz", ap, ap_n, 0x00000400u) < 0) goto out;
+
+    tcflush(tty, TCIFLUSH);
+    if (write(tty, "chain 0x400\r", 12) != 12) {
+        fail("chain 0x400 write failed");
+        goto out;
+    }
+    fprintf(stderr, "radio: chained into standalone ap_hdz @ 0x400\n");
+    r = 0;
+out:
+    if (tty >= 0) close(tty);
+    close(fd);
+    return r;
+}
+
+int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *stop) {
+    size_t ap_n = 0, cp_n = 0;
+    uint8_t *ap = slurp(ap_path, 163840u, &ap_n);
+    uint8_t *cp = ap ? slurp(cp_path, 32768u, &cp_n) : NULL;
+    if (!ap || !cp) { free(ap); free(cp); return -1; }
+    ap_n = (ap_n + 3u) & ~(size_t)3u;
+    cp_n = (cp_n + 3u) & ~(size_t)3u;
+    g_stop = stop;
+    if (ap_n < 1024u || cp_n < 256u) {
+        free(ap); free(cp);
+        return fail("invalid ap_hdz/cp_hdz image sizes (%zu / %zu)", ap_n, cp_n);
+    }
+    if (agent(0, AGENT_MS) < 0) {
+        free(ap); free(cp);
+        return fail("the stock service does not stop");
+    }
+    int r = reset(2000) < 0 ? -1 : start_s2(ap, ap_n, cp, cp_n);
+    free(ap);
+    free(cp);
+    if (r < 0 || stopped()) return -1;
+
+    int fd = usb_wait(0x1209, 0x5332, 8000);
+    if (fd < 0) return stopped() ? -1 : fail("standalone ap_hdz USB 3.0 (1209:5332) did not enumerate");
+    close(fd);
+    fprintf(stderr, "radio: standalone Sparrow2 USB 3.0 (1209:5332) ready\n");
+    return 0;
 }

@@ -1,0 +1,2447 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * targets/ap_usb/main.c — Standalone bare-metal Sparrow2 AP USB 3.0 SDR firmware.
+ *
+ * Replaces stock ap.img completely (links @ 0x00000400, zero stock ap/cp/dsp or
+ * dji_sdrs_agent required). Brings up Sparrow2's Synopsys DWC3 USB 3.0 SuperSpeed
+ * controller (0x49000000 + PHY 0x49310000) via s2_dwc3.h, kicks standalone cp_sdr
+ * (0x70000000) automatically at boot, bridges control commands to cp_sdr via CP DTCM
+ * mailbox (0x70200000), and streams live 5.8 GHz RXDFE I/Q zero-copy straight from
+ * SHARERAM (0x73280000) over USB 3.0 EP1 IN (0x81).
+ */
+#include <stdint.h>
+#include "s2/s2_crt0.h"
+#include "s2/s2_vfp_aeabi.h"
+#include "s2/s2_hw.h"
+#include "s2/s2_cm7.h"
+#include "s2/s2_uart.h"
+#include "s2/s2_rxdfe.h"
+#include "s2/s2_l1c_amt.h"
+#include "s2/s2_dwc3.h"
+#include "s2/s2_usb_proto.h"
+#include "s2/s2_dsp_rpc.h"
+#include "s2/s2_auto_fe.h"
+#include "s2/s2_hdz_demod.h"
+
+static struct s2_dwc3_dev g_usb;
+static uint32_t           g_cp_seq;
+static uint32_t           g_stream_status, g_stream_chunks, g_stream_us, g_stream_overruns, g_stream_max_tx_us;
+static uint32_t           g_stream_agc_updates;
+static uint32_t           g_fft_status, g_fft_chunks, g_fft_us, g_fft_overruns, g_fft_max_proc_us;
+static uint32_t           g_fft_avg_copy_us, g_fft_avg_dsp_us;
+static struct s2_hdz_demod g_hdz_dem;
+static uint32_t           g_demod_status, g_demod_chunks, g_demod_us, g_demod_overruns, g_demod_max_proc_us;
+static uint32_t           g_demod_avg_ap_us, g_demod_avg_dsp_us, g_demod_avg_proc_us;
+
+/* Non-blocking full-duplex mid-stream RFIC AGC gain latch + FFT symbol slip over EP1 OUT while EP1 IN streams. */
+struct midstream_agc {
+    uint32_t strobe_active;
+    uint32_t strobe_t0;
+    uint32_t strobe_cyc;
+    uint32_t updates;
+    uint32_t shots0;
+    int32_t  pending_slip;
+    uint32_t stop_req;
+};
+
+static inline void midstream_ctl_init(struct midstream_agc *agc)
+{
+    agc->strobe_active = 0u;
+    agc->strobe_t0     = 0u;
+    agc->strobe_cyc    = 0u;
+    agc->updates       = 0u;
+    agc->shots0        = S2_REG32(S2_L1C_AMT_TRAMP_SHOTS);
+    agc->pending_slip  = 0;
+    agc->stop_req      = 0u;
+    g_usb.ep1_out_done = 0u;
+    if (!g_usb.ep1_out_busy) {
+        (void)s2_dwc3_bulk_rx_arm(&g_usb, 1024u);
+    }
+}
+
+static inline void midstream_ctl_poll(struct midstream_agc *agc)
+{
+    if (agc->strobe_active && (uint32_t)(cm7_cycles() - agc->strobe_t0) >= agc->strobe_cyc) {
+        s2_l1c_tramp_set_ctl(0xadu);
+        agc->strobe_active = 0u;
+    }
+    if (g_usb.ep1_out_done) {
+        g_usb.ep1_out_done = 0u;
+        if (g_usb.ep1_out_len >= sizeof(struct s2_usb_cmd)) {
+            struct s2_usb_cmd mc;
+            const volatile uint8_t *src = g_usb.dma->bulk_rx_buf;
+            uint8_t *dst = (uint8_t *)&mc;
+            for (uint32_t i = 0u; i < sizeof(mc); i++) dst[i] = src[i];
+            if (mc.magic == S2_USB_PROTO_MAGIC && mc.op == S2_USB_OP_SET_GAIN) {
+                uint32_t ant_mask  = mc.a0 & 0xffu;
+                int16_t  gain_db   = (int16_t)(int32_t)mc.a1;
+                uint32_t strobe_ms = mc.a2; /* 0 = hardware one-shot 0x000100ac (recommended!), 1..50 = timed */
+                s2_l1c_set_ant_gain_db(ant_mask, gain_db);
+                if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR) {
+                    if (strobe_ms == 0u) {
+                        s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
+                        agc->strobe_active = 0u;
+                    } else {
+                        if (strobe_ms > 50u) strobe_ms = 50u;
+                        s2_l1c_tramp_set_ctl(0xacu);
+                        agc->strobe_active = 1u;
+                        agc->strobe_t0     = cm7_cycles();
+                        agc->strobe_cyc    = strobe_ms * 416000u;
+                    }
+                }
+                agc->updates++;
+            } else if (mc.magic == S2_USB_PROTO_MAGIC && mc.op == S2_USB_OP_FFT_SLIP) {
+                int32_t slip = (int32_t)mc.a0;
+                if (slip > -2048 && slip < 2048) {
+                    agc->pending_slip += slip;
+                }
+            } else if (mc.magic == S2_USB_PROTO_MAGIC && mc.op == S2_USB_OP_DSP_HALT) {
+                agc->stop_req = 1u;
+            }
+        }
+        (void)s2_dwc3_bulk_rx_arm(&g_usb, 1024u);
+    }
+}
+
+static inline uint32_t midstream_ctl_finish(struct midstream_agc *agc)
+{
+    if (agc->strobe_active || S2_REG32(S2_L1C_AMT_TRAMP_CTL) == S2_L1C_AMT_CTL_ONESHOT_AC) {
+        s2_l1c_tramp_set_ctl(0xadu);
+        agc->strobe_active = 0u;
+    }
+    return S2_REG32(S2_L1C_AMT_TRAMP_SHOTS) - agc->shots0;
+}
+
+/* Kick a DSP RPC asynchronously (non-blocking) so AP can overlap copies & USB polling with DSP execution. */
+static inline void dsp_kick_async4(volatile struct s2_dsp_rpc_mbox *mb, uint32_t op,
+                                   uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    mb->a0     = a0;
+    mb->a1     = a1;
+    mb->a2     = a2;
+    mb->a3     = a3;
+    mb->a4     = 0u;
+    mb->status = 0u;
+    cm7_dsb();
+    mb->cmd_op = op;
+    cm7_dsb();
+}
+
+static inline int dsp_wait_done_poll_usb(volatile struct s2_dsp_rpc_mbox *mb)
+{
+    uint32_t spins = 2000000u;
+    while (mb->cmd_op != 0u && --spins) {
+        (void)s2_dwc3_poll(&g_usb);
+    }
+    cm7_dsb();
+    if (mb->cmd_op != 0u) return -3;
+    return (mb->status == S2_DSP_RPC_STATUS_OK) ? 0 : -4;
+}
+
+static inline int dsp_rpc_usb(volatile struct s2_dsp_rpc_mbox *mb, uint32_t op,
+                              uint32_t a0, uint32_t a1, uint32_t a2)
+{
+    dsp_kick_async4(mb, op, a0, a1, a2, 0u);
+    return dsp_wait_done_poll_usb(mb);
+}
+
+static inline int dsp_rpc_usb4(volatile struct s2_dsp_rpc_mbox *mb, uint32_t op,
+                               uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    dsp_kick_async4(mb, op, a0, a1, a2, a3);
+    return dsp_wait_done_poll_usb(mb);
+}
+
+/*
+ * Phase C-Fast 2-Bank Async Overlapped DSP+AP HDZero Demodulation Engine!
+ *
+ * Uses clean-room CEVA-XC `OP_EXEC_BATCH (23)` + `OP_HDZ_GATHER (20)` + `OP_HDZ_MRC_COMBINE (21)`
+ * + `OP_HDZ_ROT_SLICE (22)` so:
+ *   - Only 1 single async `OP_EXEC_BATCH` RPC call is issued per 4-symbol bank (8 per 32-sym chunk!)
+ *   - Zero 4 KiB Y0/Y1/Z_MRC frames cross SHARERAM (only compact 64/148-bin GPRE + 92-bin GPST!)
+ *   - CEVA-XC `DDMA_OUT` writes sliced 448 B nibbles directly into USB TX `pkt_out[f].nib` (0 AP copy!)
+ *   - AP runs `pre_mrc_gathered` + `build_mrc_weights` + `prep_slice` on Bank `b^1` CONCURRENTLY
+ *     while CEVA-XC DSP executes `ROT_SLICE(b) + FE(b) + MRC_PREP(b)` on Bank `b`!
+ */
+#define DEM_DMEM_W0         0x00020000u /*  4 KiB: Q15 conj MRC weights W0[1024] (ANT2) */
+#define DEM_DMEM_W1         0x00021000u /*  4 KiB: Q15 conj MRC weights W1[1024] (ANT3) */
+#define DEM_DMEM_SCR        0x00022000u /*  4 KiB: FFT1024 scratch */
+#define DEM_DMEM_ROTSCR     0x00023000u /*  8 KiB: sub_hdz_rot_slice 6 KiB contiguous scratch */
+#define DEM_DMEM_GTBL_FULL  0x00025000u /* 592 B : 148-bin pre-MRC full gather table */
+#define DEM_DMEM_GTBL_FAST  0x00025280u /* 1024 B: 4 x 64-bin pre-MRC fast gather tables (stride 0x100) */
+#define DEM_DMEM_GTBL_POST  0x00025680u /* 368 B : 92-bin post-MRC gather table */
+#define DEM_DMEM_GTBL_TOTAL 0x00000800u /*  2 KiB: total gather table block */
+#define DEM_DMEM_BATCH      0x00026000u /* 1280 B: cmds[48] (+0x000), mrc_p[4] (+0x400), rot_p[4] (+0x480) */
+#define DEM_DMEM_BATCH_MRC  (DEM_DMEM_BATCH + 0x400u)
+#define DEM_DMEM_BATCH_ROT  (DEM_DMEM_BATCH + 0x480u)
+#define DEM_DMEM_BATCH_SZ   0x00000500u
+
+/* Two disjoint 120 KiB DSP DMEM banks (Bank 0 @ 0x30000, Bank 1 @ 0x50000; 4 symbols each!) */
+#define DEM_BANK_BASE(b)    (0x00030000u + ((b) * 0x00020000u))
+#define DEM_BANK_RAW(b)     (DEM_BANK_BASE(b) + 0x00000u) /* 36 KiB: 4 x 1056 x 8 B raw 2-ant IQ */
+#define DEM_BANK_X0(b)      (DEM_BANK_BASE(b) + 0x09000u) /* 16 KiB: 4 x 4 KiB ANT2 time */
+#define DEM_BANK_X1(b)      (DEM_BANK_BASE(b) + 0x0d000u) /* 16 KiB: 4 x 4 KiB ANT3 time */
+#define DEM_BANK_Y0(b)      (DEM_BANK_BASE(b) + 0x11000u) /* 16 KiB: 4 x 4 KiB ANT2 FFT (preserved!) */
+#define DEM_BANK_Y1(b)      (DEM_BANK_BASE(b) + 0x15000u) /* 16 KiB: 4 x 4 KiB ANT3 FFT (preserved!) */
+#define DEM_BANK_Z(b)       DEM_BANK_X0(b)                /* 16 KiB: 4 x 4 KiB Z_MRC (reuses dead X0!) */
+#define DEM_BANK_GPRE(b)    (DEM_BANK_BASE(b) + 0x19000u) /*  5 KiB: 4 x 0x500 (G0 +0x000, G1 +0x280) */
+#define DEM_BANK_GPST(b)    (DEM_BANK_BASE(b) + 0x1b000u) /* 1.2KiB: 4 x 0x140 (68 bins = 272 B) */
+#define DEM_BANK_NIB(b)     (DEM_BANK_BASE(b) + 0x1b800u) /* 1.7KiB: 4 x 0x1c0 (448 B nibbles) */
+#define DEM_GPRE_SYM_STRIDE 0x00000500u
+#define DEM_GPRE_ANT1_OFF   0x00000280u
+#define DEM_GPST_SYM_STRIDE 0x00000140u
+#define DEM_NIB_SYM_STRIDE  0x000001c0u
+
+/* Cacheable MPU R11 SHARERAM (0x73310000..0x7331FFFF, WB-WA):
+ *   - GPRE/GPST: DSP writes via DDMA_OUT, AP invalidates & reads at L1 speed!
+ *   - W0/W1:     AP writes directly at L1 speed, cleans 8 KiB via DCCMVAC, DSP reads via DDMA_IN! */
+#define DEM_SRAM_GPRE(b)    (0x73310000u + ((b) * 0x00002000u)) /* 5 KiB per bank (0x73310000..0x73313fff) */
+#define DEM_SRAM_GPST(b)    (0x73314000u + ((b) * 0x00001000u)) /* 1.5 KiB per bank (0x73314000..0x73315fff) */
+#define DEM_SRAM_W          0x73316000u                         /* 8 KiB WB-WA cacheable W0+W1! */
+#define DEM_SRAM_LOCK_Y0    0x73318000u /* 32 KiB: used once on initial detect_shift */
+
+/* Uncacheable SHARERAM (0x73320000..0x7332FFFF): tiny control blocks written sequentially by AP */
+#define DEM_SRAM_GTBLS      0x73322000u /*  2 KiB: gather index tables */
+#define DEM_SRAM_BATCH      0x73323000u /* 1280 B: OP_EXEC_BATCH command list + mrc_p + rot_p */
+
+struct s2_dem_bank_meta {
+    uint32_t n_syms;
+    uint32_t ap_pending;        /* number of symbols in this bank not yet processed by AP */
+    uint32_t has_mrc;           /* 1 if MRC_COMBINE + GATHER_POST already ran for this bank */
+    uint32_t need_rot_slice;    /* 1 if rot_p[0..n_syms-1] ready for DSP ROT_SLICE */
+    float    w_sc_ratio;        /* pending Q15 weight scale ratio applied when this bank entered MRC */
+    float    g_used;            /* exact g_baked value in W0/W1 when this bank ran MRC_COMBINE */
+    int      use_full[4];
+    uint8_t  pred_ph[4];
+    uint32_t pkt_axi[4];        /* destination SHARERAM address of struct s2_hdz_sym_pkt */
+    struct s2_hdz_rot_slice_params rot_p[4];
+};
+
+static uint8_t                 g_dem_post_half[S2_HDZ_POST_DATA_N];
+static uint32_t                g_dem_gtbls_uploaded;
+static uint32_t                g_dem_w_dirty;
+static int32_t                 g_dem_w_step;      /* -1 = idle, 0..21 = next incremental MRC step */
+static float                   g_dem_w_sc_ratio;  /* deferred pow_avg scale ratio until DSP consumes W */
+static float                   g_dem_w_dsp_g;     /* exact g_baked currently loaded in DSP DEM_DMEM_W0/W1 */
+static uint32_t                g_dem_g_jumped_cnt;
+static struct s2_dem_bank_meta g_dem_bank[2];
+
+static inline void s2_demod_reset_weights_state(uint32_t two_ant)
+{
+    int16_t *w0 = (int16_t *)(uintptr_t)DEM_SRAM_W;
+    int16_t *w1 = two_ant ? (int16_t *)(uintptr_t)(DEM_SRAM_W + 4096u) : (int16_t *)0;
+    s2_hdz_demod_zero_weights(&g_hdz_dem, w0, w1);
+    g_dem_w_dirty    = 0u;
+    g_dem_w_step     = -1;
+    g_dem_w_sc_ratio = 1.0f;
+    g_dem_w_dsp_g    = 0.0f;
+}
+
+static inline void s2_demod_bank_clear(uint32_t b)
+{
+    g_dem_bank[b].n_syms         = 0u;
+    g_dem_bank[b].ap_pending     = 0u;
+    g_dem_bank[b].has_mrc        = 0u;
+    g_dem_bank[b].need_rot_slice = 0u;
+    g_dem_bank[b].w_sc_ratio     = 1.0f;
+    g_dem_bank[b].g_used         = 0.0f;
+}
+
+static inline void dem_batch_push(struct s2_dsp_batch_cmd *cmds, uint32_t *nc,
+                                  uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    uint32_t i = (*nc)++;
+    cmds[i].op = op;
+    cmds[i].a0 = a0;
+    cmds[i].a1 = a1;
+    cmds[i].a2 = a2;
+    cmds[i].a3 = a3;
+}
+
+static int s2_demod_upload_gather_tables(volatile struct s2_dsp_rpc_mbox *mb)
+{
+    uint32_t *t_full = (uint32_t *)(uintptr_t)(DEM_SRAM_GTBLS + 0x000u);
+    uint32_t (*t_fast)[S2_HDZ_GATHER_PRE_FAST_N] =
+        (uint32_t (*)[S2_HDZ_GATHER_PRE_FAST_N])(uintptr_t)(DEM_SRAM_GTBLS + 0x280u);
+    uint32_t *t_post = (uint32_t *)(uintptr_t)(DEM_SRAM_GTBLS + 0x680u);
+    s2_hdz_demod_build_gather_tables(&g_hdz_dem, t_full, t_fast, t_post, g_dem_post_half);
+    cm7_dsb();
+    int drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_IN, DEM_SRAM_GTBLS, DEM_DMEM_GTBL_FULL, DEM_DMEM_GTBL_TOTAL);
+    if (drc == 0) g_dem_gtbls_uploaded = 1u;
+    return drc;
+}
+
+static void s2_demod_finish_weights_steps(int first_step, float g_cur, uint32_t two_ant)
+{
+    int16_t *w0 = (int16_t *)(uintptr_t)DEM_SRAM_W;
+    int16_t *w1 = two_ant ? (int16_t *)(uintptr_t)(DEM_SRAM_W + 4096u) : (int16_t *)0;
+    for (int st = first_step; st < 21; st++) {
+        s2_hdz_demod_build_mrc_step(&g_hdz_dem, st, g_cur, w0, w1);
+    }
+    cm7_dcache_clean_range(DEM_SRAM_W, two_ant ? 8192u : 4096u);
+    g_dem_w_sc_ratio *= (g_hdz_dem.last_w_ratio > 0.0f) ? g_hdz_dem.last_w_ratio : 1.0f;
+    g_hdz_dem.last_w_ratio = 1.0f;
+    g_dem_w_dirty = 1u;
+    g_dem_w_step  = -1;
+}
+
+/*
+ * Kick ONE async OP_EXEC_BATCH on DSP Bank `b`:
+ *   (a) If Bank `b` still holds Z_MRC awaiting ROT_SLICE (`need_rot_slice == 1`), run 4x ROT_SLICE
+ *       + DDMA_OUT nibbles directly into `pkt_axi[f] + 32` BEFORE overwriting Bank `b`!
+ *   (b) Run FE on `n_syms` (1..4): DDMA_IN raw -> DEINT -> [VSHL3] -> FFT1024 -> GATHER_PRE -> DDMA_OUT(GPRE).
+ *   (c) If `run_mrc && g_hdz_dem.weights_valid`, immediately run [opt DDMA_IN W] + MRC_COMBINE
+ *       + GATHER_POST(92) + DDMA_OUT(GPST) in the SAME batch!
+ */
+static void s2_demod_kick_bank_async(volatile struct s2_dsp_rpc_mbox *mb, uint32_t b,
+                                     uint32_t src_axi0, uint32_t len0,
+                                     uint32_t src_axi1, uint32_t len1,
+                                     uint32_t n_syms, uint32_t stride, uint32_t cp_skip,
+                                     uint32_t two_ant, uint32_t ant_word_off, uint32_t do_shl3,
+                                     uint32_t run_mrc, uint32_t pkt_base_axi)
+{
+    struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
+    struct s2_dsp_mrc_params *mp  = (struct s2_dsp_mrc_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x400u);
+    struct s2_hdz_rot_slice_params *rp = (struct s2_hdz_rot_slice_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x480u);
+    uint32_t nc = 0u;
+    struct s2_dem_bank_meta *bm = &g_dem_bank[b];
+
+    /* (a) Drain pending ROT_SLICE on Bank `b` (from step k-2) BEFORE reusing Bank `b`! */
+    if (bm->need_rot_slice) {
+        for (uint32_t f = 0u; f < bm->n_syms; f++) {
+            rp[f] = bm->rot_p[f];
+            dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_ROT_SLICE,
+                           DEM_DMEM_BATCH_ROT + f * (uint32_t)sizeof(struct s2_hdz_rot_slice_params), 0u, 0u, 0u);
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                           DEM_BANK_NIB(b) + f * DEM_NIB_SYM_STRIDE,
+                           bm->pkt_axi[f] + 32u, 448u, 0u);
+        }
+        bm->need_rot_slice = 0u;
+    }
+
+    /* Record metadata for the NEW `n_syms` entering Bank `b` */
+    bm->n_syms     = n_syms;
+    bm->ap_pending = n_syms;
+    bm->has_mrc    = 0u;
+    bm->w_sc_ratio = 1.0f;
+    for (uint32_t f = 0u; f < n_syms; f++) {
+        bm->pkt_axi[f] = pkt_base_axi + f * (uint32_t)sizeof(struct s2_hdz_sym_pkt);
+        uint32_t look = f + g_dem_bank[b ^ 1u].ap_pending;
+        s2_hdz_demod_predict_gather(&g_hdz_dem, look, &bm->use_full[f], &bm->pred_ph[f]);
+    }
+
+    /* (b) Front-end: DDMA_IN -> [VSHL3] -> Joint 2-Ant FFT1024 (or DEINT + FFT) -> GATHER_PRE -> DDMA_OUT */
+    if (len0 > 0u) {
+        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi0, DEM_BANK_RAW(b), len0, 0u);
+    }
+    if (len1 > 0u) {
+        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi1, DEM_BANK_RAW(b) + len0, len1, 0u);
+    }
+    if (two_ant) {
+        if (do_shl3 && (stride & 7u) == 0u && (cp_skip & 7u) == 0u) {
+            /* Zero-Deinterleave Fused-SHL3 Joint 2-Antenna 64x16 Interleaved Radix-4 FFT1024!
+             * Eliminates BOTH OP_DEINT_2ANT AND OP_VSHL3_16 completely (~14.8 us vs 22.9 us!). */
+            for (uint32_t f = 0u; f < n_syms; f++) {
+                uint32_t sym_byte = (f * stride + cp_skip) << 3;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_FFT1024_2ANT,
+                               DEM_BANK_RAW(b) + sym_byte,
+                               DEM_BANK_Y0(b) + (f << 12),
+                               DEM_BANK_Y1(b) + (f << 12),
+                               DEM_BANK_X1(b)); /* 16 KiB scratch (T + SCR_AB) */
+            }
+        } else {
+            for (uint32_t f = 0u; f < n_syms; f++) {
+                uint32_t sym_byte = (f * stride + cp_skip) << 3;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_DEINT_2ANT,
+                               DEM_BANK_RAW(b) + sym_byte,
+                               DEM_BANK_X0(b) + (f << 12), 1024u,
+                               DEM_BANK_X1(b) + (f << 12));
+            }
+            if (do_shl3) {
+                dem_batch_push(cmds, &nc, S2_DSP_OP_VSHL3_16, DEM_BANK_X0(b), DEM_BANK_X0(b), n_syms << 10, 0u);
+                dem_batch_push(cmds, &nc, S2_DSP_OP_VSHL3_16, DEM_BANK_X1(b), DEM_BANK_X1(b), n_syms << 10, 0u);
+            }
+            for (uint32_t f = 0u; f < n_syms; f++) {
+                dem_batch_push(cmds, &nc, S2_DSP_OP_FFT1024,
+                               DEM_BANK_X0(b) + (f << 12), DEM_BANK_Y0(b) + (f << 12), DEM_DMEM_SCR, 0u);
+                dem_batch_push(cmds, &nc, S2_DSP_OP_FFT1024,
+                               DEM_BANK_X1(b) + (f << 12), DEM_BANK_Y1(b) + (f << 12), DEM_DMEM_SCR, 0u);
+            }
+        }
+        if (g_dem_gtbls_uploaded) {
+            for (uint32_t f = 0u; f < n_syms; f++) {
+                uint32_t gcnt = bm->use_full[f] ? S2_HDZ_GATHER_PRE_FULL_N : S2_HDZ_GATHER_PRE_FAST_N;
+                uint32_t gtbl = bm->use_full[f] ? DEM_DMEM_GTBL_FULL : (DEM_DMEM_GTBL_FAST + ((uint32_t)bm->pred_ph[f] << 8));
+                uint32_t gdst = DEM_BANK_GPRE(b) + f * DEM_GPRE_SYM_STRIDE;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER, DEM_BANK_Y0(b) + (f << 12), gdst, gcnt, gtbl);
+                dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER, DEM_BANK_Y1(b) + (f << 12), gdst + DEM_GPRE_ANT1_OFF, gcnt, gtbl);
+            }
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                           DEM_BANK_GPRE(b), DEM_SRAM_GPRE(b), n_syms * DEM_GPRE_SYM_STRIDE, 0u);
+        } else {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT, DEM_BANK_Y0(b), DEM_SRAM_LOCK_Y0, n_syms << 12, 0u);
+        }
+    } else {
+        for (uint32_t f = 0u; f < n_syms; f++) {
+            uint32_t sym_byte = (f * stride + cp_skip) << 3;
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DEINT_W0,
+                           DEM_BANK_RAW(b) + sym_byte + (ant_word_off << 2),
+                           DEM_BANK_X0(b) + (f << 12), 1024u, 0u);
+        }
+        if (do_shl3) {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_VSHL3_16, DEM_BANK_X0(b), DEM_BANK_X0(b), n_syms << 10, 0u);
+        }
+        for (uint32_t f = 0u; f < n_syms; f++) {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_FFT1024,
+                           DEM_BANK_X0(b) + (f << 12), DEM_BANK_Y0(b) + (f << 12), DEM_DMEM_SCR, 0u);
+        }
+        if (g_dem_gtbls_uploaded) {
+            for (uint32_t f = 0u; f < n_syms; f++) {
+                uint32_t gcnt = bm->use_full[f] ? S2_HDZ_GATHER_PRE_FULL_N : S2_HDZ_GATHER_PRE_FAST_N;
+                uint32_t gtbl = bm->use_full[f] ? DEM_DMEM_GTBL_FULL : (DEM_DMEM_GTBL_FAST + ((uint32_t)bm->pred_ph[f] << 8));
+                uint32_t gdst = DEM_BANK_GPRE(b) + f * DEM_GPRE_SYM_STRIDE;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER, DEM_BANK_Y0(b) + (f << 12), gdst, gcnt, gtbl);
+            }
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                           DEM_BANK_GPRE(b), DEM_SRAM_GPRE(b), n_syms * DEM_GPRE_SYM_STRIDE, 0u);
+        } else {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT, DEM_BANK_Y0(b), DEM_SRAM_LOCK_Y0, n_syms << 12, 0u);
+        }
+    }
+
+    /* (c) Speculative MRC_COMBINE + GATHER_POST(68) in the SAME batch when weights are already valid! */
+    if (run_mrc && g_dem_gtbls_uploaded && g_hdz_dem.weights_valid) {
+        if (g_dem_w_dirty) {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, DEM_SRAM_W, DEM_DMEM_W0, two_ant ? 8192u : 4096u, 0u);
+            g_dem_w_dirty    = 0u;
+            bm->w_sc_ratio   = g_dem_w_sc_ratio;
+            g_dem_w_sc_ratio = 1.0f;
+            g_dem_w_dsp_g    = g_hdz_dem.g_baked;
+        }
+        for (uint32_t f = 0u; f < n_syms; f++) {
+            if (two_ant) {
+                mp[f].y0_dmem = DEM_BANK_Y0(b) + (f << 12);
+                mp[f].w0_dmem = DEM_DMEM_W0;
+                mp[f].y1_dmem = DEM_BANK_Y1(b) + (f << 12);
+                mp[f].w1_dmem = DEM_DMEM_W1;
+                mp[f].z_dmem  = DEM_BANK_Z(b) + (f << 12);
+                mp[f].n_bins  = 1024u;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_MRC_COMBINE,
+                               DEM_DMEM_BATCH_MRC + f * (uint32_t)sizeof(struct s2_dsp_mrc_params), 0u, 0u, 0u);
+            } else {
+                dem_batch_push(cmds, &nc, S2_DSP_OP_CMUL_CONJ,
+                               DEM_DMEM_W0, DEM_BANK_Y0(b) + (f << 12), 1024u, 0u);
+            }
+            dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER,
+                           (two_ant ? DEM_BANK_Z(b) : DEM_BANK_Y0(b)) + (f << 12),
+                           DEM_BANK_GPST(b) + f * DEM_GPST_SYM_STRIDE,
+                           S2_HDZ_GATHER_POST_N, DEM_DMEM_GTBL_POST);
+        }
+        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                       DEM_BANK_GPST(b), DEM_SRAM_GPST(b), n_syms * DEM_GPST_SYM_STRIDE, 0u);
+        bm->has_mrc = 1u;
+        bm->g_used  = g_dem_w_dsp_g;
+    }
+
+    cm7_dsb();
+    dsp_kick_async4(mb, S2_DSP_OP_EXEC_BATCH, DEM_DMEM_BATCH, nc, DEM_SRAM_BATCH, DEM_DMEM_BATCH_SZ);
+}
+
+/* Flush any pending ROT_SLICE on Bank `b` synchronously (used at end of DEMOD_BATCH or before USB TX) */
+static int s2_demod_flush_rot_slice(volatile struct s2_dsp_rpc_mbox *mb, uint32_t b)
+{
+    struct s2_dem_bank_meta *bm = &g_dem_bank[b];
+    if (!bm->need_rot_slice) return 0;
+    struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
+    struct s2_hdz_rot_slice_params *rp = (struct s2_hdz_rot_slice_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x480u);
+    uint32_t nc = 0u;
+    for (uint32_t f = 0u; f < bm->n_syms; f++) {
+        rp[f] = bm->rot_p[f];
+        dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_ROT_SLICE,
+                       DEM_DMEM_BATCH_ROT + f * (uint32_t)sizeof(struct s2_hdz_rot_slice_params), 0u, 0u, 0u);
+        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                       DEM_BANK_NIB(b) + f * DEM_NIB_SYM_STRIDE,
+                       bm->pkt_axi[f] + 32u, 448u, 0u);
+    }
+    bm->need_rot_slice = 0u;
+    cm7_dsb();
+    return dsp_rpc_usb4(mb, S2_DSP_OP_EXEC_BATCH, DEM_DMEM_BATCH, nc, DEM_SRAM_BATCH, DEM_DMEM_BATCH_SZ);
+}
+
+/*
+ * Run AP processing on Bank `b` (runs CONCURRENTLY with DSP operating on Bank `b^1`!):
+ *   - Invalidates tiny 5 KiB GPRE + 1.5 KiB GPST cache lines
+ *   - Runs `pre_mrc_gathered` (4 syms) + optional `build_mrc_weights`
+ *   - If `has_mrc == 1`, immediately runs `prep_slice` (writes 32 B pkt headers + fills `rot_p[0..3]`)!
+ *   - Returns 1 if `has_mrc == 0` (cold-start bootstrap bank needs synchronous MRC_PREP after DSP finishes).
+ */
+static int s2_demod_ap_process_bank(uint32_t b, uint32_t two_ant,
+                                    float c_out[4], float g_out[4], int good_out[4],
+                                    uint8_t ph_out[4], float bp_out[4], uint32_t idx_out[4],
+                                    int32_t *slip_sum_io, uint32_t *ap_cyc_io)
+{
+    struct s2_dem_bank_meta *bm = &g_dem_bank[b];
+    if (bm->ap_pending == 0u) return 0;
+    bm->ap_pending = 0u;
+
+    uint32_t ta0 = cm7_cycles();
+    cm7_dcache_invalidate_range(DEM_SRAM_GPRE(b), bm->n_syms * DEM_GPRE_SYM_STRIDE);
+    if (bm->has_mrc) {
+        cm7_dcache_invalidate_range(DEM_SRAM_GPST(b), bm->n_syms * DEM_GPST_SYM_STRIDE);
+    }
+
+    float old_gb = g_hdz_dem.g_baked;
+    int any_need_w = 0;
+    float g_sum = 0.0f;
+    uint32_t g_cnt = 0u;
+    for (uint32_t f = 0u; f < bm->n_syms; f++) {
+        uint32_t gbase = DEM_SRAM_GPRE(b) + f * DEM_GPRE_SYM_STRIDE;
+        const int16_t *g0 = (const int16_t *)(uintptr_t)gbase;
+        const int16_t *g1 = two_ant ? (const int16_t *)(uintptr_t)(gbase + DEM_GPRE_ANT1_OFF) : (const int16_t *)0;
+        int need_w = 0, slip_f = 0;
+        s2_hdz_demod_pre_mrc_gathered(&g_hdz_dem, g0, g1, bm->use_full[f], bm->pred_ph[f],
+                                      &c_out[f], &g_out[f], &good_out[f], &ph_out[f], &bp_out[f],
+                                      &need_w, &slip_f, &idx_out[f]);
+        *slip_sum_io += slip_f;
+        if (good_out[f]) { g_sum += g_out[f]; g_cnt++; }
+        if (need_w) { any_need_w = 1; }
+    }
+    float avg_g = (g_cnt > 0u) ? (g_sum / (float)g_cnt) : g_out[bm->n_syms - 1u];
+
+    /* Hardware `sub_hdz_rot_slice` removes residual slope dg = g - bm->g_used per symbol at ZERO extra cycles!
+     * No synchronous g_jumped re-equalization spikes ever needed; background incremental slope refresh keeps |dg| tiny! */
+    if (bm->has_mrc) {
+        if (bm->w_sc_ratio != 1.0f) {
+            if (g_hdz_dem.pow_avg > 1.0f) {
+                g_hdz_dem.pow_avg *= bm->w_sc_ratio * bm->w_sc_ratio;
+            }
+            bm->w_sc_ratio = 1.0f;
+        }
+        uint32_t z_base = two_ant ? DEM_BANK_Z(b) : DEM_BANK_Y0(b);
+        for (uint32_t f = 0u; f < bm->n_syms; f++) {
+            const int16_t *zp = (const int16_t *)(uintptr_t)(DEM_SRAM_GPST(b) + f * DEM_GPST_SYM_STRIDE);
+            struct s2_hdz_sym_pkt *pkt = (struct s2_hdz_sym_pkt *)(uintptr_t)bm->pkt_axi[f];
+            struct s2_hdz_rot_slice_params *rp = &bm->rot_p[f];
+            rp->z_mrc_dmem   = z_base + (f << 12);
+            rp->nib_out_dmem = DEM_BANK_NIB(b) + f * DEM_NIB_SYM_STRIDE;
+            rp->scratch_dmem = DEM_DMEM_ROTSCR;
+            float dg = g_out[f] - bm->g_used;
+            s2_hdz_demod_prep_slice_dg(&g_hdz_dem, zp, g_dem_post_half,
+                                       c_out[f], dg, good_out[f], ph_out[f], bp_out[f], idx_out[f], pkt, rp);
+        }
+        bm->need_rot_slice = 1u;
+        cm7_dsb();
+    }
+
+    /* Incremental 21-step MRC weight scheduler (~21 us/bank hidden behind DSP, zero overrun spike!) */
+    int early_lock = (any_need_w && idx_out[bm->n_syms - 1u] <= 8u) ? 1 : 0;
+    if (!g_hdz_dem.weights_valid || early_lock) {
+        /* Cold start ONLY (sym 0 and sym 4 once all 4 comb phases arrive): build immediately */
+        s2_demod_finish_weights_steps(0, avg_g, two_ant);
+    } else {
+        if (any_need_w && g_dem_w_step < 0) {
+            g_dem_w_step = 0;
+        } else if (g_dem_w_step < 0 && g_cnt >= 2u && s2_fabsf(avg_g - old_gb) > 0.0020f) {
+            /* Gentle background 9-bank incremental slope recentering (zero spike!) */
+            g_dem_w_step = 13;
+        }
+        if (g_dem_w_step >= 0) {
+            if (g_dem_w_step < 21) {
+                int16_t *w0 = (int16_t *)(uintptr_t)DEM_SRAM_W;
+                int16_t *w1 = two_ant ? (int16_t *)(uintptr_t)(DEM_SRAM_W + 4096u) : (int16_t *)0;
+                s2_hdz_demod_build_mrc_step(&g_hdz_dem, (int)g_dem_w_step, avg_g, w0, w1);
+                g_dem_w_step++;
+            } else {
+                /* Step 21: clean 8 KiB W0/W1 cache lines to SHARERAM & publish to DSP */
+                cm7_dcache_clean_range(DEM_SRAM_W, two_ant ? 8192u : 4096u);
+                g_dem_w_sc_ratio *= (g_hdz_dem.last_w_ratio > 0.0f) ? g_hdz_dem.last_w_ratio : 1.0f;
+                g_hdz_dem.last_w_ratio = 1.0f;
+                g_dem_w_dirty = 1u;
+                g_dem_w_step  = -1;
+            }
+        }
+    }
+    *ap_cyc_io += cm7_cycles() - ta0;
+    return bm->has_mrc ? 0 : 1;
+}
+
+/* Cold-start helper: runs MRC_PREP synchronously on Bank `b` (ONLY on very first bank after init/relock!) */
+static int s2_demod_finish_bootstrap_bank(volatile struct s2_dsp_rpc_mbox *mb, uint32_t b, uint32_t two_ant,
+                                          const float c_in[4], const int good_in[4],
+                                          const uint8_t ph_in[4], const float bp_in[4], const uint32_t idx_in[4],
+                                          uint32_t *dsp_cyc_io, uint32_t *ap_cyc_io)
+{
+    struct s2_dem_bank_meta *bm = &g_dem_bank[b];
+    struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
+    struct s2_dsp_mrc_params *mp  = (struct s2_dsp_mrc_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x400u);
+    uint32_t nc = 0u;
+    if (g_dem_w_dirty) {
+        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, DEM_SRAM_W, DEM_DMEM_W0, two_ant ? 8192u : 4096u, 0u);
+        g_dem_w_dirty    = 0u;
+        bm->w_sc_ratio   = g_dem_w_sc_ratio;
+        g_dem_w_sc_ratio = 1.0f;
+        g_dem_w_dsp_g    = g_hdz_dem.g_baked;
+    }
+    for (uint32_t f = 0u; f < bm->n_syms; f++) {
+        if (two_ant) {
+            mp[f].y0_dmem = DEM_BANK_Y0(b) + (f << 12);
+            mp[f].w0_dmem = DEM_DMEM_W0;
+            mp[f].y1_dmem = DEM_BANK_Y1(b) + (f << 12);
+            mp[f].w1_dmem = DEM_DMEM_W1;
+            mp[f].z_dmem  = DEM_BANK_Z(b) + (f << 12);
+            mp[f].n_bins  = 1024u;
+            dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_MRC_COMBINE,
+                           DEM_DMEM_BATCH_MRC + f * (uint32_t)sizeof(struct s2_dsp_mrc_params), 0u, 0u, 0u);
+        } else {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_CMUL_CONJ,
+                           DEM_DMEM_W0, DEM_BANK_Y0(b) + (f << 12), 1024u, 0u);
+        }
+        dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER,
+                       (two_ant ? DEM_BANK_Z(b) : DEM_BANK_Y0(b)) + (f << 12),
+                       DEM_BANK_GPST(b) + f * DEM_GPST_SYM_STRIDE,
+                       S2_HDZ_GATHER_POST_N, DEM_DMEM_GTBL_POST);
+    }
+    dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                   DEM_BANK_GPST(b), DEM_SRAM_GPST(b), bm->n_syms * DEM_GPST_SYM_STRIDE, 0u);
+    cm7_dsb();
+
+    uint32_t td = cm7_cycles();
+    int drc = dsp_rpc_usb4(mb, S2_DSP_OP_EXEC_BATCH, DEM_DMEM_BATCH, nc, DEM_SRAM_BATCH, DEM_DMEM_BATCH_SZ);
+    *dsp_cyc_io += cm7_cycles() - td;
+    if (drc != 0) return drc;
+
+    uint32_t ta = cm7_cycles();
+    cm7_dcache_invalidate_range(DEM_SRAM_GPST(b), bm->n_syms * DEM_GPST_SYM_STRIDE);
+    if (bm->w_sc_ratio != 1.0f) {
+        if (g_hdz_dem.pow_avg > 1.0f) {
+            g_hdz_dem.pow_avg *= bm->w_sc_ratio * bm->w_sc_ratio;
+        }
+        bm->w_sc_ratio = 1.0f;
+    }
+    uint32_t z_base = two_ant ? DEM_BANK_Z(b) : DEM_BANK_Y0(b);
+    for (uint32_t f = 0u; f < bm->n_syms; f++) {
+        const int16_t *zp = (const int16_t *)(uintptr_t)(DEM_SRAM_GPST(b) + f * DEM_GPST_SYM_STRIDE);
+        struct s2_hdz_sym_pkt *pkt = (struct s2_hdz_sym_pkt *)(uintptr_t)bm->pkt_axi[f];
+        struct s2_hdz_rot_slice_params *rp = &bm->rot_p[f];
+        rp->z_mrc_dmem   = z_base + (f << 12);
+        rp->nib_out_dmem = DEM_BANK_NIB(b) + f * DEM_NIB_SYM_STRIDE;
+        rp->scratch_dmem = DEM_DMEM_ROTSCR;
+        s2_hdz_demod_prep_slice(&g_hdz_dem, zp, g_dem_post_half,
+                                c_in[f], good_in[f], ph_in[f], bp_in[f], idx_in[f], pkt, rp);
+    }
+    bm->has_mrc        = 1u;
+    bm->need_rot_slice = 1u;
+    cm7_dsb();
+    *ap_cyc_io += cm7_cycles() - ta;
+    return 0;
+}
+
+/* Cold-start helper: detect integer `sh`, upload gather tables, and gather already-computed Y0/Y1 in Bank `b` */
+static int s2_demod_lock_and_gather_bank(volatile struct s2_dsp_rpc_mbox *mb, uint32_t b, uint32_t two_ant,
+                                         uint32_t *dsp_cyc_io, uint32_t *ap_cyc_io)
+{
+    struct s2_dem_bank_meta *bm = &g_dem_bank[b];
+    uint32_t ta = cm7_cycles();
+    cm7_dcache_invalidate_range(DEM_SRAM_LOCK_Y0, bm->n_syms << 12);
+    (void)s2_hdz_demod_detect_shift(&g_hdz_dem, (const int16_t *)(uintptr_t)DEM_SRAM_LOCK_Y0, bm->n_syms);
+    *ap_cyc_io += cm7_cycles() - ta;
+
+    uint32_t td = cm7_cycles();
+    int drc = s2_demod_upload_gather_tables(mb);
+    if (drc != 0) { *dsp_cyc_io += cm7_cycles() - td; return drc; }
+
+    struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
+    uint32_t nc = 0u;
+    for (uint32_t f = 0u; f < bm->n_syms; f++) {
+        bm->use_full[f] = 1;
+        bm->pred_ph[f]  = 0u;
+        uint32_t gdst = DEM_BANK_GPRE(b) + f * DEM_GPRE_SYM_STRIDE;
+        dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER,
+                       DEM_BANK_Y0(b) + (f << 12), gdst, S2_HDZ_GATHER_PRE_FULL_N, DEM_DMEM_GTBL_FULL);
+        if (two_ant) {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_HDZ_GATHER,
+                           DEM_BANK_Y1(b) + (f << 12), gdst + DEM_GPRE_ANT1_OFF,
+                           S2_HDZ_GATHER_PRE_FULL_N, DEM_DMEM_GTBL_FULL);
+        }
+    }
+    dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_OUT,
+                   DEM_BANK_GPRE(b), DEM_SRAM_GPRE(b), bm->n_syms * DEM_GPRE_SYM_STRIDE, 0u);
+    cm7_dsb();
+    drc = dsp_rpc_usb4(mb, S2_DSP_OP_EXEC_BATCH, DEM_DMEM_BATCH, nc, DEM_SRAM_BATCH, DEM_DMEM_BATCH_SZ);
+    *dsp_cyc_io += cm7_cycles() - td;
+    return drc;
+}
+
+static inline volatile struct s2_cp_mailbox *cp_mbox(void)
+{
+    return (volatile struct s2_cp_mailbox *)(uintptr_t)S2_CP_MAILBOX_GLOBAL;
+}
+
+static int cp_mbox_call(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                        uint32_t *st, uint32_t *v0, uint32_t *v1, uint32_t *v2, uint32_t *v3)
+{
+    volatile struct s2_cp_mailbox *mb = cp_mbox();
+    if (mb->magic != S2_CP_MAILBOX_MAGIC) {
+        if (st) *st = 0xe00000f0u;
+        return -1;
+    }
+    uint32_t seq = g_cp_seq++;
+    mb->cmd_op   = op;
+    mb->cmd_arg0 = a0;
+    mb->cmd_arg1 = a1;
+    mb->cmd_arg2 = a2;
+    mb->cmd_arg3 = a3;
+    cm7_dsb();
+    mb->cmd_seq  = seq;
+    cm7_dsb();
+
+    /* Keep polling DWC3 events while waiting on CP so USB3 link stays responsive */
+    uint32_t spins = 30000000u;
+    while (mb->rsp_seq != seq && --spins) {
+        (void)s2_dwc3_poll(&g_usb);
+    }
+    if (mb->rsp_seq != seq) {
+        if (st) *st = 0xe00000f1u;
+        return -2;
+    }
+    if (st) *st = mb->rsp_status;
+    if (v0) *v0 = mb->rsp_val0;
+    if (v1) *v1 = mb->rsp_val1;
+    if (v2) *v2 = mb->rsp_val2;
+    if (v3) *v3 = mb->rsp_val3;
+    return 0;
+}
+
+
+/* Synchronous zero-copy bulk IN transfer on EP1 IN (0x81) from AXI address `addr`. */
+static int usb_send_sync(uint32_t axi_addr, uint32_t len)
+{
+    uint32_t off = 0u;
+    while (off < len) {
+        uint32_t chunk = len - off;
+        if (chunk > 0x00040000u) chunk = 0x00040000u; /* 256 KiB per DWC3 burst */
+        if (s2_dwc3_bulk_tx_start(&g_usb, axi_addr + off, chunk) != 0) return -1;
+        uint32_t spins = 40000000u;
+        while (g_usb.ep1_in_busy && g_usb.configured && --spins) {
+            (void)s2_dwc3_poll(&g_usb);
+        }
+        if (g_usb.ep1_in_busy || !g_usb.configured) return -2;
+        off += chunk;
+    }
+    return 0;
+}
+
+static void send_rsp(const struct s2_usb_rsp *rsp)
+{
+    volatile uint8_t *dst = g_usb.dma->bulk_tx_buf;
+    const uint8_t *src = (const uint8_t *)rsp;
+    for (uint32_t i = 0u; i < sizeof(*rsp); i++) dst[i] = src[i];
+    cm7_dsb();
+    (void)usb_send_sync((uint32_t)(uintptr_t)dst, (uint32_t)sizeof(*rsp));
+}
+
+static int mem_range_valid(uint32_t addr, uint32_t len, int is_write)
+{
+    if (len < 4u || len > 0x00040000u || (addr & 3u) != 0u || (len & 3u) != 0u) return 0;
+    uint32_t end = addr + len;
+    if (end < addr) return 0;
+    if (s2_addr_is_tx_forbidden(addr) || s2_addr_is_tx_forbidden(end - 1u)) return 0;
+    /* DSP DMEM (512 KiB) */
+    if (addr >= S2_DSP_MEM_GLOBAL && end <= S2_DSP_MEM_GLOBAL + S2_DSP_MEM_SIZE) return 1;
+    /* SHARERAM: writes restricted to staging/ring tail [0x73200000..0x73400000], reads full 4 MiB */
+    uint32_t sram_lo = is_write ? 0x73200000u : S2_SHARERAM_BASE;
+    if (addr >= sram_lo && end <= S2_SHARERAM_BASE + S2_SHARERAM_SIZE) return 1;
+    return 0;
+}
+
+static int usb_recv_sync(uint32_t axi_addr, uint32_t len)
+{
+    uint32_t got = 0u;
+    while (got < len) {
+        uint32_t rem = len - got;
+        uint32_t chunk = (rem > 16384u) ? 16384u : rem;
+        if (s2_dwc3_bulk_rx_start(&g_usb, axi_addr + got, chunk) != 0) return -1;
+        uint32_t spins = 40000000u;
+        while (g_usb.ep1_out_busy && g_usb.configured && --spins) {
+            (void)s2_dwc3_poll(&g_usb);
+        }
+        if (g_usb.ep1_out_busy || !g_usb.configured || !g_usb.ep1_out_done) return -2;
+        g_usb.ep1_out_done = 0u;
+        uint32_t n = g_usb.ep1_out_len;
+        if (n == 0u) return -3;
+        got += (n > rem) ? rem : n;
+    }
+    cm7_dsb();
+    return 0;
+}
+
+static void handle_usb_cmd(const struct s2_usb_cmd *c)
+{
+    struct s2_usb_rsp rsp;
+    rsp.magic     = S2_USB_PROTO_MAGIC;
+    rsp.op        = c->op;
+    rsp.status    = 0u;
+    rsp.v0        = 0u;
+    rsp.v1        = 0u;
+    rsp.v2        = 0u;
+    rsp.v3        = 0u;
+    rsp.extra_len = 0u;
+
+    if (c->magic != S2_USB_PROTO_MAGIC) {
+        rsp.status = 0xe0000001u;
+        send_rsp(&rsp);
+        return;
+    }
+
+    switch (c->op) {
+    case S2_USB_OP_PING: {
+        volatile struct s2_cp_mailbox *mb = cp_mbox();
+        rsp.v0 = S2_REG32(CM7_SCB_CPUID);
+        rsp.v1 = g_usb.gsnpsid;
+        rsp.v2 = (g_usb.speed << 16) | ((mb->magic == S2_CP_MAILBOX_MAGIC) ? mb->ipc_ready : 0u);
+        rsp.v3 = (mb->magic == S2_CP_MAILBOX_MAGIC) ? mb->heartbeat : 0u;
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_BENCH_TX: {
+        uint32_t total = c->a0 ? c->a0 : (8u * 1024u * 1024u);
+        if (total > 32u * 1024u * 1024u) total = 32u * 1024u * 1024u;
+        total &= ~1023u;
+        if (total < 4096u) total = 4096u;
+
+        /* Seed 256 KiB SHARERAM source block with deterministic pattern */
+        uint32_t blk = 0x40000u;
+        S2_REG32(S2_IQ_RING_SAFE_BASE + 0u) = 0x53325533u;
+        S2_REG32(S2_IQ_RING_SAFE_BASE + 4u) = total;
+        S2_REG32(S2_IQ_RING_SAFE_BASE + blk - 4u) = 0xa5a55a5au;
+        cm7_dsb();
+
+        rsp.v0        = S2_IQ_RING_SAFE_BASE;
+        rsp.v1        = g_usb.speed;
+        rsp.extra_len = total;
+        send_rsp(&rsp);
+
+        uint32_t rem = total;
+        while (rem > 0u) {
+            uint32_t chunk = (rem > blk) ? blk : rem;
+            if (usb_send_sync(S2_IQ_RING_SAFE_BASE, chunk) != 0) break;
+            rem -= chunk;
+        }
+        break;
+    }
+
+    case S2_USB_OP_CP_KICK: {
+        volatile struct s2_cp_mailbox *mb = cp_mbox();
+        if (mb->magic != S2_CP_MAILBOX_MAGIC) {
+            s2_kick_cp_from_reset();
+            for (uint32_t w = 0u; w < 50u && mb->magic != S2_CP_MAILBOX_MAGIC; w++) {
+                (void)s2_dwc3_poll(&g_usb);
+                cm7_delay_cycles(400000u);
+            }
+        }
+        rsp.v0 = mb->magic;
+        rsp.v1 = mb->ipc_ready;
+        rsp.v2 = mb->heartbeat;
+        rsp.status = (mb->magic == S2_CP_MAILBOX_MAGIC) ? 0u : 0xe00000f2u;
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_AMT_MODE:
+        (void)cp_mbox_call(S2_CP_CMD_AMT_MODE, c->a0, 0u, 0u, 0u,
+                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        send_rsp(&rsp);
+        break;
+
+    case S2_USB_OP_AMT_TUNE:
+        (void)cp_mbox_call(S2_CP_CMD_AMT_RX_TUNE, c->a0, c->a1, c->a2, c->a3,
+                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        send_rsp(&rsp);
+        break;
+
+
+    case S2_USB_OP_SET_GAIN:
+        (void)cp_mbox_call(S2_CP_CMD_SET_GAIN, c->a0, c->a1, 0u, 0u,
+                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        send_rsp(&rsp);
+        break;
+
+    case S2_USB_OP_IQ_CAPTURE: {
+        uint32_t ant_mask = (c->a0 & 0x0fu) ? (c->a0 & 0x0fu) : 0x04u;
+        uint32_t tap      = (c->a1 == 0u) ? 0u : 1u;
+        uint32_t nbytes   = c->a2 ? (c->a2 & ~0xfffu) : 0x40000u;
+        if (nbytes < 0x10000u) nbytes = 0x10000u;
+        if (nbytes > 0x100000u) nbytes = 0x100000u;
+
+        (void)cp_mbox_call(S2_CP_CMD_RXDFE_CAP, ant_mask, tap, nbytes, c->a3,
+                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        if (rsp.status == 0u) {
+            rsp.extra_len = nbytes;
+            send_rsp(&rsp);
+            /* Zero-copy USB 3.0 DMA straight from SHARERAM 0x73280000! */
+            (void)usb_send_sync(S2_IQ_RING_SAFE_BASE, nbytes);
+        } else {
+            send_rsp(&rsp);
+        }
+        break;
+    }
+
+    case S2_USB_OP_READ32:
+        if ((c->a0 & 3u) != 0u || s2_addr_is_tx_forbidden(c->a0)) {
+            rsp.status = 0xe0000005u;
+        } else {
+            rsp.v0 = S2_REG32(c->a0);
+            rsp.v1 = c->a0;
+        }
+        send_rsp(&rsp);
+        break;
+
+    case S2_USB_OP_SET_RX_FILTER:
+        (void)cp_mbox_call(S2_CP_CMD_SET_RX_FILTER, c->a0, c->a1, 0u, 0u,
+                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        send_rsp(&rsp);
+        break;
+
+    case S2_USB_OP_DSP_BOOT: {
+        /* Host uploads assets/dsp_boot.bin -> 0x73340000 and assets/dsp_rpc.bin -> 0x73350000 via MEM_WRITE */
+        uint32_t boot_cyc = 0u;
+        int rc = s2_dsp_rpc_boot((const uint8_t *)0, 0u, (const uint8_t *)0, 0u, &boot_cyc);
+        rsp.status = (rc == 0) ? 0u : 0xe0000100u;
+        rsp.v0     = s2_dsp_rpc_mbox()->magic;
+        rsp.v1     = boot_cyc;
+        rsp.v2     = S2_REG32(0x61001400u);
+        rsp.v3     = S2_REG32(S2_PMU_DSP_PLL_CTRL);
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_DSP_CALL: {
+        uint32_t exec_cyc = 0u;
+        uint32_t dsp_a3   = 0u;
+        if (c->a0 == S2_DSP_OP_CP_PROD) {
+            dsp_a3 = c->a1 + 4096u;
+        } else if (c->a0 == S2_DSP_OP_DEINT_2ANT || c->a0 == S2_DSP_OP_HDZ_GATHER) {
+            dsp_a3 = c->a2 + (c->a3 << 2);
+        } else if (c->a0 == S2_DSP_OP_HDZ_FFT1024_2ANT) {
+            dsp_a3 = c->a3 + 4096u;
+        }
+        int rc = s2_dsp_rpc_call(c->a0, c->a1, c->a2, c->a3, dsp_a3, 0u, &exec_cyc);
+        rsp.status = (rc == 0) ? 0u : (0xe0000110u | (uint32_t)(-rc));
+        rsp.v0     = exec_cyc;
+        rsp.v1     = s2_dsp_rpc_mbox()->status;
+        rsp.v2     = s2_dsp_rpc_mbox()->magic;
+        rsp.v3     = s2_dsp_rpc_mbox()->a4; /* scalar d0 return value saved by DSP dispatcher */
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_DSP_HALT:
+        s2_dsp_halt();
+        rsp.v0 = S2_REG32(S2_DSP_STALL_REG);
+        send_rsp(&rsp);
+        break;
+
+    case S2_USB_OP_MEM_WRITE: {
+        uint32_t dst_addr = c->a0;
+        uint32_t len      = c->a1;
+        if (!mem_range_valid(dst_addr, len, 1)) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+        /* Stage 1: ACK ready for bulk OUT payload */
+        rsp.v0 = dst_addr;
+        rsp.v1 = len;
+        send_rsp(&rsp);
+
+        /* Stage 2: Receive bulk OUT into DMA-visible scratch SRAM (0x61180000) and copy to target */
+        int rc = usb_recv_sync(S2_SDK_SCRATCH_SRAM, len);
+        if (rc == 0) {
+            volatile const uint32_t *src = (volatile const uint32_t *)(uintptr_t)S2_SDK_SCRATCH_SRAM;
+            volatile uint32_t *dst       = (volatile uint32_t *)(uintptr_t)dst_addr;
+            for (uint32_t i = 0u; i < (len >> 2); i++) {
+                dst[i] = src[i];
+            }
+            if (dst_addr < 0x73320000u && (dst_addr + len) > 0x73310000u) {
+                cm7_dcache_clean_range(dst_addr, len);
+            }
+            cm7_dsb();
+            rsp.status = 0u;
+            rsp.v0     = len;
+            rsp.v1     = dst_addr;
+        } else {
+            rsp.status = 0xe0000120u | (uint32_t)(-rc);
+            rsp.v0     = 0u;
+            rsp.v1     = dst_addr;
+        }
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_MEM_READ: {
+        uint32_t src_addr = c->a0;
+        uint32_t len      = c->a1;
+        if (!mem_range_valid(src_addr, len, 0)) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+        if (src_addr < 0x73320000u && (src_addr + len) > 0x73310000u) {
+            cm7_dcache_invalidate_range(src_addr, len);
+        }
+        volatile const uint32_t *src = (volatile const uint32_t *)(uintptr_t)src_addr;
+        volatile uint32_t *dst       = (volatile uint32_t *)(uintptr_t)S2_SDK_SCRATCH_SRAM;
+        for (uint32_t i = 0u; i < (len >> 2); i++) {
+            dst[i] = src[i];
+        }
+        cm7_dsb();
+        rsp.v0        = src_addr;
+        rsp.v1        = len;
+        rsp.extra_len = len;
+        send_rsp(&rsp);
+        (void)usb_send_sync(S2_SDK_SCRATCH_SRAM, len);
+        break;
+    }
+
+    case S2_USB_OP_AFE_PLL_WRITE: {
+        uint32_t off    = c->a0;
+        uint32_t val    = c->a1;
+        uint32_t relock = c->a2;
+        /* Strictly bound writes to AFE_PLL register bank 0x48058100..0x4805817c;
+         * never allow disabling 0x104 (1-bit PLL master enable) which kills USB/clocks. */
+        if ((off & 3u) != 0u || off < 0x100u || off > 0x17cu || (off == 0x104u && val != 1u)) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+        uint32_t lock_us = 0u;
+        if (relock) {
+            S2_REG32(S2_AFE_BASE + 0x100u) = 0u;
+            cm7_dsb();
+            uint32_t d0 = cm7_cycles();
+            while ((cm7_cycles() - d0) < 10u * 416u) {}
+        }
+        S2_REG32(S2_AFE_BASE + off) = val;
+        cm7_dsb();
+        if (relock) {
+            uint32_t d1 = cm7_cycles();
+            while ((cm7_cycles() - d1) < 10u * 416u) {}
+            uint32_t t0 = cm7_cycles();
+            S2_REG32(S2_AFE_BASE + 0x100u) = 1u;
+            cm7_dsb();
+            uint32_t locked = 0u;
+            while ((cm7_cycles() - t0) < 20000u * 416u) {
+                if ((S2_REG32(S2_AFE_BASE + 0x180u) & 1u) != 0u) {
+                    locked = 1u;
+                    break;
+                }
+            }
+            lock_us = (cm7_cycles() - t0) / 416u;
+            if (!locked) rsp.status = 0xe0000130u;
+        } else {
+            uint32_t d2 = cm7_cycles();
+            while ((cm7_cycles() - d2) < 20u * 416u) {}
+        }
+        rsp.v0 = S2_REG32(S2_AFE_BASE + 0x180u);
+        rsp.v1 = lock_us;
+        rsp.v2 = S2_REG32(S2_AFE_BASE + off);
+        rsp.v3 = S2_REG32(S2_PMU_BB_PLL_CTRL);
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_RXDFE_RESAMP_WRITE: {
+        uint32_t fs_hz = (c->a0 == 0u) ? 30720000u : c->a0;
+        /* Signature-verify adjacent fixed L1C ITCM literals around 0x71015dbc (Goggles 3):
+         *   0x71015db8 = 61440000 (bw=4), 0x71015dbc = 30720000 (bw=5), 0x71015dc0 = 15360000 (bw=6) */
+        if (S2_REG32(0x71015db8u) != 61440000u || S2_REG32(0x71015dc0u) != 15360000u) {
+            rsp.status = 0xe0000140u;
+            send_rsp(&rsp);
+            break;
+        }
+        if (fs_hz < 15000000u || fs_hz > 40000000u) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+        S2_REG32(0x71015dbcu) = fs_hz;
+        cm7_dsb();
+        rsp.v0 = S2_REG32(0x71015dbcu);
+        rsp.v1 = S2_REG32(0x71211600u); /* ANT2 desc slot 0 +0x80 (RXDFE_STEP) */
+        rsp.v2 = S2_REG32(0x71211598u); /* ANT2 desc slot 0 +0x18 (RXDFE_CTL) */
+        rsp.v3 = S2_REG32(0x7121160cu); /* ANT2 desc slot 0 +0x8c */
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_IQ_STREAM: {
+        /* a2 == 0 queries telemetry from the most recent completed stream (clean OUT->IN RPC!) */
+        if (c->a2 == 0u) {
+            rsp.status = g_stream_status;
+            rsp.v0     = g_stream_chunks;
+            rsp.v1     = g_stream_us;
+            rsp.v2     = g_stream_overruns;
+            rsp.v3     = ((g_stream_agc_updates & 0xffffu) << 16) | (g_stream_max_tx_us & 0xffffu);
+            send_rsp(&rsp);
+            break;
+        }
+        uint32_t ant_mask   = (c->a0 & 0x0fu) ? (c->a0 & 0x0fu) : 0x04u;
+        uint32_t tap        = (c->a1 == 0u) ? 0u : 1u;
+        uint32_t num_chunks = c->a2;
+        if (num_chunks > 20000u) num_chunks = 20000u;
+
+        const uint32_t ring_base = S2_IQ_RING_SAFE_BASE; /* 0x73280000 */
+        const uint32_t ring_len  = 0x00100000u;          /* exact 1 MiB (fits inside 1,248 KiB safe window) */
+        const uint32_t half      = ring_len >> 1;        /* exact 512 KiB (0x80000) per ping-pong half */
+        const uint32_t mid_addr  = ring_base + half;
+
+        s2_rxdfe_arm_ring(ring_base, ring_len, ant_mask, tap);
+
+        /* Wait up to 200 ms for RXDFE DMA write pointer to move inside ring */
+        uint32_t wr0 = 0u, wr1 = 0u;
+        uint32_t t_arm = cm7_cycles();
+        while ((uint32_t)(cm7_cycles() - t_arm) < 200u * 416000u) {
+            (void)s2_dwc3_poll(&g_usb);
+            uint32_t cur = s2_rxdfe_write_ptr();
+            if (cur >= ring_base && cur < ring_base + ring_len) {
+                if (wr0 == 0u) wr0 = cur;
+                else if (cur != wr0) { wr1 = cur; break; }
+            }
+        }
+        if (wr1 == 0u) {
+            s2_rxdfe_stop();
+            rsp.status = 0xe0000008u;
+            rsp.v0 = wr0;
+            rsp.v1 = s2_rxdfe_write_ptr();
+            send_rsp(&rsp);
+            break;
+        }
+
+        /* Stage 1: Send stream-start ACK so host launches continuous async URB pipeline */
+        rsp.status = 0u;
+        rsp.v0     = num_chunks;
+        rsp.v1     = half;
+        rsp.v2     = wr1;
+        rsp.v3     = (tap << 8) | ant_mask;
+        send_rsp(&rsp);
+
+        /* Stage 2: Double-buffered zero-copy SHARERAM -> USB 3.0 ping-pong loop
+         * with full-duplex non-blocking EP1 OUT mid-stream RFIC AGC gain control */
+        struct midstream_agc agc;
+        midstream_ctl_init(&agc);
+        uint32_t next_half   = (s2_rxdfe_write_ptr() >= mid_addr) ? 1u : 0u;
+        uint32_t sent_chunks = 0u;
+        uint32_t overruns    = 0u;
+        uint32_t max_tx_us   = 0u;
+        uint32_t total_us    = 0u;
+        uint32_t rem_cyc     = 0u;
+        uint32_t prev_cyc    = cm7_cycles();
+        int      stream_err  = 0;
+
+        for (uint32_t k = 0u; k < num_chunks; k++) {
+            /* Wait for RXDFE DMA to finish filling `next_half` and cross into the other half */
+            uint32_t t_wait = cm7_cycles();
+            int timed_out = 1;
+            while ((uint32_t)(cm7_cycles() - t_wait) < 100u * 416000u) {
+                (void)s2_dwc3_poll(&g_usb);
+                midstream_ctl_poll(&agc);
+                if (!g_usb.configured) { stream_err = -10; break; }
+                uint32_t cur_half = (s2_rxdfe_write_ptr() >= mid_addr) ? 1u : 0u;
+                if (cur_half != next_half) {
+                    timed_out = 0;
+                    break;
+                }
+            }
+            if (stream_err != 0 || timed_out) {
+                if (stream_err == 0) stream_err = -11;
+                break;
+            }
+
+            uint32_t now_cyc = cm7_cycles();
+            if (k == 0u) {
+                prev_cyc = now_cyc;
+            } else {
+                uint32_t dt = (uint32_t)(now_cyc - prev_cyc) + rem_cyc;
+                total_us += dt / 416u;
+                rem_cyc   = dt % 416u;
+                prev_cyc  = now_cyc;
+            }
+
+            uint32_t tx_addr = (next_half == 0u) ? ring_base : mid_addr;
+            uint32_t t_tx0   = cm7_cycles();
+            int rc = usb_send_sync(tx_addr, half);
+            midstream_ctl_poll(&agc);
+            uint32_t tx_us = (uint32_t)(cm7_cycles() - t_tx0) / 416u;
+            if (tx_us > max_tx_us) max_tx_us = tx_us;
+            if (rc != 0) {
+                stream_err = rc;
+                break;
+            }
+
+            /* Overrun check: if RXDFE already wrapped back into `next_half` during TX, count it */
+            uint32_t after_half = (s2_rxdfe_write_ptr() >= mid_addr) ? 1u : 0u;
+            if (after_half == next_half) {
+                overruns++;
+            }
+
+            sent_chunks++;
+            next_half ^= 1u;
+        }
+        uint32_t agc_shots = midstream_ctl_finish(&agc);
+        uint32_t end_dt = (uint32_t)(cm7_cycles() - prev_cyc) + rem_cyc;
+        total_us += end_dt / 416u;
+        s2_rxdfe_stop();
+
+        /* Save stream telemetry for host's follow-up query (a2 == 0) — zero unsolicited IN packets!
+         * Pack agc_updates (bits 16..23) and hardware one-shot fires (bits 24..31) in v3 high half. */
+        g_stream_status      = (stream_err == 0) ? 0u : (0xe0000150u | (uint32_t)(-stream_err));
+        g_stream_chunks      = sent_chunks;
+        g_stream_us          = total_us;
+        g_stream_overruns    = overruns;
+        g_stream_max_tx_us   = max_tx_us;
+        g_stream_agc_updates = ((agc_shots & 0xffu) << 8) | (agc.updates & 0xffu);
+        break;
+    }
+
+    case S2_USB_OP_FFT_STREAM: {
+        /* a2 == 0 queries telemetry from the most recent completed FFT stream */
+        if (c->a2 == 0u) {
+            rsp.status = g_fft_status;
+            rsp.v0     = g_fft_chunks;
+            rsp.v1     = g_fft_us;
+            rsp.v2     = ((g_fft_overruns & 0xffffu) << 16) | (g_fft_max_proc_us & 0xffffu);
+            rsp.v3     = ((g_fft_avg_copy_us & 0xffffu) << 16) | (g_fft_avg_dsp_us & 0xffffu);
+            send_rsp(&rsp);
+            break;
+        }
+        volatile struct s2_dsp_rpc_mbox *mb = s2_dsp_rpc_mbox();
+        if (mb->magic != S2_DSP_RPC_MAGIC || mb->cmd_op != 0u) {
+            rsp.status = 0xe0000160u;
+            rsp.v0     = mb->magic;
+            rsp.v1     = mb->cmd_op;
+            send_rsp(&rsp);
+            break;
+        }
+
+        uint32_t ant_mask     = (c->a0 & 0x0fu) ? (c->a0 & 0x0fu) : 0x04u;
+        uint32_t ant_word_off = (c->a0 & 0x10u) ? 1u : 0u; /* 0=W0 (ANT2), 1=W1 (ANT3) */
+        uint32_t do_cmul      = (c->a0 & S2_FFT_FLAG_CMUL)    ? 1u : 0u;
+        uint32_t do_shl3      = (c->a0 & S2_FFT_FLAG_SHL3)    ? 1u : 0u;
+        uint32_t do_auto_fe   = (c->a0 & S2_FFT_FLAG_AUTO_FE) ? 1u : 0u;
+        uint32_t tap          = (c->a1 == 0u) ? 0u : 1u;
+        uint32_t num_chunks   = c->a2;
+        uint32_t stride       = (c->a3 & 0xffffu) ? (c->a3 & 0xffffu) : 1024u;
+        uint32_t cp_skip      = (c->a3 >> 16) & 0xffu;
+        if (num_chunks > 20000u) num_chunks = 20000u;
+        if (stride < 1024u || stride > 1152u || (stride & 3u) != 0u || cp_skip + 1024u > stride) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+
+        /* Collision-free 3-stage ZERO-AP-COPY hardware pipeline layout:
+         *   RXDFE IQ ring:  0x73280000..0x73300000 (512 KiB = 65,536 complex samples, circular cursor)
+         *   FFT TX buffers: 0x73300000..0x73340000 (256 KiB = 2 x 128 KiB ping-pong, below bootstrap @ 0x73340000)
+         *   DSP DMEM:       IN=0x30000 (32K), SCR=0x38000 (4K), EQW=0x3c000 (4K), RAW=0x40000 (72K), OUT=0x54000 (32K) */
+        const uint32_t rx_ring_base = S2_IQ_RING_SAFE_BASE;  /* 0x73280000 */
+        const uint32_t rx_ring_len  = 0x00080000u;           /* 512 KiB = 65,536 samples */
+        const uint32_t ring_samps   = 65536u;
+        const uint32_t ring_mask    = ring_samps - 1u;
+        const uint32_t tx_buf[2]    = { 0x73300000u, 0x73320000u };
+        const uint32_t tx_chunk_sz  = 0x00020000u;           /* 128 KiB = 32 x 4096 B FFT frames */
+        const uint32_t dmem_in      = 0x00030000u;           /* 32 KiB = 8 x 4096 B */
+        const uint32_t dmem_scr     = 0x00038000u;           /*  4 KiB */
+        const uint32_t dmem_eqw     = 0x0003c000u;           /*  4 KiB */
+        const uint32_t dmem_raw     = 0x00040000u;           /* up to 72 KiB = 8 * 1152 * 8 B */
+        const uint32_t dmem_out     = 0x00054000u;           /* 32 KiB = 8 x 4096 B FFT bins */
+        const uint32_t batch_samps  = 8u * stride;           /* 8192 (T=1024) or 8448 (T=1056) */
+
+        /* If chained OP_CMUL_CONJ requested, initialize unity Q15 weight (+32767, 0) at dmem_eqw */
+        if (do_cmul) {
+            uint32_t *eq = (uint32_t *)(uintptr_t)(S2_DSP_MEM_GLOBAL + dmem_eqw);
+            for (uint32_t i = 0u; i < 1024u; i++) eq[i] = 0x00007fffu; /* (I=+32767, Q=0) -> conj(1)*X = X */
+            cm7_dsb();
+        }
+
+        s2_rxdfe_arm_ring(rx_ring_base, rx_ring_len, ant_mask, tap);
+
+        uint32_t wr0 = 0u, wr1 = 0u;
+        uint32_t t_arm = cm7_cycles();
+        while ((uint32_t)(cm7_cycles() - t_arm) < 200u * 416000u) {
+            (void)s2_dwc3_poll(&g_usb);
+            uint32_t cur = s2_rxdfe_write_ptr();
+            if (cur >= rx_ring_base && cur < rx_ring_base + rx_ring_len) {
+                if (wr0 == 0u) wr0 = cur;
+                else if (cur != wr0) { wr1 = cur; break; }
+            }
+        }
+        if (wr1 == 0u) {
+            s2_rxdfe_stop();
+            rsp.status = 0xe0000008u;
+            rsp.v0 = wr0;
+            rsp.v1 = s2_rxdfe_write_ptr();
+            send_rsp(&rsp);
+            break;
+        }
+
+        /* Stage 1: ACK stream start so host arms continuous async USB 3.0 URB pipeline */
+        rsp.status = 0u;
+        rsp.v0     = num_chunks;
+        rsp.v1     = tx_chunk_sz; /* 128 KiB per chunk (32 x 1024-pt FFT frames) */
+        rsp.v2     = wr1;
+        rsp.v3     = (stride << 16) | (do_cmul << 12) | (tap << 8) | ant_mask;
+        send_rsp(&rsp);
+
+        /* Stage 2: Wrap-seamless circular 3-stage ZERO-AP-COPY hardware pipeline:
+         *   RXDFE DMA -> CEVA-XC (128-bit DDMA IN -> DEINT/SLICE -> [VSHL3] -> 32x FFT1024 -> 128-bit DDMA OUT) -> Async USB 3.0 */
+        struct midstream_agc agc;
+        midstream_ctl_init(&agc);
+        struct s2_auto_fe fe;
+        uint32_t rd_samp      = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+        if (do_auto_fe) {
+            s2_auto_fe_init(&fe, ant_mask);
+            /* Wait ~0.23 ms for 6 symbols in SHARERAM, then lock even-aligned CP boundary + NCO (<0.18 ms) */
+            uint32_t t_acq = cm7_cycles();
+            while ((uint32_t)(cm7_cycles() - t_acq) < 50u * 416000u) {
+                (void)s2_dwc3_poll(&g_usb);
+                uint32_t wr_p = s2_rxdfe_write_ptr();
+                if (wr_p >= rx_ring_base && wr_p < rx_ring_base + rx_ring_len) {
+                    uint32_t wr_s = ((wr_p - rx_ring_base) >> 3) & ring_mask;
+                    if (((wr_s - rd_samp) & ring_mask) >= 6u * S2_HDZ_TSYM) {
+                        cm7_dsb();
+                        if (s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, rd_samp, &rd_samp, wr_s)) {
+                            /* Wait 4 ms so L1C latches snapped NCO, then re-acquire fresh CP boundary
+                             * cleanly without wrapping the 65,536-sample ring (65536 % 1056 == 64)! */
+                            uint32_t t_nco = cm7_cycles();
+                            while ((uint32_t)(cm7_cycles() - t_nco) < 4u * 416000u) {
+                                (void)s2_dwc3_poll(&g_usb);
+                            }
+                            uint32_t wr_p2 = s2_rxdfe_write_ptr();
+                            if (wr_p2 >= rx_ring_base && wr_p2 < rx_ring_base + rx_ring_len) {
+                                uint32_t base2 = (((wr_p2 - rx_ring_base) >> 3) & ring_mask) & ~3u;
+                                uint32_t t_w2 = cm7_cycles();
+                                while ((uint32_t)(cm7_cycles() - t_w2) < 10u * 416000u) {
+                                    (void)s2_dwc3_poll(&g_usb);
+                                    uint32_t wp3 = s2_rxdfe_write_ptr();
+                                    if (wp3 >= rx_ring_base && wp3 < rx_ring_base + rx_ring_len) {
+                                        uint32_t ws3 = ((wp3 - rx_ring_base) >> 3) & ring_mask;
+                                        if (((ws3 - base2) & ring_mask) >= 6u * S2_HDZ_TSYM) {
+                                            cm7_dsb();
+                                            (void)s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, base2, &rd_samp, ws3);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        uint32_t tx_idx       = 0u;
+        uint32_t sent_chunks  = 0u;
+        uint32_t overruns     = 0u;
+        uint32_t max_proc_us  = 0u;
+        uint32_t total_us     = 0u;
+        uint32_t rem_cyc      = 0u;
+        uint32_t sum_ddma_us  = 0u;
+        uint32_t sum_dsp_us   = 0u;
+        uint32_t prev_cyc     = cm7_cycles();
+        int      stream_err   = 0;
+
+        for (uint32_t k = 0u; k < num_chunks; k++) {
+            uint32_t tx_addr   = tx_buf[tx_idx];
+            uint32_t chunk_start_samp = rd_samp;
+            uint32_t ddma_cyc  = 0u;
+            uint32_t dsp_cyc   = 0u;
+            uint32_t proc_cyc  = 0u;
+
+            /* 4 sub-batches of 8 symbols (32 symbols = 128 KiB FFT output) */
+            for (uint32_t b = 0u; b < 4u; b++) {
+                /* Apply any pending host mid-stream sample slip cleanly before waiting for batch */
+                if (agc.pending_slip != 0) {
+                    int32_t s = agc.pending_slip;
+                    agc.pending_slip = 0;
+                    rd_samp = (uint32_t)((int32_t)rd_samp + s) & ring_mask;
+                }
+                /* Wait until RXDFE DMA has written at least `batch_samps` ahead of `rd_samp` */
+                uint32_t t_wait = cm7_cycles();
+                int timed_out = 1;
+                uint32_t avail_samps = 0u;
+                while ((uint32_t)(cm7_cycles() - t_wait) < 100u * 416000u) {
+                    (void)s2_dwc3_poll(&g_usb);
+                    midstream_ctl_poll(&agc);
+                    if (!g_usb.configured) { stream_err = -10; break; }
+                    uint32_t wr_ptr = s2_rxdfe_write_ptr();
+                    if (wr_ptr >= rx_ring_base && wr_ptr < rx_ring_base + rx_ring_len) {
+                        uint32_t wr_samp = ((wr_ptr - rx_ring_base) >> 3) & ring_mask;
+                        avail_samps = (wr_samp - rd_samp) & ring_mask;
+                        if (avail_samps >= batch_samps) {
+                            timed_out = 0;
+                            break;
+                        }
+                    }
+                }
+                if (stream_err != 0 || timed_out) {
+                    if (stream_err == 0) stream_err = -11;
+                    break;
+                }
+                cm7_dsb();
+
+                if (b == 0u) {
+                    uint32_t now_cyc = cm7_cycles();
+                    if (k == 0u) {
+                        prev_cyc = now_cyc;
+                    } else {
+                        uint32_t dt = (uint32_t)(now_cyc - prev_cyc) + rem_cyc;
+                        total_us += dt / 416u;
+                        rem_cyc   = dt % 416u;
+                        prev_cyc  = now_cyc;
+                    }
+                }
+
+                uint32_t t_sub0 = cm7_cycles();
+                /* Pull `batch_samps` 8B samples via 128-bit HW DDMA (1 or 2 segments across ring wrap) */
+                uint32_t t0 = cm7_cycles();
+                int drc = 0;
+                uint32_t tail_samps = ring_samps - rd_samp;
+                if (tail_samps >= batch_samps) {
+                    drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_IN,
+                                      rx_ring_base + (rd_samp << 3), dmem_raw, batch_samps << 3);
+                } else {
+                    uint32_t tail_bytes = tail_samps << 3;
+                    uint32_t head_bytes = (batch_samps - tail_samps) << 3;
+                    drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_IN,
+                                      rx_ring_base + (rd_samp << 3), dmem_raw, tail_bytes);
+                    if (drc == 0 && head_bytes > 0u) {
+                        drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_IN,
+                                          rx_ring_base, dmem_raw + tail_bytes, head_bytes);
+                    }
+                }
+                ddma_cyc += cm7_cycles() - t0;
+                if (drc != 0) { stream_err = drc; break; }
+
+                /* Check overrun after DDMA IN: did RXDFE wrap around and approach rd_samp? */
+                {
+                    uint32_t wr_ptr2 = s2_rxdfe_write_ptr();
+                    if (wr_ptr2 >= rx_ring_base && wr_ptr2 < rx_ring_base + rx_ring_len) {
+                        uint32_t wr_samp2 = ((wr_ptr2 - rx_ring_base) >> 3) & ring_mask;
+                        uint32_t lag = (wr_samp2 - rd_samp) & ring_mask;
+                        if (lag > ring_samps - 4096u || lag < batch_samps) {
+                            overruns++;
+                        }
+                    }
+                }
+                rd_samp = (rd_samp + batch_samps) & ring_mask;
+
+                /* De-interleave / slice 8 symbols (skipping CP when stride > 1024) + 8x FFT1024 */
+                t0 = cm7_cycles();
+                if (stride == 1024u && cp_skip == 0u) {
+                    drc = dsp_rpc_usb(mb, S2_DSP_OP_DEINT_W0,
+                                      dmem_raw + (ant_word_off << 2), dmem_in, 8192u);
+                } else {
+                    for (uint32_t f = 0u; f < 8u && drc == 0; f++) {
+                        uint32_t sym_byte = (f * stride + cp_skip) << 3;
+                        drc = dsp_rpc_usb(mb, S2_DSP_OP_DEINT_W0,
+                                          dmem_raw + sym_byte + (ant_word_off << 2),
+                                          dmem_in + (f << 12), 1024u);
+                    }
+                }
+                if (drc == 0 && do_shl3) {
+                    /* 16-bit SIMD <<3 (3x vadd16, ~7 us for 8 symbols): lifts 12-bit linear IQ (+-2047)
+                     * to Q15 (+-16376, zero overflow possible) for +18 dB FFT SQNR! */
+                    drc = dsp_rpc_usb(mb, S2_DSP_OP_VSHL3_16, dmem_in, dmem_in, 8192u);
+                }
+                if (drc == 0) {
+                    for (uint32_t f = 0u; f < 8u; f++) {
+                        drc = dsp_rpc_usb(mb, S2_DSP_OP_FFT1024,
+                                          dmem_in + (f << 12), dmem_out + (f << 12), dmem_scr);
+                        if (drc != 0) break;
+                        if (do_cmul) {
+                            drc = dsp_rpc_usb(mb, S2_DSP_OP_CMUL_CONJ,
+                                              dmem_eqw, dmem_out + (f << 12), 1024u);
+                            if (drc != 0) break;
+                        }
+                    }
+                }
+                dsp_cyc += cm7_cycles() - t0;
+                if (drc != 0) { stream_err = drc; break; }
+
+                t0 = cm7_cycles();
+                drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_OUT, dmem_out, tx_addr + (b << 15), 32768u);
+                ddma_cyc += cm7_cycles() - t0;
+                proc_cyc += cm7_cycles() - t_sub0;
+                if (drc != 0) { stream_err = drc; break; }
+            }
+            if (stream_err != 0) break;
+
+            uint32_t proc_us = proc_cyc / 416u;
+            if (proc_us > max_proc_us) max_proc_us = proc_us;
+            sum_ddma_us += ddma_cyc / 416u;
+            sum_dsp_us  += dsp_cyc / 416u;
+
+            if (do_auto_fe) {
+                /* Autonomous Sparrow2 front-end control tick (~25 us): joint AGC + CP slip + NCO + re-acq + telemetry */
+                uint32_t wr_p_fe = s2_rxdfe_write_ptr();
+                uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
+                                   ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
+                s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &rd_samp, wr_s_fe,
+                                overruns, proc_us, sent_chunks + 1u);
+            }
+
+            /* Ensure previous async USB 3.0 TX finished, then kick new 128 KiB FFT chunk asynchronously */
+            uint32_t u_spins = 40000000u;
+            while (g_usb.ep1_in_busy && g_usb.configured && --u_spins) {
+                (void)s2_dwc3_poll(&g_usb);
+            }
+            if (g_usb.ep1_in_busy || !g_usb.configured) {
+                stream_err = -2;
+                break;
+            }
+            cm7_dsb();
+            if (s2_dwc3_bulk_tx_start(&g_usb, tx_addr, tx_chunk_sz) != 0) {
+                stream_err = -1;
+                break;
+            }
+
+            sent_chunks++;
+            tx_idx ^= 1u;
+        }
+
+        /* Drain final in-flight async USB 3.0 TX chunk cleanly */
+        (void)midstream_ctl_finish(&agc);
+        uint32_t drain_spins = 40000000u;
+        while (g_usb.ep1_in_busy && g_usb.configured && --drain_spins) {
+            (void)s2_dwc3_poll(&g_usb);
+        }
+        if (stream_err == 0 && (g_usb.ep1_in_busy || !g_usb.configured)) {
+            stream_err = -2;
+        }
+        uint32_t end_dt = (uint32_t)(cm7_cycles() - prev_cyc) + rem_cyc;
+        total_us += end_dt / 416u;
+        s2_rxdfe_stop();
+
+        g_fft_status      = (stream_err == 0) ? 0u : (0xe0000160u | (uint32_t)(-stream_err));
+        g_fft_chunks      = sent_chunks;
+        g_fft_us          = total_us;
+        g_fft_overruns    = overruns;
+        g_fft_max_proc_us = max_proc_us;
+        g_fft_avg_copy_us = (sent_chunks > 0u) ? (sum_ddma_us / sent_chunks) : 0u;
+        g_fft_avg_dsp_us  = (sent_chunks > 0u) ? (sum_dsp_us / sent_chunks) : 0u;
+        break;
+    }
+
+    case S2_USB_OP_RXDFE_NCO_WRITE: {
+        uint32_t nco_step = c->a0;
+        /* Lock-free atomic SHARERAM NCO step @ 0x730689bc (installed by LK before L1C boots!) */
+        if (!s2_auto_nco_sig_ok()) {
+            rsp.status = 0xe0000141u;
+            rsp.v0 = S2_REG32(0x7101685cu);
+            send_rsp(&rsp);
+            break;
+        }
+        S2_REG32(S2_L1C_NCO_STEP_ADDR) = nco_step;
+        cm7_dsb();
+        rsp.v0 = nco_step;
+        rsp.v1 = S2_REG32(S2_L1C_NCO_STEP_ADDR);
+        rsp.v2 = S2_REG32(0x7101685cu);
+        rsp.v3 = S2_REG32(0x71016864u);
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_SET_IQMC: {
+        uint32_t enable = c->a0 ? 1u : 0u;
+        uint16_t w5     = (uint16_t)(c->a1 & 0xffffu);       /* I->Q phase cross-term */
+        uint16_t w6     = (uint16_t)((c->a1 >> 16) & 0xffffu); /* Q->Q gain (0x0800 = 1.0) */
+        uint16_t w4     = (uint16_t)(c->a2 & 0xffffu);       /* I center tap (0x01ff = 1.0) */
+        uint8_t  w0     = (uint8_t)((c->a2 >> 16) & 0xffu);  /* shift (4) */
+        if (w4 == 0u) w4 = 0x01ffu;
+        if (w6 == 0u) w6 = 0x0800u;
+        if (w0 == 0u) w0 = 4u;
+        /* Program L1C's RX IQMC table @ 0x731948f0 (3 bands x 4 ants) read by stock L1C firmware @ 0x71034a34.
+         * a3 == 0 programs all 4 antennas; nonzero a3 is a bitmask (e.g. 0x04=ANT2, 0x08=ANT3). */
+        uint32_t iqmc_ant_mask = (c->a3 & 0x0fu) ? (c->a3 & 0x0fu) : 0x0fu;
+        for (uint32_t band = 0u; band < 3u; band++) {
+            for (uint32_t ant = 0u; ant < 4u; ant++) {
+                if (!(iqmc_ant_mask & (1u << ant))) continue;
+                uint32_t e = 0x731948f0u + band * 0x120u + ant * 0x24u;
+                S2_REG32(e + 0x90u) = (uint32_t)w0;
+                S2_REG32(e + 0x94u) = 0u;
+                S2_REG32(e + 0x98u) = 0u;
+                S2_REG32(e + 0x9cu) = 0u;
+                S2_REG32(e + 0xa0u) = (uint32_t)w4;
+                S2_REG32(e + 0xa4u) = (uint32_t)w5;
+                S2_REG32(e + 0xa8u) = (uint32_t)w6;
+                S2_REG32(e + 0xacu) = 0u;
+                S2_REG16(e + 0xb0u) = (uint16_t)enable;
+            }
+        }
+        cm7_dsb();
+        rsp.v0 = enable;
+        rsp.v1 = ((uint32_t)w6 << 16) | w5;
+        rsp.v2 = ((uint32_t)w0 << 16) | w4;
+        rsp.v3 = S2_REG32(0x731948f0u + 2u * 0x120u + 2u * 0x24u + 0xa8u);
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_TELEM: {
+        const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)S2_HDZ_TELEM_ADDR;
+        volatile uint32_t *dst       = (volatile uint32_t *)(uintptr_t)S2_SDK_SCRATCH_SRAM;
+        for (uint32_t i = 0u; i < (sizeof(struct s2_hdz_telem) >> 2); i++) {
+            dst[i] = src[i];
+        }
+        cm7_dsb();
+        const volatile struct s2_hdz_telem *tm = (const volatile struct s2_hdz_telem *)(uintptr_t)S2_SDK_SCRATCH_SRAM;
+        rsp.v0        = tm->magic;
+        rsp.v1        = tm->seq;
+        rsp.v2        = tm->state;
+        rsp.v3        = tm->cp_coh_q10;
+        rsp.extra_len = (uint32_t)sizeof(struct s2_hdz_telem);
+        send_rsp(&rsp);
+        (void)usb_send_sync(S2_SDK_SCRATCH_SRAM, (uint32_t)sizeof(struct s2_hdz_telem));
+        break;
+    }
+
+    case S2_USB_OP_AUTO_IQMC: {
+        uint32_t ant_mask = (c->a0 & 0x0fu) ? (c->a0 & 0x0fu) : 0x0cu;
+        uint32_t nsamps   = c->a1 ? c->a1 : 16384u;
+        if (nsamps < 1024u)  nsamps = 1024u;
+        if (nsamps > 65536u) nsamps = 65536u;
+        uint32_t nbytes = (nsamps << 3) & ~0xfffu;
+        if (nbytes < 0x10000u) nbytes = 0x10000u;
+        if (nbytes > 0x100000u) nbytes = 0x100000u;
+
+        (void)cp_mbox_call(S2_CP_CMD_RXDFE_CAP, ant_mask, 1u, nbytes, 0u,
+                           &rsp.status, &rsp.v0, &rsp.v1, &rsp.v2, &rsp.v3);
+        if (rsp.status == 0u) {
+            uint32_t a2_pack = 0x08000000u, a3_pack = 0x08000000u;
+            s2_auto_iqmc_cal_shareram(S2_IQ_RING_SAFE_BASE, nsamps, &a2_pack, &a3_pack);
+            rsp.v0 = a2_pack;
+            rsp.v1 = a3_pack;
+            rsp.v2 = nsamps;
+            rsp.v3 = ant_mask;
+        }
+        send_rsp(&rsp);
+        break;
+    }
+
+    case S2_USB_OP_DEMOD_BATCH: {
+        /* Phase C zero-VTX live silicon loopback:
+         * Host stages `n_syms` (1..24) x `stride` (1056) x 8 B 2-ant IQ at SHARERAM 0x73280000 via MEM_WRITE.
+         * a0: bits[0..1]=ants (1 or 2), bit4=ant_word_off, bit9=do_shl3, bit12=init_demod, bit13=relock_demod
+         * a1: n_syms (1..24)
+         * a2: (stride << 16) | cp_skip  (0 -> stride=1056, cp_skip=24)
+         * a3: optional sh override: bit8=1 -> force sh = (int8_t)(a3 & 0xff) */
+        volatile struct s2_dsp_rpc_mbox *mb = s2_dsp_rpc_mbox();
+        if (mb->magic != S2_DSP_RPC_MAGIC || mb->cmd_op != 0u) {
+            rsp.status = 0xe0000170u;
+            rsp.v0 = mb->magic; rsp.v1 = mb->cmd_op;
+            send_rsp(&rsp);
+            break;
+        }
+        uint32_t ants         = ((c->a0 & 3u) == 2u) ? 2u : 1u;
+        uint32_t ant_word_off = (c->a0 & 0x10u) ? 1u : 0u;
+        uint32_t do_shl3      = (c->a0 & S2_FFT_FLAG_SHL3) ? 1u : 0u;
+        uint32_t do_init      = (c->a0 & (1u << 12)) ? 1u : 0u;
+        uint32_t do_relock    = (c->a0 & (1u << 13)) ? 1u : 0u;
+        uint32_t do_wrap_test = (c->a0 & (1u << 14)) ? 1u : 0u;
+        uint32_t n_syms       = c->a1;
+        uint32_t cp_skip      = (c->a2 & 0xffffu) ? (c->a2 & 0xffffu) : 24u;
+        uint32_t stride       = (c->a2 >> 16) ? (c->a2 >> 16) : 1056u;
+        if (n_syms < 1u || n_syms > 24u || stride < 1024u || stride > 1152u || cp_skip + 1024u > stride) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+        uint32_t two_ant      = (ants == 2u) ? 1u : 0u;
+        if (do_init) {
+            s2_hdz_demod_init(&g_hdz_dem, (int)ants);
+            g_dem_gtbls_uploaded = 0u;
+            s2_demod_reset_weights_state(two_ant);
+        } else if (do_relock) {
+            s2_hdz_demod_relock(&g_hdz_dem);
+            s2_demod_reset_weights_state(two_ant);
+        }
+        if (c->a3 & 0x100u) {
+            g_hdz_dem.sh     = (int32_t)(int8_t)(c->a3 & 0xffu);
+            g_hdz_dem.locked = 1;
+            if (!g_dem_gtbls_uploaded) {
+                (void)s2_demod_upload_gather_tables(mb);
+            }
+        }
+        s2_demod_bank_clear(0u);
+        s2_demod_bank_clear(1u);
+
+        const uint32_t out_axi = 0x73300000u;
+        const uint32_t ring_base  = S2_IQ_RING_SAFE_BASE;
+        const uint32_t ring_samps = 65536u;
+        const uint32_t ring_mask  = ring_samps - 1u;
+        uint32_t rd_samp_w = 0u;
+        if (do_wrap_test) {
+            /* Host staged IQ at ring_base + 0x40000 (0x732c0000..0x732e1000), disjoint from
+             * wrapped destination [0x732f3d70..0x73300000] + [0x73280000..0x73294d70]! */
+            uint32_t total_samps = n_syms * stride;
+            rd_samp_w = ring_samps - 4u * stride - 2002u; /* Bank 0 contiguous (+48B), Bank 1 wraps (+16B) */
+            volatile uint64_t *r64 = (volatile uint64_t *)(uintptr_t)ring_base;
+            const volatile uint64_t *s64 = (const volatile uint64_t *)(uintptr_t)(ring_base + 0x40000u);
+            for (uint32_t i = 0u; i < total_samps; i++) {
+                r64[(rd_samp_w + i) & ring_mask] = s64[i];
+            }
+            cm7_dsb();
+        }
+        uint32_t total_t0 = cm7_cycles();
+        uint32_t dsp_cyc = 0u, ap_cyc = 0u;
+        uint32_t gj_start = g_dem_g_jumped_cnt, nb_cnt = 0u;
+        int32_t  slip_sum = 0;
+        int      drc = 0;
+
+        uint32_t done = 0u, cur_b = 0u;
+        float    c_tmp[4], g_tmp[4], bp_tmp[4];
+        int      good_tmp[4];
+        uint8_t  ph_tmp[4];
+        uint32_t idx_tmp[4];
+
+        while (done < n_syms && drc == 0) {
+            uint32_t sub = n_syms - done;
+            if (sub > 4u) sub = 4u;
+            uint32_t prev_b  = cur_b ^ 1u;
+            uint32_t pkt_axi = out_axi + done * (uint32_t)sizeof(struct s2_hdz_sym_pkt);
+            uint32_t src0, len0, src1, len1;
+            if (do_wrap_test) {
+                uint32_t sub_samps = sub * stride;
+                uint32_t tail_samps = ring_samps - rd_samp_w;
+                src0 = ring_base + (rd_samp_w << 3);
+                len0 = (tail_samps >= sub_samps) ? (sub_samps << 3) : (tail_samps << 3);
+                src1 = ring_base;
+                len1 = (tail_samps >= sub_samps) ? 0u : ((sub_samps - tail_samps) << 3);
+                rd_samp_w = (rd_samp_w + sub_samps) & ring_mask;
+            } else {
+                src0 = ring_base + (done * stride * 8u);
+                len0 = sub * stride * 8u;
+                src1 = 0u;
+                len1 = 0u;
+            }
+
+            /* Kick DSP async on Bank `cur_b` (drains old ROT_SLICE(cur_b) + FE(cur_b) + MRC_PREP(cur_b)) */
+            uint32_t td0 = cm7_cycles();
+            s2_demod_kick_bank_async(mb, cur_b, src0, len0, src1, len1,
+                                     sub, stride, cp_skip, two_ant, ant_word_off, do_shl3,
+                                     1u, pkt_axi);
+
+            /* CONCURRENTLY on AP: process Bank `prev_b` while DSP runs on Bank `cur_b`! */
+            int need_boot = s2_demod_ap_process_bank(prev_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                                     ph_tmp, bp_tmp, idx_tmp, &slip_sum, &ap_cyc);
+
+            /* Wait for DSP Bank `cur_b` to finish */
+            drc = dsp_wait_done_poll_usb(mb);
+            dsp_cyc += cm7_cycles() - td0; /* total elapsed while DSP active (incl. overlap) */
+            if (drc != 0) break;
+
+            /* If initial lock hadn't detected `sh` yet, lock on `cur_b` now */
+            if (!g_dem_gtbls_uploaded) {
+                drc = s2_demod_lock_and_gather_bank(mb, cur_b, two_ant, &dsp_cyc, &ap_cyc);
+                if (drc != 0) break;
+            }
+            /* If `prev_b` was cold-start (no weights_valid when kicked), finish its MRC_PREP now */
+            if (need_boot) {
+                nb_cnt++;
+                drc = s2_demod_finish_bootstrap_bank(mb, prev_b, two_ant, c_tmp, good_tmp,
+                                                     ph_tmp, bp_tmp, idx_tmp, &dsp_cyc, &ap_cyc);
+                if (drc != 0) break;
+            }
+            /* If this was the very first bank (no prev_b) AND !weights_valid yet, bootstrap it now
+             * so the next bank already has valid weights! */
+            if (!g_hdz_dem.weights_valid) {
+                int nb0 = s2_demod_ap_process_bank(cur_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                                   ph_tmp, bp_tmp, idx_tmp, &slip_sum, &ap_cyc);
+                if (nb0) {
+                    nb_cnt++;
+                    drc = s2_demod_finish_bootstrap_bank(mb, cur_b, two_ant, c_tmp, good_tmp,
+                                                         ph_tmp, bp_tmp, idx_tmp, &dsp_cyc, &ap_cyc);
+                    if (drc != 0) break;
+                }
+            }
+
+            done  += sub;
+            cur_b ^= 1u;
+        }
+
+        /* Drain final pending AP bank + both banks' pending ROT_SLICEs cleanly */
+        if (drc == 0) {
+            uint32_t last_b = cur_b ^ 1u;
+            int nb = s2_demod_ap_process_bank(last_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                              ph_tmp, bp_tmp, idx_tmp, &slip_sum, &ap_cyc);
+            if (nb) {
+                nb_cnt++;
+                drc = s2_demod_finish_bootstrap_bank(mb, last_b, two_ant, c_tmp, good_tmp,
+                                                     ph_tmp, bp_tmp, idx_tmp, &dsp_cyc, &ap_cyc);
+            }
+        }
+        if (drc == 0) {
+            uint32_t td = cm7_cycles();
+            drc = s2_demod_flush_rot_slice(mb, 0u);
+            if (drc == 0) drc = s2_demod_flush_rot_slice(mb, 1u);
+            dsp_cyc += cm7_cycles() - td;
+        }
+        uint32_t total_cyc = cm7_cycles() - total_t0;
+        {
+            volatile uint32_t *fr = (volatile uint32_t *)(uintptr_t)0x733f0200u;
+            fr[0] = total_cyc;
+            fr[1] = dsp_cyc;
+            fr[2] = ap_cyc;
+            fr[3] = g_dem_g_jumped_cnt - gj_start;
+            fr[4] = nb_cnt;
+            fr[5] = (uint32_t)(int32_t)(g_hdz_dem.g_baked * 1000000.0f);
+            fr[6] = (uint32_t)(int32_t)(g_hdz_dem.timing_err_samps * 1000.0f);
+            fr[7] = g_hdz_dem.sym_in;
+        }
+        cm7_dsb();
+
+        if (drc == 0) {
+            uint32_t out_bytes = n_syms * (uint32_t)sizeof(struct s2_hdz_sym_pkt);
+            rsp.status    = 0u;
+            rsp.v0        = total_cyc;
+            rsp.v1        = dsp_cyc;
+            rsp.v2        = (uint32_t)slip_sum;
+            rsp.v3        = ((g_hdz_dem.bad_streak & 0xffffu) << 16) |
+                            (((uint32_t)g_hdz_dem.sh & 0xffu) << 8) |
+                            ((uint32_t)(g_hdz_dem.locked & 1));
+            rsp.extra_len = out_bytes;
+            send_rsp(&rsp);
+            (void)usb_send_sync(out_axi, out_bytes);
+        } else {
+            rsp.status = 0xe0000170u | (uint32_t)(-drc);
+            rsp.v0     = done;
+            rsp.v1     = ap_cyc;
+            send_rsp(&rsp);
+        }
+        break;
+    }
+
+    case S2_USB_OP_DEMOD_STREAM: {
+        /* Phase C autonomous live 2-ant MRC Sparrow2 receiver -> 12.27 MB/s packed cells over USB 3.0!
+         * a2 == 0 queries telemetry from the most recent completed demod stream. */
+        if (c->a2 == 0u) {
+            rsp.status = g_demod_status;
+            rsp.v0     = g_demod_chunks;
+            rsp.v1     = g_demod_avg_proc_us;
+            rsp.v2     = ((g_demod_overruns & 0xffffu) << 16) | (g_demod_max_proc_us & 0xffffu);
+            rsp.v3     = ((g_demod_avg_ap_us & 0xffffu) << 16) | (g_demod_avg_dsp_us & 0xffffu);
+            send_rsp(&rsp);
+            break;
+        }
+        volatile struct s2_dsp_rpc_mbox *mb = s2_dsp_rpc_mbox();
+        if (mb->magic != S2_DSP_RPC_MAGIC || mb->cmd_op != 0u) {
+            rsp.status = 0xe0000180u;
+            rsp.v0 = mb->magic; rsp.v1 = mb->cmd_op;
+            send_rsp(&rsp);
+            break;
+        }
+        uint32_t ant_mask     = (c->a0 & 0x0fu) ? (c->a0 & 0x0fu) : 0x0cu;
+        uint32_t two_ant      = ((ant_mask & 0x0cu) == 0x0cu) ? 1u : 0u;
+        uint32_t ant_word_off = (c->a0 & 0x10u) ? 1u : 0u;
+        uint32_t do_shl3      = (c->a0 & S2_FFT_FLAG_SHL3)    ? 1u : 0u;
+        uint32_t do_auto_fe   = (c->a0 & S2_FFT_FLAG_AUTO_FE) ? 1u : 0u;
+        uint32_t tap          = (c->a1 == 0u) ? 0u : 1u;
+        uint32_t num_chunks   = c->a2;
+        uint32_t stride       = (c->a3 & 0xffffu) ? (c->a3 & 0xffffu) : 1056u;
+        uint32_t cp_skip      = ((c->a3 >> 16) & 0xffu) ? ((c->a3 >> 16) & 0xffu) : 24u;
+        if (num_chunks > 0xfffffffeu) num_chunks = 0xfffffffeu; /* allow continuous streaming; host stops via DSP_HALT on EP1 OUT */
+        if (stride < 1024u || stride > 1152u || (stride & 3u) != 0u || cp_skip + 1024u > stride) {
+            rsp.status = 0xe0000005u;
+            send_rsp(&rsp);
+            break;
+        }
+
+        const uint32_t rx_ring_base = S2_IQ_RING_SAFE_BASE;  /* 0x73280000 */
+        const uint32_t rx_ring_len  = 0x00080000u;           /* 512 KiB = 65,536 samples */
+        const uint32_t ring_samps   = 65536u;
+        const uint32_t ring_mask    = ring_samps - 1u;
+        /* 3-buffer USB TX ring (48 KiB: 0x73300000..0x7330bc00, below R11 @ 0x73310000!)
+         * Eliminates ALL per-chunk flush stalls: chunk k-1 finishes its last ROT_SLICE during
+         * chunk k's bank b=1 and immediately kicks async USB 3.0 TX while chunk k fills tx_buf[k%3]! */
+        const uint32_t tx_buf[3]    = { 0x73300000u, 0x73304000u, 0x73308000u };
+        const uint32_t tx_chunk_sz  = 32u * (uint32_t)sizeof(struct s2_hdz_sym_pkt); /* 15,360 B = 15 x 1024 B! */
+        const uint32_t batch_samps  = 4u * stride;           /* 4224 samples = 4 symbols per bank */
+
+        s2_hdz_demod_init(&g_hdz_dem, two_ant ? 2 : 1);
+        g_dem_gtbls_uploaded = 0u;
+        s2_demod_reset_weights_state(two_ant);
+        s2_demod_bank_clear(0u);
+        s2_demod_bank_clear(1u);
+        s2_rxdfe_arm_ring(rx_ring_base, rx_ring_len, ant_mask, tap);
+
+        uint32_t wr0 = 0u, wr1 = 0u;
+        uint32_t t_arm = cm7_cycles();
+        while ((uint32_t)(cm7_cycles() - t_arm) < 200u * 416000u) {
+            (void)s2_dwc3_poll(&g_usb);
+            uint32_t cur = s2_rxdfe_write_ptr();
+            if (cur >= rx_ring_base && cur < rx_ring_base + rx_ring_len) {
+                if (wr0 == 0u) wr0 = cur;
+                else if (cur != wr0) { wr1 = cur; break; }
+            }
+        }
+        if (wr1 == 0u) {
+            s2_rxdfe_stop();
+            rsp.status = 0xe0000008u;
+            rsp.v0 = wr0; rsp.v1 = s2_rxdfe_write_ptr();
+            send_rsp(&rsp);
+            break;
+        }
+
+        /* Stage 1: ACK stream start */
+        rsp.status = 0u;
+        rsp.v0     = num_chunks;
+        rsp.v1     = tx_chunk_sz; /* 15,360 B per 32-symbol chunk */
+        rsp.v2     = wr1;
+        rsp.v3     = (stride << 16) | (two_ant << 12) | (tap << 8) | ant_mask;
+        send_rsp(&rsp);
+
+        /* Stage 2: Pre-stream autonomous warm-start (BEFORE k=0 so chunk 0 has ZERO cold-start ring overflow!):
+         *   (a) Settle RFIC AGC into [160..450] LSB sweet spot (<= 5 x 12 ms)
+         *   (b) CP acquire #1 -> snap atomic RXDFE NCO -> 4 ms L1C latch -> CP acquire #2 (exact +-0 sample CP!)
+         *   (c) Warm up 2 banks (8 syms) to detect `sh`, upload DSP gather tables, and build initial MRC weights! */
+        struct midstream_agc agc;
+        midstream_ctl_init(&agc);
+        struct s2_auto_fe fe;
+        float    c_tmp[4], g_tmp[4], bp_tmp[4];
+        int      good_tmp[4];
+        uint8_t  ph_tmp[4];
+        uint32_t idx_tmp[4];
+        uint32_t rd_samp = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+        if (do_auto_fe) {
+            s2_auto_fe_init(&fe, ant_mask);
+            /* (a) Pre-stream AGC settle (eliminates mid-stream LNA switches / gain jumps!) */
+            for (uint32_t ag = 0u; ag < 5u; ag++) {
+                uint32_t base_a = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+                uint32_t ta_w = cm7_cycles();
+                while ((uint32_t)(cm7_cycles() - ta_w) < 8u * 416000u) {
+                    (void)s2_dwc3_poll(&g_usb);
+                    uint32_t wp = s2_rxdfe_write_ptr();
+                    if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                        uint32_t ws = ((wp - rx_ring_base) >> 3) & ring_mask;
+                        if (((ws - base_a) & ring_mask) >= 4u * S2_HDZ_TSYM) break;
+                    }
+                }
+                cm7_dsb();
+                s2_auto_fe_measure_rms(&fe, rx_ring_base, ring_mask, base_a, 4u * S2_HDZ_TSYM);
+                uint32_t rms_c = (fe.rms_a3 > fe.rms_a2) ? fe.rms_a3 : fe.rms_a2;
+                uint32_t pk_c  = (fe.peak_a3 > fe.peak_a2) ? fe.peak_a3 : fe.peak_a2;
+                fe.agc_a2.settle_hold = 0u;
+                fe.agc_a2.lna_cd      = 0u;
+                if (!s2_agc_ch_tick(&fe.agc_a2, rms_c, pk_c)) break;
+                fe.agc_a3.gain_db  = fe.agc_a2.gain_db;
+                fe.agc_a3.lna_high = fe.agc_a2.lna_high;
+                s2_l1c_set_ant_gain_db(fe.ant_mask, (int16_t)fe.agc_a2.gain_db);
+                if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR &&
+                    S2_REG32(S2_L1C_AMT_TRAMP_CTL) == 0xadu) {
+                    s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
+                }
+                fe.agc_updates++;
+                uint32_t t_set = cm7_cycles();
+                while ((uint32_t)(cm7_cycles() - t_set) < 12u * 416000u) {
+                    (void)s2_dwc3_poll(&g_usb);
+                }
+            }
+            /* (b) CP acquire #1 -> NCO snap -> 4 ms L1C latch -> CP acquire #2 (exact +-0 sample CP!) */
+            rd_samp = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+            uint32_t t_acq = cm7_cycles();
+            while ((uint32_t)(cm7_cycles() - t_acq) < 50u * 416000u) {
+                (void)s2_dwc3_poll(&g_usb);
+                uint32_t wr_p = s2_rxdfe_write_ptr();
+                if (wr_p >= rx_ring_base && wr_p < rx_ring_base + rx_ring_len) {
+                    uint32_t wr_s = ((wr_p - rx_ring_base) >> 3) & ring_mask;
+                    if (((wr_s - rd_samp) & ring_mask) >= 6u * S2_HDZ_TSYM) {
+                        cm7_dsb();
+                        if (s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, rd_samp, &rd_samp, wr_s)) {
+                            uint32_t t_nco = cm7_cycles();
+                            while ((uint32_t)(cm7_cycles() - t_nco) < 4u * 416000u) {
+                                (void)s2_dwc3_poll(&g_usb);
+                            }
+                            uint32_t wr_p2 = s2_rxdfe_write_ptr();
+                            if (wr_p2 >= rx_ring_base && wr_p2 < rx_ring_base + rx_ring_len) {
+                                uint32_t base2 = (((wr_p2 - rx_ring_base) >> 3) & ring_mask) & ~3u;
+                                uint32_t t_w2 = cm7_cycles();
+                                while ((uint32_t)(cm7_cycles() - t_w2) < 10u * 416000u) {
+                                    (void)s2_dwc3_poll(&g_usb);
+                                    uint32_t wp3 = s2_rxdfe_write_ptr();
+                                    if (wp3 >= rx_ring_base && wp3 < rx_ring_base + rx_ring_len) {
+                                        uint32_t ws3 = ((wp3 - rx_ring_base) >> 3) & ring_mask;
+                                        if (((ws3 - base2) & ring_mask) >= 6u * S2_HDZ_TSYM) {
+                                            cm7_dsb();
+                                            (void)s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, base2, &rd_samp, ws3);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* (c) Pre-stream 2-bank warm-start: detect `sh`, upload DSP gather tables, and build initial MRC weights
+         *     BEFORE chunk k=0 starts -> chunk 0 runs at steady-state ~1,015 us (ZERO ring overflow at sym 65!) */
+        for (uint32_t wb = 0u; wb < 2u; wb++) {
+            uint32_t tw = cm7_cycles();
+            while ((uint32_t)(cm7_cycles() - tw) < 20u * 416000u) {
+                (void)s2_dwc3_poll(&g_usb);
+                uint32_t wp = s2_rxdfe_write_ptr();
+                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                    uint32_t ws = ((wp - rx_ring_base) >> 3) & ring_mask;
+                    if (((ws - rd_samp) & ring_mask) >= batch_samps) break;
+                }
+            }
+            cm7_dsb();
+            uint32_t ts = ring_samps - rd_samp;
+            uint32_t s0 = rx_ring_base + (rd_samp << 3);
+            uint32_t l0 = (ts >= batch_samps) ? (batch_samps << 3) : (ts << 3);
+            uint32_t l1 = (ts >= batch_samps) ? 0u : ((batch_samps - ts) << 3);
+            rd_samp = (rd_samp + batch_samps) & ring_mask;
+            uint32_t d_dsp = 0u, d_ap = 0u;
+            int32_t  d_slp = 0;
+            s2_demod_kick_bank_async(mb, 0u, s0, l0, rx_ring_base, l1,
+                                     4u, stride, cp_skip, two_ant, ant_word_off, do_shl3, 0u, tx_buf[0]);
+            if (dsp_wait_done_poll_usb(mb) == 0) {
+                if (!g_dem_gtbls_uploaded) {
+                    (void)s2_demod_lock_and_gather_bank(mb, 0u, two_ant, &d_dsp, &d_ap);
+                }
+                (void)s2_demod_ap_process_bank(0u, two_ant, c_tmp, g_tmp, good_tmp,
+                                               ph_tmp, bp_tmp, idx_tmp, &d_slp, &d_ap);
+            }
+            s2_demod_bank_clear(0u);
+        }
+        s2_demod_bank_clear(0u);
+        s2_demod_bank_clear(1u);
+        g_hdz_dem.need_lock_flag = 1u;
+        /* Advance rd_samp by exact multiples of `stride` (1056) so chunk 0 starts fresh right behind live wr_samp! */
+        {
+            uint32_t wp = s2_rxdfe_write_ptr();
+            if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
+                uint32_t lag = (ws - rd_samp) & ring_mask;
+                if (lag > 4u * stride && lag < (ring_mask >> 1)) {
+                    uint32_t skip = (lag - 2u * stride) / stride;
+                    rd_samp = (rd_samp + skip * stride) & ring_mask;
+                }
+            }
+        }
+
+        uint32_t cur_b        = 0u;
+        uint32_t sent_chunks  = 0u;
+        uint32_t overruns     = 0u;
+        uint32_t max_proc_us  = 0u;
+        uint32_t total_us     = 0u;
+        uint32_t rem_cyc      = 0u;
+        uint32_t sum_ap_us    = 0u;
+        uint32_t sum_dsp_us   = 0u;
+        uint32_t sum_proc_us  = 0u;
+        uint32_t relock_cd    = 0u;
+        int32_t  pi_slip_pend = 0;
+        uint32_t prev_cyc      = cm7_cycles();
+        uint32_t last_bank_cyc = prev_cyc;
+        int      stream_err    = 0;
+        int      ring_lapped   = 0;
+        volatile uint32_t *fr = (volatile uint32_t *)(uintptr_t)0x733f0200u;
+        fr[0] = 0x53324652u; /* "S2FR" */
+        fr[1] = 0xffffffffu; /* first_ovr_k */
+        fr[2] = 0u;          /* first_ovr_b */
+        fr[3] = 0u;          /* first_ovr_lag */
+        fr[4] = 0u;          /* first_ovr_rd */
+        fr[5] = 0u;          /* first_ovr_wr */
+        fr[6] = 0u;          /* total_g_jumped */
+        fr[7] = 0u;          /* total_pi_slips */
+        uint32_t gj_stream0   = g_dem_g_jumped_cnt;
+        uint32_t pi_slip_cnt  = 0u;
+        uint32_t chunks_done  = 0u;
+
+        for (uint32_t k = 0u; k < num_chunks; k++) {
+            uint32_t tx_addr          = tx_buf[k % 3u];
+            uint32_t chunk_start_samp = rd_samp;
+            uint32_t dsp_cyc          = 0u;
+            uint32_t ap_cyc           = 0u;
+            uint32_t proc_cyc         = 0u;
+            uint32_t gj_k0            = g_dem_g_jumped_cnt;
+            uint32_t nb_k             = 0u;
+            uint32_t good_k           = 0u;
+
+            for (uint32_t b = 0u; b < 8u; b++) {
+                /* Apply even-sample slips from demod PI loop or host */
+                int32_t s_tot = agc.pending_slip + pi_slip_pend;
+                agc.pending_slip = 0;
+                pi_slip_pend     = 0;
+                s_tot &= ~1; /* keep 16-byte DDMA alignment */
+                if (s_tot != 0) {
+                    rd_samp = (uint32_t)((int32_t)rd_samp + s_tot) & ring_mask;
+                    pi_slip_cnt++;
+                    /* Hardware `sub_hdz_rot_slice` removes the +-2 sample slope shift dg immediately
+                     * at 0 extra cycles -> just trigger gentle background 9-bank slope recentering! */
+                    if (g_hdz_dem.weights_valid && g_dem_w_step < 0) {
+                        g_dem_w_step = 13;
+                    }
+                }
+
+                uint32_t t_wait = cm7_cycles();
+                int timed_out = 1;
+                while ((uint32_t)(cm7_cycles() - t_wait) < 100u * 416000u) {
+                    (void)s2_dwc3_poll(&g_usb);
+                    midstream_ctl_poll(&agc);
+                    if (!g_usb.configured) { stream_err = -10; break; }
+                    uint32_t wr_ptr = s2_rxdfe_write_ptr();
+                    if (wr_ptr >= rx_ring_base && wr_ptr < rx_ring_base + rx_ring_len) {
+                        uint32_t wr_samp = ((wr_ptr - rx_ring_base) >> 3) & ring_mask;
+                        if (((wr_samp - rd_samp) & ring_mask) >= batch_samps) {
+                            timed_out = 0;
+                            break;
+                        }
+                    }
+                }
+                if (stream_err != 0 || timed_out) {
+                    if (stream_err == 0) stream_err = -11;
+                    break;
+                }
+                cm7_dsb();
+
+                if (b == 0u) {
+                    uint32_t now_cyc = cm7_cycles();
+                    if (k == 0u) {
+                        prev_cyc = now_cyc;
+                    } else {
+                        uint32_t dt = (uint32_t)(now_cyc - prev_cyc) + rem_cyc;
+                        total_us += dt / 416u;
+                        rem_cyc   = dt % 416u;
+                        prev_cyc  = now_cyc;
+                    }
+                }
+
+                uint32_t t_sub0 = cm7_cycles();
+                uint32_t tail_samps = ring_samps - rd_samp;
+                uint32_t src0 = rx_ring_base + (rd_samp << 3);
+                uint32_t len0 = (tail_samps >= batch_samps) ? (batch_samps << 3) : (tail_samps << 3);
+                uint32_t src1 = rx_ring_base;
+                uint32_t len1 = (tail_samps >= batch_samps) ? 0u : ((batch_samps - tail_samps) << 3);
+
+                /* Check ring overrun & full-lap (>2.04 ms elapsed since prev bank) before advancing rd_samp */
+                {
+                    uint32_t bank_dt_cyc = (uint32_t)(t_sub0 - last_bank_cyc);
+                    last_bank_cyc = t_sub0;
+                    uint32_t wr_ptr2 = s2_rxdfe_write_ptr();
+                    if (wr_ptr2 >= rx_ring_base && wr_ptr2 < rx_ring_base + rx_ring_len) {
+                        uint32_t wr_samp2 = ((wr_ptr2 - rx_ring_base) >> 3) & ring_mask;
+                        uint32_t lag = (wr_samp2 - rd_samp) & ring_mask;
+                        int is_lap = (k > 0u || b > 0u) && (bank_dt_cyc > 850000u); /* >2.04 ms vs 2.43 ms ring */
+                        if (is_lap || lag > ring_samps - 4096u || lag < batch_samps) {
+                            if (fr[1] == 0xffffffffu) {
+                                fr[1] = k;
+                                fr[2] = b;
+                                fr[3] = is_lap ? (0x80000000u | (bank_dt_cyc / 416u)) : lag;
+                                fr[4] = rd_samp;
+                                fr[5] = wr_samp2;
+                            }
+                            overruns++;
+                            if (is_lap || lag > ring_samps - 4096u) {
+                                ring_lapped = 1;
+                            }
+                        }
+                    }
+                }
+                rd_samp = (rd_samp + batch_samps) & ring_mask;
+
+                uint32_t prev_b  = cur_b ^ 1u;
+                uint32_t pkt_axi = tx_addr + (b * 4u) * (uint32_t)sizeof(struct s2_hdz_sym_pkt);
+                uint32_t td0 = cm7_cycles();
+                s2_demod_kick_bank_async(mb, cur_b, src0, len0, src1, len1,
+                                         4u, stride, cp_skip, two_ant, ant_word_off, do_shl3,
+                                         1u, pkt_axi);
+
+                /* CONCURRENTLY on AP: process Bank `prev_b` while DSP executes Bank `cur_b`! */
+                int32_t slip_sub = 0;
+                int need_boot = s2_demod_ap_process_bank(prev_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                                         ph_tmp, bp_tmp, idx_tmp, &slip_sub, &ap_cyc);
+                pi_slip_pend += slip_sub;
+                for (uint32_t gi = 0u; gi < 4u; gi++) if (good_tmp[gi]) good_k++;
+
+                int drc = dsp_wait_done_poll_usb(mb);
+                dsp_cyc += cm7_cycles() - td0;
+                if (drc != 0) { stream_err = drc; break; }
+
+                if (!g_dem_gtbls_uploaded) {
+                    drc = s2_demod_lock_and_gather_bank(mb, cur_b, two_ant, &dsp_cyc, &ap_cyc);
+                    if (drc != 0) { stream_err = drc; break; }
+                }
+                if (need_boot) {
+                    nb_k++;
+                    drc = s2_demod_finish_bootstrap_bank(mb, prev_b, two_ant, c_tmp, good_tmp,
+                                                         ph_tmp, bp_tmp, idx_tmp, &dsp_cyc, &ap_cyc);
+                    if (drc != 0) { stream_err = drc; break; }
+                }
+                if (!g_hdz_dem.weights_valid) {
+                    int32_t slip0 = 0;
+                    int nb0 = s2_demod_ap_process_bank(cur_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                                       ph_tmp, bp_tmp, idx_tmp, &slip0, &ap_cyc);
+                    pi_slip_pend += slip0;
+                    if (nb0) {
+                        drc = s2_demod_finish_bootstrap_bank(mb, cur_b, two_ant, c_tmp, good_tmp,
+                                                             ph_tmp, bp_tmp, idx_tmp, &dsp_cyc, &ap_cyc);
+                        if (drc != 0) { stream_err = drc; break; }
+                    }
+                }
+
+                /* At b == 1 of chunk k >= 1, DSP just finished the final ROT_SLICE (b=7) of chunk k-1
+                 * directly into tx_buf[(k-1)%3] -> kick async USB 3.0 TX with ZERO flush stall! */
+                if (k >= 1u && b == 1u) {
+                    uint32_t u_spins = 40000000u;
+                    while (g_usb.ep1_in_busy && g_usb.configured && --u_spins) {
+                        (void)s2_dwc3_poll(&g_usb);
+                    }
+                    if (g_usb.ep1_in_busy || !g_usb.configured) {
+                        stream_err = -2;
+                        break;
+                    }
+                    cm7_dsb();
+                    if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[(k - 1u) % 3u], tx_chunk_sz) != 0) {
+                        stream_err = -1;
+                        break;
+                    }
+                    sent_chunks++;
+                }
+
+                cur_b ^= 1u;
+                proc_cyc += cm7_cycles() - t_sub0;
+            }
+            if (stream_err != 0) break;
+
+            uint32_t proc_us = proc_cyc / 416u;
+            /* Exclude chunk 0 cold-start lock/bootstrap from steady-state max_proc_us */
+            if (k >= 1u && proc_us > max_proc_us) max_proc_us = proc_us;
+            sum_proc_us += proc_us;
+            sum_ap_us   += ap_cyc / 416u;
+            sum_dsp_us  += dsp_cyc / 416u;
+
+            if (relock_cd > 0u) relock_cd--;
+            if (do_auto_fe) {
+                uint32_t wr_p_fe = s2_rxdfe_write_ptr();
+                uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
+                                   ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
+                if (ring_lapped) {
+                    /* Force immediate reacquire after a DMA ring lap so shifted samples never masquerade as locked! */
+                    fe.state  = 1u;
+                    fe.acq_cd = 0u;
+                    relock_cd = 0u;
+                }
+                if (!ring_lapped && g_hdz_dem.locked && g_hdz_dem.bad_streak < 16u) {
+                    uint32_t dummy_rd = rd_samp;
+                    s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &dummy_rd, wr_s_fe,
+                                    overruns, proc_us, sent_chunks + 1u);
+                } else {
+                    uint32_t old_rd = rd_samp;
+                    s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &rd_samp, wr_s_fe,
+                                    overruns, proc_us, sent_chunks + 1u);
+                    /* Only relock demod when auto_fe found a coherent HDZero CP peak (not noise!) */
+                    if ((ring_lapped || rd_samp != old_rd) && fe.cp_coh_q10 >= 540u && relock_cd == 0u) {
+                        /* Finish chunk k's pending final bank (b=7) BEFORE resetting demod state so
+                         * pre-relock samples never seed the new pilot ref and chunk k stays intact! */
+                        uint32_t pend_b = cur_b ^ 1u;
+                        int32_t  dummy_sl = 0;
+                        uint32_t dummy_ap = 0u, dummy_dsp = 0u;
+                        int nb_p = s2_demod_ap_process_bank(pend_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                                            ph_tmp, bp_tmp, idx_tmp, &dummy_sl, &dummy_ap);
+                        if (nb_p) {
+                            (void)s2_demod_finish_bootstrap_bank(mb, pend_b, two_ant, c_tmp, good_tmp,
+                                                                 ph_tmp, bp_tmp, idx_tmp, &dummy_dsp, &dummy_ap);
+                        }
+                        (void)s2_demod_flush_rot_slice(mb, 0u);
+                        (void)s2_demod_flush_rot_slice(mb, 1u);
+                        s2_demod_bank_clear(0u);
+                        s2_demod_bank_clear(1u);
+                        s2_hdz_demod_relock(&g_hdz_dem);
+                        g_dem_gtbls_uploaded = 0u;
+                        s2_demod_reset_weights_state(two_ant);
+                        relock_cd   = 200u; /* >= 250 ms between full relocks */
+                        ring_lapped = 0;
+                    }
+                }
+            }
+            if (k < 16u) {
+                volatile uint32_t *fk = fr + 8u + k * 8u;
+                fk[0] = proc_us;
+                fk[1] = dsp_cyc / 416u;
+                fk[2] = ap_cyc / 416u;
+                fk[3] = overruns;
+                fk[4] = rd_samp;
+                fk[5] = ((g_dem_g_jumped_cnt - gj_k0) << 16) | ((nb_k & 0xffu) << 8) | (good_k & 0xffu);
+                fk[6] = do_auto_fe ? fe.cp_coh_q10 : 0u;
+                fk[7] = (uint32_t)(int32_t)(g_hdz_dem.timing_err_samps * 1000.0f);
+            }
+            fr[6] = g_dem_g_jumped_cnt - gj_stream0;
+            fr[7] = pi_slip_cnt;
+            chunks_done = k + 1u;
+            if (agc.stop_req) break;
+        }
+
+        /* Drain the single final chunk (chunks_done - 1) ONCE at end of stream */
+        if (stream_err == 0 && chunks_done > 0u) {
+            uint32_t last_b = cur_b ^ 1u;
+            int32_t slip_last = 0;
+            uint32_t dummy_ap = 0u, dummy_dsp = 0u;
+            int nb = s2_demod_ap_process_bank(last_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                              ph_tmp, bp_tmp, idx_tmp, &slip_last, &dummy_ap);
+            int drc = 0;
+            if (nb) {
+                drc = s2_demod_finish_bootstrap_bank(mb, last_b, two_ant, c_tmp, good_tmp,
+                                                     ph_tmp, bp_tmp, idx_tmp, &dummy_dsp, &dummy_ap);
+            }
+            if (drc == 0) {
+                drc = s2_demod_flush_rot_slice(mb, 0u);
+                if (drc == 0) drc = s2_demod_flush_rot_slice(mb, 1u);
+            }
+            if (drc != 0) {
+                stream_err = drc;
+            } else {
+                uint32_t u_spins = 40000000u;
+                while (g_usb.ep1_in_busy && g_usb.configured && --u_spins) {
+                    (void)s2_dwc3_poll(&g_usb);
+                }
+                if (g_usb.ep1_in_busy || !g_usb.configured) {
+                    stream_err = -2;
+                } else {
+                    cm7_dsb();
+                    if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[(chunks_done - 1u) % 3u], tx_chunk_sz) != 0) {
+                        stream_err = -1;
+                    } else {
+                        sent_chunks++;
+                    }
+                }
+            }
+        }
+
+        (void)midstream_ctl_finish(&agc);
+        uint32_t drain_spins = 40000000u;
+        while (g_usb.ep1_in_busy && g_usb.configured && --drain_spins) {
+            (void)s2_dwc3_poll(&g_usb);
+        }
+        if (stream_err == 0 && (g_usb.ep1_in_busy || !g_usb.configured)) {
+            stream_err = -2;
+        }
+        uint32_t end_dt = (uint32_t)(cm7_cycles() - prev_cyc) + rem_cyc;
+        total_us += end_dt / 416u;
+        s2_rxdfe_stop();
+
+        g_demod_status      = (stream_err == 0) ? 0u : (0xe0000180u | (uint32_t)(-stream_err));
+        g_demod_chunks      = sent_chunks;
+        g_demod_us          = total_us;
+        g_demod_overruns    = overruns;
+        g_demod_max_proc_us = max_proc_us;
+        g_demod_avg_proc_us = (sent_chunks > 0u) ? (sum_proc_us / sent_chunks) : 0u;
+        g_demod_avg_ap_us   = (sent_chunks > 0u) ? (sum_ap_us / sent_chunks) : 0u;
+        g_demod_avg_dsp_us  = (sent_chunks > 0u) ? (sum_dsp_us / sent_chunks) : 0u;
+        break;
+    }
+
+    default:
+        rsp.status = 0xffffffffu;
+        send_rsp(&rsp);
+        break;
+    }
+}
+
+int main(void)
+{
+    g_cp_seq = 1u;
+    s2_ap_mpu_init_sdk();
+    cm7_dwt_init();
+
+    s2_uart_puts("\n=== tinkerglass-mod-hdzero ap_usb (standalone USB 3.0 DWC3 SDR) ===\n");
+
+    /* Auto-kick standalone CP if a valid Cortex-M7 vector table is staged at 0x70000000 */
+    uint32_t cp_sp = S2_REG32(S2_CP_ITCM_GLOBAL);
+    uint32_t cp_pc = S2_REG32(S2_CP_ITCM_GLOBAL + 4u);
+    if ((cp_sp & 0xff000000u) == 0x20000000u && (cp_pc & 1u) != 0u) {
+        s2_uart_puts("[ap_usb] kicking CP @ 0x70000000...\n");
+        s2_kick_cp_from_reset();
+    }
+
+    int rc = s2_dwc3_init(&g_usb, S2_DWC3_DMA_POOL_BASE);
+    s2_uart_puts("[ap_usb] dwc3_init rc=");
+    s2_uart_puthex32((uint32_t)rc);
+    s2_uart_puts(" gsnpsid=");
+    s2_uart_puthex32(g_usb.gsnpsid);
+    s2_uart_puts(" dsts=");
+    s2_uart_puthex32(S2_REG32(DWC3_DSTS));
+    s2_uart_puts("\n");
+
+    uint32_t last_cfg = 0u;
+    uint32_t last_con = 0u;
+    uint32_t last_rst = 0u;
+
+    for (;;) {
+        (void)s2_dwc3_poll(&g_usb);
+
+        if (g_usb.n_resets != last_rst) {
+            last_rst = g_usb.n_resets;
+            s2_uart_puts("[usb] USBRST #");
+            s2_uart_puthex32(last_rst);
+            s2_uart_puts("\n");
+        }
+        if (g_usb.n_connects != last_con) {
+            last_con = g_usb.n_connects;
+            s2_uart_puts("[usb] CONNECTDONE speed=");
+            s2_uart_puthex32(g_usb.speed);
+            s2_uart_puts(" (4=SuperSpeed, 0=HighSpeed)\n");
+        }
+        if (g_usb.configured != last_cfg) {
+            last_cfg = g_usb.configured;
+            s2_uart_puts("[usb] configured=");
+            s2_uart_puthex32(last_cfg);
+            s2_uart_puts(" speed=");
+            s2_uart_puthex32(g_usb.speed);
+            s2_uart_puts(" mps=");
+            s2_uart_puthex32(g_usb.bulk_mps);
+            s2_uart_puts("\n");
+        }
+
+        if (g_usb.configured) {
+            if (!g_usb.ep1_out_busy && !g_usb.ep1_out_done) {
+                (void)s2_dwc3_bulk_rx_arm(&g_usb, 1024u);
+            }
+            if (g_usb.ep1_out_done) {
+                g_usb.ep1_out_done = 0u;
+                uint32_t rxlen = g_usb.ep1_out_len;
+                if (rxlen >= sizeof(struct s2_usb_cmd)) {
+                    struct s2_usb_cmd cmd;
+                    const volatile uint8_t *src = g_usb.dma->bulk_rx_buf;
+                    uint8_t *dst = (uint8_t *)&cmd;
+                    for (uint32_t i = 0u; i < sizeof(cmd); i++) dst[i] = src[i];
+                    handle_usb_cmd(&cmd);
+                }
+                /* Re-arm immediately for next host command */
+                (void)s2_dwc3_bulk_rx_arm(&g_usb, 1024u);
+            }
+        }
+
+        /* Optional UART0 debug key 's' for live DWC3/CP status */
+        uint8_t ch = 0u;
+        if (s2_uart_getc_nonblock(&ch) && ch == 's') {
+            volatile struct s2_cp_mailbox *mb = cp_mbox();
+            s2_uart_puts("[usb] cfg=");
+            s2_uart_puthex32(g_usb.configured);
+            s2_uart_puts(" spd=");
+            s2_uart_puthex32(g_usb.speed);
+            s2_uart_puts(" ev=");
+            s2_uart_puthex32(g_usb.n_events);
+            s2_uart_puts(" setup=");
+            s2_uart_puthex32(g_usb.n_setups);
+            s2_uart_puts(" dsts=");
+            s2_uart_puthex32(S2_REG32(DWC3_DSTS));
+            s2_uart_puts(" cp_ipc=");
+            s2_uart_puthex32(mb->ipc_ready);
+            s2_uart_puts("\n");
+        }
+    }
+}

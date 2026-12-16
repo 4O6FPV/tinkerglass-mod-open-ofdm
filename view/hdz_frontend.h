@@ -54,6 +54,12 @@ void            hdz_frontend_push_iq88_direct(hdz_frontend_t *fe, hdz_resampler_
 void            hdz_frontend_push_iq66_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
                                               const uint8_t *iq66, size_t pairs, unsigned shift,
                                               hdz_frame_cb_t on_frame, void *ctx);
+/* Feed a pre-demodulated 480-byte Sparrow2 Phase C symbol packet directly into frame timing,
+ * Viterbi OSD datalink, and 16-QAM cell descrambling (bypassing host resampler/FFT/equalizer). */
+void            hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
+                                         uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
+                                         const int16_t dl_iq[6], const uint8_t nib[448],
+                                         hdz_frame_cb_t on_frame, void *ctx);
 /* Optional streaming per-row callback fired from the equalizer thread as each macroblock row completes. */
 void            hdz_frontend_set_row_cb(hdz_frontend_t *fe, hdz_row_cb_t on_row, void *ctx);
 /* The equalizer on a thread of its own (frames are then delivered on it); drain waits until it has caught up. */
