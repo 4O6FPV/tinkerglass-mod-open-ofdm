@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Host end-to-end verification of mods/hdzero's C11 HDZero decoder against fpvDROID's
- * synthetic HDZero transmitter (fpvDROID/native/tools/hdz_tx.h):
+ * Host end-to-end verification of mods/open_ofdm's C11 OpenOFDM decoder against fpvDROID's
+ * synthetic OpenOFDM transmitter (fpvDROID/native/tools/hdz_tx.h):
  *   0. the channel table against fpvDROID's (native/dsp/spectrum.h)
  *   1. 40 MS/s 540p60 Narrowband (17 MS/s OFDM) + VTX status packet
  *   2. 40 MS/s 720p60 Wideband (27 MS/s OFDM) + VTX status packet
@@ -22,16 +22,16 @@
 #include "spectrum.h"
 
 extern "C" {
-#include "hdz_blocks.h"
-#include "hdz_channels.h"
-#include "hdz_frontend.h"
-#include "hdz_iq.h"
+#include "ofdm_blocks.h"
+#include "ofdm_channels.h"
+#include "ofdm_frontend.h"
+#include "ofdm_iq.h"
 #include "iq_pack.h"
 #include "../hook/ap_mrc4.h"
-#define CP_HDZ27_NEED_S8
-#include "../hook/cp_hdz27.h"
+#define CP_OFDM27_NEED_S8
+#include "../hook/cp_ofdm27.h"
 }
-#include "../hook/s2/s2_hdz_demod.h"
+#include "../hook/s2/s2_ofdm_demod.h"
 
 struct CheckCtx {
     int frames = 0;
@@ -41,12 +41,12 @@ struct CheckCtx {
     std::vector<uint8_t> nv12_y, nv12_uv;
     std::vector<uint8_t> row_y, row_uv;
     int row_stride = 0;
-    const hdz_mode_t *row_mode = nullptr;
+    const ofdm_mode_t *row_mode = nullptr;
     int row_mismatches = 0;
     int bar_checks_ok = 0;
 };
 
-static void on_row_check(void *vctx, int row, const uint8_t *row_cells, size_t n_cells, const hdz_mode_t *mode) {
+static void on_row_check(void *vctx, int row, const uint8_t *row_cells, size_t n_cells, const ofdm_mode_t *mode) {
     auto *ctx = static_cast<CheckCtx *>(vctx);
     int stride = mode->w;
     if (row == 0 || ctx->row_mode != mode) {
@@ -55,10 +55,10 @@ static void on_row_check(void *vctx, int row, const uint8_t *row_cells, size_t n
         ctx->row_y.assign(size_t(stride) * size_t(mode->h), 0);
         ctx->row_uv.assign(size_t(stride) * size_t(mode->h / 2), 0);
     }
-    hdz_decode_row_nv12(mode, row_cells, n_cells, row, ctx->row_y.data(), ctx->row_uv.data(), stride);
+    ofdm_decode_row_nv12(mode, row_cells, n_cells, row, ctx->row_y.data(), ctx->row_uv.data(), stride);
 }
 
-static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, const hdz_mode_t *mode) {
+static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, const ofdm_mode_t *mode) {
     auto *ctx = static_cast<CheckCtx *>(vctx);
     ctx->frames++;
     ctx->w = mode->w;
@@ -66,15 +66,15 @@ static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, con
     ctx->mode_name = mode->name;
 
     ctx->rgbx.resize(size_t(mode->w) * size_t(mode->h) * 4u);
-    hdz_decode_frame_rgbx(mode, cells, n_cells, ctx->rgbx.data());
+    ofdm_decode_frame_rgbx(mode, cells, n_cells, ctx->rgbx.data());
 
     /* Also verify NV12 output matches Y luma of RGBX */
     int stride = mode->w;
     ctx->nv12_y.resize(size_t(stride) * size_t(mode->h));
     ctx->nv12_uv.resize(size_t(stride) * size_t(mode->h / 2));
-    hdz_decode_frame_nv12(mode, cells, n_cells, ctx->nv12_y.data(), ctx->nv12_uv.data(), stride);
+    ofdm_decode_frame_nv12(mode, cells, n_cells, ctx->nv12_y.data(), ctx->nv12_uv.data(), stride);
     if (!ctx->row_y.empty() && ctx->row_mode == mode) {
-        const size_t rc = hdz_mode_row_cells(mode);
+        const size_t rc = ofdm_mode_row_cells(mode);
         if (n_cells >= size_t(mode->rows) * rc) {
             if (ctx->row_y != ctx->nv12_y || ctx->row_uv != ctx->nv12_uv) ctx->row_mismatches++;
         }
@@ -97,7 +97,7 @@ static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, con
         int dg = std::abs(int(p[1]) - exp_rgb[b][1]);
         int db = std::abs(int(p[2]) - exp_rgb[b][2]);
         if (dr > 25 || dg > 25 || db > 25) {
-            if (std::getenv("HDZ_DEBUG_BARS"))
+            if (std::getenv("OFDM_DEBUG_BARS"))
                 std::printf("  frame %d bar %d got=(%u,%u,%u) exp=(%d,%d,%d)\n",
                             ctx->frames, b, p[0], p[1], p[2], exp_rgb[b][0], exp_rgb[b][1], exp_rgb[b][2]);
             ok = 0;
@@ -109,7 +109,7 @@ static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, con
         const int ng = std::clamp(int(std::lround(yn - 0.344 * cbn - 0.714 * crn)), 0, 255);
         const int nb = std::clamp(int(std::lround(yn + 1.772 * cbn)), 0, 255);
         if (std::abs(nr - int(p[0])) > 6 || std::abs(ng - int(p[1])) > 6 || std::abs(nb - int(p[2])) > 6) {
-            if (std::getenv("HDZ_DEBUG_BARS"))
+            if (std::getenv("OFDM_DEBUG_BARS"))
                 std::printf("  frame %d bar %d nv12=(%d,%d,%d) rgbx=(%u,%u,%u)\n",
                             ctx->frames, b, nr, ng, nb, p[0], p[1], p[2]);
             ctx->row_mismatches++;
@@ -118,14 +118,14 @@ static void on_frame_check(void *vctx, const uint8_t *cells, size_t n_cells, con
     if (ok) ctx->bar_checks_ok++;
 }
 
-static int run_40m_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band, uint8_t exp_status) {
+static int run_40m_test(const char *label, const hdz::Mode &tx_mode, ofdm_band_t band, uint8_t exp_status) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
     opt.offset_hz = 0.0;
     opt.status = exp_status;
     kp::hdztx::Transmitter tx(opt);
 
-    hdz_frontend_t *fe = hdz_frontend_create(40000000u, 0.0, 8, band);
+    ofdm_frontend_t *fe = ofdm_frontend_create(40000000u, 0.0, 8, band);
     if (!fe) return 1;
 
     CheckCtx ctx;
@@ -133,12 +133,12 @@ static int run_40m_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t 
     /* Generate ~0.25 s of 40 MS/s IQ (10M pairs -> ~15 frames at 60 fps) */
     for (int i = 0; i < 160; i++) {
         tx.next(chunk.data(), nullptr, 65536);
-        hdz_frontend_push(fe, chunk.data(), 65536, on_frame_check, &ctx);
+        ofdm_frontend_push(fe, chunk.data(), 65536, on_frame_check, &ctx);
     }
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     std::printf("[%s] locked=%d mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d\n",
                 label, st.locked, st.mode ? st.mode->name : "?",
                 (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
@@ -147,7 +147,7 @@ static int run_40m_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t 
 
     int pass = (st.locked && ctx.frames >= 5 && ctx.bar_checks_ok >= 5
                 && osd->have_status && osd->status[0] == exp_status);
-    hdz_frontend_destroy(fe);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
@@ -168,7 +168,7 @@ static void resample_40_to_3072(const std::vector<int16_t> &in40, std::vector<in
     }
 }
 
-static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, ofdm_band_t band,
                                   uint8_t exp_status, double cfo_hz, bool mirror_iq, double dc = 0.0,
                                   bool threaded = false, size_t quiet_pairs = 0, double fade_db = 0.0,
                                   int antennas = 0, double hop_ms = 0.0) {
@@ -237,7 +237,7 @@ static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, h
         for (size_t i = in; i < in + FR * 3 / 2; i += 16) pk = std::max<uint32_t>(pk, uint32_t(std::abs(int(iq3072[2 * i]))));
         cur = fade_db != 0.0 ? iqp_pick_shift(IQP_FMT_IQ44_20M, pk, uint32_t(cur)) : shift;
         fshift.push_back(uint8_t(cur));
-        n_packed += hdz_pack_iq44_20m_ref(iq3072.data() + 2 * in, FR * 3 / 2, uint8_t(cur), packed.data() + n_packed);
+        n_packed += ofdm_pack_iq44_20m_ref(iq3072.data() + 2 * in, FR * 3 / 2, uint8_t(cur), packed.data() + n_packed);
     }
     if (quiet_pairs) {  /* the VTX switched on later: first an empty channel, the receiver's 4-bit noise */
         std::mt19937 rng(7);
@@ -249,13 +249,13 @@ static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, h
         fshift.insert(fshift.begin(), (quiet_pairs + FR - 1) / FR, uint8_t(shift));
     }
 
-    hdz_frontend_t *fe = hdz_frontend_create(20480000u, 0.0, 8, band);
-    hdz_resampler_t rs;
-    if (!fe || hdz_resampler_init(&rs, 20480000u, 0.0, band) < 0) return 1;
-    if (threaded && hdz_frontend_start_thread(fe) < 0) return 1;
+    ofdm_frontend_t *fe = ofdm_frontend_create(20480000u, 0.0, 8, band);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 20480000u, 0.0, band) < 0) return 1;
+    if (threaded && ofdm_frontend_start_thread(fe) < 0) return 1;
 
     CheckCtx ctx;
-    if (const char *dir = std::getenv("HDZ_E2E_DUMPS")) {   /* the case as the radio's frames (hdzero_view --replay) */
+    if (const char *dir = std::getenv("OFDM_E2E_DUMPS")) {   /* the case as the radio's frames (open_ofdm_view --replay) */
         std::string fn = std::string(dir) + "/";
         for (const char *c = label; *c; c++) fn += std::isalnum((unsigned char)*c) ? *c : '_';
         if (FILE *df = std::fopen((fn + ".bin").c_str(), "wb")) {
@@ -272,20 +272,20 @@ static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, h
             std::fclose(df);
         }
     }
-    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR));
     /* the quiet part's frames are FR long from its start; the signal's frames follow it whole */
     const size_t lead = quiet_pairs % FR;
     for (size_t off = 0, k = 0; off < n_packed; k++) {
         size_t n = std::min<size_t>(k == 0 && lead ? lead : FR, n_packed - off);
-        size_t got = hdz_resampler_process_iq44(&rs, packed.data() + off, n, fshift[std::min(k, fshift.size() - 1)], rs_out.data());
+        size_t got = ofdm_resampler_process_iq44(&rs, packed.data() + off, n, fshift[std::min(k, fshift.size() - 1)], rs_out.data());
         off += n;
-        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
     }
-    hdz_frontend_drain(fe);
+    ofdm_frontend_drain(fe);
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d\n",
                 label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
                 st.mode ? st.mode->name : "?",
@@ -295,13 +295,13 @@ static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, h
 
     int pass = (st.locked && st.conj == (mirror_iq ? 1 : 0) && ctx.frames >= 5 && ctx.bar_checks_ok >= 5
                 && osd->have_status && osd->status[0] == exp_status);
-    hdz_resampler_free(&rs);
-    hdz_frontend_destroy(fe);
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
 /* Simulate Sparrow2 bw=5 tap=1 direct (30.72 MS/s -> IQ44) -> C11 decoder */
-static int run_sparrow2_30m_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+static int run_sparrow2_30m_test(const char *label, const hdz::Mode &tx_mode, ofdm_band_t band,
                                  uint8_t exp_status, double cfo_hz, bool mirror_iq = false) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
@@ -331,27 +331,27 @@ static int run_sparrow2_30m_test(const char *label, const hdz::Mode &tx_mode, hd
     std::vector<uint8_t> packed(n3072 + 4);
     size_t n_packed = 0;
     for (size_t in = 0; in + FR <= n3072; in += FR) {
-        n_packed += hdz_pack_iq44_30m_ref(iq3072.data() + 2 * in, FR, uint8_t(shift), packed.data() + n_packed);
+        n_packed += ofdm_pack_iq44_30m_ref(iq3072.data() + 2 * in, FR, uint8_t(shift), packed.data() + n_packed);
     }
 
-    hdz_frontend_t *fe = hdz_frontend_create(30720000u, 0.0, 8, band);
-    hdz_resampler_t rs;
-    if (!fe || hdz_resampler_init(&rs, 30720000u, 0.0, band) < 0) return 1;
-    if (hdz_frontend_start_thread(fe) < 0) return 1;
+    ofdm_frontend_t *fe = ofdm_frontend_create(30720000u, 0.0, 8, band);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 30720000u, 0.0, band) < 0) return 1;
+    if (ofdm_frontend_start_thread(fe) < 0) return 1;
 
     CheckCtx ctx;
-    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR));
     for (size_t off = 0; off < n_packed;) {
         size_t n = std::min<size_t>(FR, n_packed - off);
-        size_t got = hdz_resampler_process_iq44(&rs, packed.data() + off, n, uint8_t(shift), rs_out.data());
+        size_t got = ofdm_resampler_process_iq44(&rs, packed.data() + off, n, uint8_t(shift), rs_out.data());
         off += n;
-        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
     }
-    hdz_frontend_drain(fe);
+    ofdm_frontend_drain(fe);
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d\n",
                 label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
                 st.mode ? st.mode->name : "?",
@@ -361,13 +361,13 @@ static int run_sparrow2_30m_test(const char *label, const hdz::Mode &tx_mode, hd
 
     int pass = (st.locked && st.conj == (mirror_iq ? 1 : 0) && ctx.frames >= 5 && ctx.bar_checks_ok >= 5
                 && osd->have_status && osd->status[0] == exp_status);
-    hdz_resampler_free(&rs);
-    hdz_frontend_destroy(fe);
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
-/* Simulate Sparrow2 CP offload: 30.72 MS/s SHARERAM ring -> cp_hdz27_run() (27.00 MS/s IQ44) -> 1:1 bypass -> C11 decoder */
-static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+/* Simulate Sparrow2 CP offload: 30.72 MS/s SHARERAM ring -> cp_ofdm27_run() (27.00 MS/s IQ44) -> 1:1 bypass -> C11 decoder */
+static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, ofdm_band_t band,
                                    uint8_t exp_status, double cfo_hz, bool mirror_iq = false) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
@@ -392,7 +392,7 @@ static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, h
     }
     uint32_t shift = iqp_pick_shift(IQP_FMT_IQ44_27M, peak, 99u);
 
-    /* Lay out a realistic 737,280 B stride-2 SHARERAM ring so cp_hdz27_run() exercises ring wraps */
+    /* Lay out a realistic 737,280 B stride-2 SHARERAM ring so cp_ofdm27_run() exercises ring wraps */
     const uint32_t RING_SAMPLES = 92160u;
     const uint32_t RING_BYTES = RING_SAMPLES * 8u;
     std::vector<uint32_t> ring(RING_SAMPLES * 2u, 0u);
@@ -409,33 +409,33 @@ static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, h
     };
     fill_ring_span(0u, RING_BYTES);
 
-    cp_hdz27_t cp;
-    cp_hdz27_reset(&cp);
+    cp_ofdm27_t cp;
+    cp_ofdm27_reset(&cp);
 
-    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
-    hdz_resampler_t rs;
-    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
-    if (hdz_frontend_start_thread(fe) < 0) return 1;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, band);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
+    if (ofdm_frontend_start_thread(fe) < 0) return 1;
 
     CheckCtx ctx;
     const uint32_t FR27 = 16368u;
     std::vector<uint8_t> pkt(FR27);
-    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR27));
     uint32_t rd_bytes = 0u;
     while (in_cursor < n3072) {
         uint32_t prev_rd = rd_bytes;
-        uint32_t pk = cp_hdz27_run(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, shift, pkt.data(), &rd_bytes);
+        uint32_t pk = cp_ofdm27_run(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, shift, pkt.data(), &rd_bytes);
         (void)pk;
         uint32_t consumed = (rd_bytes >= prev_rd) ? (rd_bytes - prev_rd) : (RING_BYTES - prev_rd + rd_bytes);
         fill_ring_span(prev_rd, consumed);
-        size_t got = hdz_resampler_process_iq44(&rs, pkt.data(), FR27, uint8_t(shift), rs_out.data());
-        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+        size_t got = ofdm_resampler_process_iq44(&rs, pkt.data(), FR27, uint8_t(shift), rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
     }
-    hdz_frontend_drain(fe);
+    ofdm_frontend_drain(fe);
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d\n",
                 label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
                 st.mode ? st.mode->name : "?",
@@ -445,8 +445,8 @@ static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, h
 
     int pass = (st.locked && st.conj == (mirror_iq ? 1 : 0) && ctx.frames >= 5 && ctx.bar_checks_ok >= 5
                 && osd->have_status && osd->status[0] == exp_status);
-    hdz_resampler_free(&rs);
-    hdz_frontend_destroy(fe);
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
@@ -557,8 +557,8 @@ static void resample_40_to_3072_hq(const std::vector<int16_t> &in40, std::vector
     }
 }
 
-/* Simulate Sparrow2 CP offload IQ88/IQ66: 30.72 MS/s SHARERAM ring -> cp_hdz27_run_iq{88,66}() -> 1:1 bypass + streaming row IDCT */
-static int run_sparrow2_cp27_packed_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+/* Simulate Sparrow2 CP offload IQ88/IQ66: 30.72 MS/s SHARERAM ring -> cp_ofdm27_run_iq{88,66}() -> 1:1 bypass + streaming row IDCT */
+static int run_sparrow2_cp27_packed_test(const char *label, const hdz::Mode &tx_mode, ofdm_band_t band,
                                          uint8_t exp_status, double cfo_hz, double bw5_snr_db, bool iq66,
                                          bool ant_switch = false) {
     kp::hdztx::Options opt;
@@ -599,43 +599,43 @@ static int run_sparrow2_cp27_packed_test(const char *label, const hdz::Mode &tx_
     };
     fill_ring_span(0u, RING_BYTES);
 
-    cp_hdz27_t cp;
-    cp_hdz27_reset(&cp);
+    cp_ofdm27_t cp;
+    cp_ofdm27_reset(&cp);
 
-    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
-    hdz_resampler_t rs;
-    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
-    if (hdz_frontend_start_thread(fe) < 0) return 1;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, band);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
+    if (ofdm_frontend_start_thread(fe) < 0) return 1;
 
     CheckCtx ctx;
-    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
     const uint32_t FR27 = iq66 ? 16372u : 8184u;
     std::vector<uint8_t> pkt(iqp_payload_bytes(fmt, FR27) + 4u);
-    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR27));
     uint32_t rd_bytes = 0u;
     bool sw_done = false;
     while (in_cursor < n3072) {
         if (ant_switch && !sw_done && in_cursor >= n3072 / 2 + RING_SAMPLES) {
             sw_done = true;
-            hdz_resampler_reset_dc(&rs);
-            hdz_frontend_antenna_changed(fe);
+            ofdm_resampler_reset_dc(&rs);
+            ofdm_frontend_antenna_changed(fe);
         }
         uint32_t prev_rd = rd_bytes;
         const uint32_t frame_shift = shift;
-        uint32_t pk = iq66 ? cp_hdz27_run_iq66(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, frame_shift, pkt.data(), &rd_bytes)
-                           : cp_hdz27_run_iq88(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, frame_shift, pkt.data(), &rd_bytes);
+        uint32_t pk = iq66 ? cp_ofdm27_run_iq66(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, frame_shift, pkt.data(), &rd_bytes)
+                           : cp_ofdm27_run_iq88(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, frame_shift, pkt.data(), &rd_bytes);
         shift = iqp_pick_shift(fmt, pk, frame_shift);
         uint32_t consumed = (rd_bytes >= prev_rd) ? (rd_bytes - prev_rd) : (RING_BYTES - prev_rd + rd_bytes);
         fill_ring_span(prev_rd, consumed);
-        size_t got = iq66 ? hdz_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data())
-                          : hdz_resampler_process_iq88(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
-        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+        size_t got = iq66 ? ofdm_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data())
+                          : ofdm_resampler_process_iq88(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
     }
-    hdz_frontend_drain(fe);
+    ofdm_frontend_drain(fe);
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d row_mis=%d\n",
                 label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
                 st.mode ? st.mode->name : "?",
@@ -649,24 +649,24 @@ static int run_sparrow2_cp27_packed_test(const char *label, const hdz::Mode &tx_
     int pass = (st.locked && st.dropped <= max_drop && ctx.frames >= (ant_switch ? 10 : 5)
                 && ctx.bar_checks_ok >= min_bars && ctx.row_mismatches == 0 && st.evm_db < evm_max
                 && osd->have_status && osd->status[0] == exp_status);
-    hdz_resampler_free(&rs);
-    hdz_frontend_destroy(fe);
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
-/* Every channel we offer is one of HDZero's, at its frequency (L5-L8 were once 4 MHz low: ~240 bins, no lock),
- * and every one of HDZero's in the Sparrow2's range is offered. */
+/* Every channel we offer is one of OpenOFDM's, at its frequency (L5-L8 were once 4 MHz low: ~240 bins, no lock),
+ * and every one of OpenOFDM's in the Sparrow2's range is offered. */
 static int check_channels() {
     int fail = 0, in_range = 0;
     for (const auto &c : kp::kHdzChannels) {
         const int mhz = int(c.hz / 1e6);
         if (mhz < 5470 || mhz > 5969) continue;
         in_range++;
-        const int i = hdz_ch_index(mhz);
-        if (i < 0 || std::strcmp(HDZ_CH[i].label, c.name) != 0) { std::printf("channel %s %d MHz missing\n", c.name, mhz); fail = 1; }
+        const int i = ofdm_ch_index(mhz);
+        if (i < 0 || std::strcmp(OFDM_CH[i].label, c.name) != 0) { std::printf("channel %s %d MHz missing\n", c.name, mhz); fail = 1; }
     }
-    if (in_range != HDZ_NUM_CH) { std::printf("channels: %d offered, %d of HDZero's in range\n", HDZ_NUM_CH, in_range); fail = 1; }
-    std::printf("[channels] %s (%d)\n", fail ? "FAIL" : "ok", HDZ_NUM_CH);
+    if (in_range != OFDM_NUM_CH) { std::printf("channels: %d offered, %d of OpenOFDM's in range\n", OFDM_NUM_CH, in_range); fail = 1; }
+    std::printf("[channels] %s (%d)\n", fail ? "FAIL" : "ok", OFDM_NUM_CH);
     return fail;
 }
 
@@ -696,8 +696,8 @@ static int generate_iq66_bench(const char *out_path, int video_frames) {
     FILE *fp = std::fopen(out_path, "wb");
     if (!fp) { std::perror(out_path); return 1; }
 
-    cp_hdz27_t cp;
-    cp_hdz27_reset(&cp);
+    cp_ofdm27_t cp;
+    cp_ofdm27_reset(&cp);
     uint32_t shift = 7u, rd_bytes = 0u, wr_idx = 0u;
     uint16_t seq = 0;
     uint64_t total_out = 0;
@@ -711,7 +711,7 @@ static int generate_iq66_bench(const char *out_path, int video_frames) {
     auto emit_from_ring = [&](uint32_t max_avail_in_ring) {
         while (max_avail_in_ring > 60000u) {
             const uint32_t prev_rd = rd_bytes;
-            const uint32_t pk = cp_hdz27_run_iq66(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, shift,
+            const uint32_t pk = cp_ofdm27_run_iq66(&cp, ring.data(), RING_BYTES, rd_bytes, FR27, shift,
                                                   pkt.data() + sizeof(struct iqp_frame_hdr), &rd_bytes);
             const uint32_t consumed_bytes = (rd_bytes >= prev_rd) ? (rd_bytes - prev_rd) : (RING_BYTES - prev_rd + rd_bytes);
             const uint32_t consumed_samp = consumed_bytes / 8u;
@@ -808,9 +808,9 @@ static int run_cp_s4_continuity_test() {
     /* Untiled continuous single-pass reference over raw_in */
     std::vector<uint32_t> linear_ref(TOTAL_IN, 0u);
     ap_mrc4_combine_span_ring(&mrc.wr01, raw_in.data(), TOTAL_IN * 8u, 0u, TOTAL_IN, linear_ref.data());
-    cp_hdz27_t cp_ref;
-    cp_hdz27_reset(&cp_ref);
-    cp_hdz27_run_iq66_s4(&cp_ref, linear_ref.data(), TOTAL, shift_s4, ref_out.data());
+    cp_ofdm27_t cp_ref;
+    cp_ofdm27_reset(&cp_ref);
+    cp_ofdm27_run_iq66_s4(&cp_ref, linear_ref.data(), TOTAL, shift_s4, ref_out.data());
 
     /* Tiled + horizontal 40/60 AP/CP split on wrapping SHARERAM ring */
     const uint32_t RING_SAMPLES = 92160u;
@@ -839,9 +839,9 @@ static int run_cp_s4_continuity_test() {
         const uint32_t rd_cp  = (rd_bytes + adv_ap * 8u) % RING_BYTES;
         uint8_t *const dst    = blk_out.data() + p * ((CHUNK * 3u) / 2u);
 
-        (void)cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_bytes, ph, n_ap,
+        (void)cp_ofdm27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_bytes, ph, n_ap,
                                        shift_s4, dst, tile, out_tile);
-        (void)cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_cp, ph_cp, n_cp,
+        (void)cp_ofdm27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_cp, ph_cp, n_cp,
                                        shift_s4, dst + (n_ap >> 1) * 3u, tile, nullptr);
 
         const uint32_t adv_all  = CHUNK + (ph + 31u * CHUNK) / 225u;
@@ -856,7 +856,7 @@ static int run_cp_s4_continuity_test() {
         if (ref_out[i] != blk_out[i]) diffs++;
     }
     const bool pass = diffs == 0;
-    std::printf("[%-38s] bytes=%zu diffs=%d %s\n", "CP_OP_HDZ27_MRC4_IQ66 Continuity",
+    std::printf("[%-38s] bytes=%zu diffs=%d %s\n", "CP_OP_OFDM27_MRC4_IQ66 Continuity",
                 out_bytes, diffs, pass ? "ok" : "FAIL");
     return pass ? 0 : 1;
 }
@@ -927,17 +927,17 @@ static int run_sparrow2_mrc4_e2e_test(const char *label, bool clip_ant0) {
     ap_mrc4_t mrc;
     ap_mrc4_reset(&mrc);
 
-    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, HDZ_BAND_WIDE);
-    hdz_resampler_t rs;
-    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, HDZ_BAND_WIDE) < 0) return 1;
-    if (hdz_frontend_start_thread(fe) < 0) return 1;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, OFDM_BAND_WIDE);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, OFDM_BAND_WIDE) < 0) return 1;
+    if (ofdm_frontend_start_thread(fe) < 0) return 1;
 
     CheckCtx ctx;
-    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
     const uint32_t FR27 = 21152u;
     uint32_t tile[304], out_tile[100];
     std::vector<uint8_t> pkt(iqp_payload_bytes(IQP_FMT_IQ66_27M, FR27) + 4u);
-    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR27));
 
     uint32_t rd_bytes = 0u, ph = 0u, shift = 99u, upd_cnt = 0u, prev_pk = 0u;
     while (in_cursor < n3072) {
@@ -954,9 +954,9 @@ static int run_sparrow2_mrc4_e2e_test(const char *label, bool clip_ant0) {
         const uint32_t ph_cp  = (ph + 31u * n_ap) % 225u;
         const uint32_t rd_cp  = (rd_bytes + adv_ap * 8u) % RING_BYTES;
 
-        prev_pk = cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_bytes, ph, n_ap,
+        prev_pk = cp_ofdm27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_bytes, ph, n_ap,
                                            shift + 4u, pkt.data(), tile, out_tile);
-        (void)cp_hdz27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_cp, ph_cp, n_cp,
+        (void)cp_ofdm27_mrc4_iq66_tiled(&mrc.wr01, ring.data(), RING_BYTES, rd_cp, ph_cp, n_cp,
                                        shift + 4u, pkt.data() + (n_ap >> 1) * 3u, tile, nullptr);
 
         const uint32_t consumed = adv * 8u;
@@ -964,14 +964,14 @@ static int run_sparrow2_mrc4_e2e_test(const char *label, bool clip_ant0) {
         rd_bytes = (rd_bytes + consumed) % RING_BYTES;
         ph       = (ph + 31u * FR27) % 225u;
 
-        size_t ns = hdz_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(shift), rs_out.data());
-        hdz_frontend_push_resampled(fe, rs_out.data(), ns, on_frame_check, &ctx);
+        size_t ns = ofdm_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(shift), rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), ns, on_frame_check, &ctx);
     }
-    hdz_frontend_drain(fe);
+    ofdm_frontend_drain(fe);
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     const bool ant0_zeroed = !clip_ant0 || (mrc.wr[0] == 0 && mrc.wi[0] == 0);
     const bool pass = st.locked && st.dropped == 0u && ctx.frames >= 5 &&
                       ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
@@ -981,8 +981,8 @@ static int run_sparrow2_mrc4_e2e_test(const char *label, bool clip_ant0) {
                 label, st.locked, st.mode ? st.mode->name : "?",
                 mrc.ref, mrc.wr[0], mrc.wi[0],
                 ctx.frames, ctx.row_mismatches, st.evm_db, pass ? "ok" : "FAIL");
-    hdz_resampler_free(&rs);
-    hdz_frontend_destroy(fe);
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
@@ -1011,7 +1011,7 @@ static void resample_40_to_2700_hq(const std::vector<int16_t> &in40, std::vector
 }
 
 /* Simulate Sparrow2 native RXDFE 27.000 MS/s + HW +500 kHz NCO -> direct IQ66 -> 1:1 bypass + streaming row IDCT */
-static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mode, ofdm_band_t band,
                                        uint8_t exp_status, double cfo_hz, bool mirror_iq = false) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
@@ -1039,12 +1039,12 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
     std::vector<int16_t> iq27;
     resample_40_to_2700_hq(iq40, iq27);
 
-    /* Cross-check pk_span66_2_hdz27's 8-sample -> 3-word little-endian bit packing against hdz_pack_iq66_27m_ref */
+    /* Cross-check pk_span66_2_ofdm27's 8-sample -> 3-word little-endian bit packing against ofdm_pack_iq66_27m_ref */
     {
         uint8_t ref_b[24] = {}, w_b[24] = {};
         uint32_t w_u[6] = {};
         const uint8_t test_sh = 7u;
-        hdz_pack_iq66_27m_ref(iq27.data() + 2048, 16, test_sh, ref_b);
+        ofdm_pack_iq66_27m_ref(iq27.data() + 2048, 16, test_sh, ref_b);
         for (int j = 0; j < 2; j++) {
             const int16_t *s = iq27.data() + 2048 + j * 16;
             auto packw = [&](int k) {
@@ -1074,15 +1074,15 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
     }
     uint32_t shift = iqp_pick_shift(IQP_FMT_IQ66_27M, peak, 99u);
 
-    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
-    hdz_resampler_t rs;
-    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
-    if (hdz_frontend_start_thread(fe) < 0) return 1;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, band);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
+    if (ofdm_frontend_start_thread(fe) < 0) return 1;
 
     CheckCtx ctx;
-    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
     std::vector<uint8_t> pkt(iqp_payload_bytes(IQP_FMT_IQ66_27M, FR27) + 4u);
-    std::vector<hdz_cf_t> rs_out(hdz_resampler_capacity(&rs, FR27));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR27));
     for (size_t off = 0; off + FR27 <= n27; off += FR27) {
         uint32_t fpk = 0;
         for (size_t i = off; i < off + FR27; i += 16) {
@@ -1092,16 +1092,16 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
             if (aq > fpk) fpk = aq;
         }
         const uint32_t frame_shift = shift;
-        hdz_pack_iq66_27m_ref(iq27.data() + 2 * off, FR27, uint8_t(frame_shift), pkt.data());
+        ofdm_pack_iq66_27m_ref(iq27.data() + 2 * off, FR27, uint8_t(frame_shift), pkt.data());
         shift = iqp_pick_shift(IQP_FMT_IQ66_27M, fpk, frame_shift);
-        size_t got = hdz_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
-        hdz_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+        size_t got = ofdm_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
     }
-    hdz_frontend_drain(fe);
+    ofdm_frontend_drain(fe);
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     const uint64_t max_drop = (&tx_mode == &hdz::k720p60) ? 0u : 2u; /* non-default modes switch after 2 status packets */
     const bool pass = st.locked && st.conj == (mirror_iq ? 1 : 0) && st.dropped <= max_drop &&
                       std::abs(st.acq_d) <= 2 && st.acq_hole <= 0.03f &&
@@ -1113,15 +1113,15 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
                 (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
                 (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0,
                 ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
-    hdz_resampler_free(&rs);
-    hdz_frontend_destroy(fe);
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
-/* Phase C end-to-end test: 2-antenna 27.000 MS/s TX -> Sparrow2 AP+DSP s2_hdz_demod.h
- * (gather + Q15 MRC + rot_slice -> 480 B/sym s2_hdz_sym_pkt) -> host hdz_frontend_push_s2_pkt(). */
+/* Phase C end-to-end test: 2-antenna 27.000 MS/s TX -> Sparrow2 AP+DSP s2_ofdm_demod.h
+ * (gather + Q15 MRC + rot_slice -> 480 B/sym s2_ofdm_sym_pkt) -> host ofdm_frontend_push_s2_pkt(). */
 static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode,
-                                     hdz_band_t band, uint8_t exp_status, double cfo_hz) {
+                                     ofdm_band_t band, uint8_t exp_status, double cfo_hz) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
     opt.offset_hz = cfo_hz;
@@ -1182,22 +1182,22 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
     const double cfo_est = std::atan2(best_c.imag(), best_c.real()) * fs / (2.0 * M_PI * double(hdz::N));
     const double w_nco = -2.0 * M_PI * cfo_est / fs;
 
-    struct s2_hdz_demod dem;
-    s2_hdz_demod_init(&dem, 2);
+    struct s2_ofdm_demod dem;
+    s2_ofdm_demod_init(&dem, 2);
     int16_t w0_q15[2048] = {}, w1_q15[2048] = {};
     int16_t y0[2048], y1[2048], z_mrc[2048];
-    int16_t g0_buf[S2_HDZ_GATHER_PRE_FULL_N * 2], g1_buf[S2_HDZ_GATHER_PRE_FULL_N * 2];
-    int16_t z_post[S2_HDZ_GATHER_POST_N * 2];
-    uint32_t tbl_full[S2_HDZ_GATHER_PRE_FULL_N];
-    uint32_t tbl_fast[4][S2_HDZ_GATHER_PRE_FAST_N];
-    uint32_t tbl_post[S2_HDZ_GATHER_POST_N];
-    uint8_t  post_half[S2_HDZ_POST_DATA_N];
+    int16_t g0_buf[S2_OFDM_GATHER_PRE_FULL_N * 2], g1_buf[S2_OFDM_GATHER_PRE_FULL_N * 2];
+    int16_t z_post[S2_OFDM_GATHER_POST_N * 2];
+    uint32_t tbl_full[S2_OFDM_GATHER_PRE_FULL_N];
+    uint32_t tbl_fast[4][S2_OFDM_GATHER_PRE_FAST_N];
+    uint32_t tbl_post[S2_OFDM_GATHER_POST_N];
+    uint8_t  post_half[S2_OFDM_POST_DATA_N];
     float xr[1024], xi[1024], yr[1024], yi[1024];
 
-    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, band);
     if (!fe) return 1;
     CheckCtx ctx;
-    hdz_frontend_set_row_cb(fe, on_row_check, &ctx);
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
 
     auto q16_shl3 = [](float v) -> int16_t {
         float s = v / 8.0f; /* OP_VSHL3_16 (x8) -> OP_FFT1024 (/64) => net /8 */
@@ -1229,8 +1229,8 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
         if (!dem.locked) {
             probe_ffts.insert(probe_ffts.end(), y0, y0 + 2048);
             if (probe_ffts.size() >= 16u * 2048u) {
-                (void)s2_hdz_demod_detect_shift(&dem, probe_ffts.data(), 16u);
-                s2_hdz_demod_build_gather_tables(&dem, tbl_full, tbl_fast, tbl_post, post_half);
+                (void)s2_ofdm_demod_detect_shift(&dem, probe_ffts.data(), 16u);
+                s2_ofdm_demod_build_gather_tables(&dem, tbl_full, tbl_fast, tbl_post, post_half);
             }
             pos += size_t(hdz::T);
             continue;
@@ -1238,35 +1238,35 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
 
         int use_full = 1;
         uint8_t pred_ph = 0u;
-        s2_hdz_demod_predict_gather(&dem, 0u, &use_full, &pred_ph);
+        s2_ofdm_demod_predict_gather(&dem, 0u, &use_full, &pred_ph);
         const uint32_t *gtbl = use_full ? tbl_full : tbl_fast[pred_ph];
-        uint32_t gcnt = use_full ? S2_HDZ_GATHER_PRE_FULL_N : S2_HDZ_GATHER_PRE_FAST_N;
-        s2_hdz_gather_emu(y0, g0_buf, gtbl, gcnt);
-        s2_hdz_gather_emu(y1, g1_buf, gtbl, gcnt);
+        uint32_t gcnt = use_full ? S2_OFDM_GATHER_PRE_FULL_N : S2_OFDM_GATHER_PRE_FAST_N;
+        s2_ofdm_gather_emu(y0, g0_buf, gtbl, gcnt);
+        s2_ofdm_gather_emu(y1, g1_buf, gtbl, gcnt);
 
         float c = 0.0f, g = 0.0f, bpwr = 0.0f;
         int good = 0, need_w = 0, slip_req = 0;
         uint8_t ph = 0u;
         uint32_t sym_idx = 0u;
-        s2_hdz_demod_pre_mrc_gathered(&dem, g0_buf, g1_buf, use_full, pred_ph,
+        s2_ofdm_demod_pre_mrc_gathered(&dem, g0_buf, g1_buf, use_full, pred_ph,
                                       &c, &g, &good, &ph, &bpwr, &need_w, &slip_req, &sym_idx);
         if (need_w) {
-            s2_hdz_demod_build_mrc_weights(&dem, g, w0_q15, w1_q15);
+            s2_ofdm_demod_build_mrc_weights(&dem, g, w0_q15, w1_q15);
         }
-        s2_hdz_mrc_q15_emu(w0_q15, y0, w1_q15, y1, z_mrc, 1);
-        s2_hdz_gather_emu(z_mrc, z_post, tbl_post, S2_HDZ_GATHER_POST_N);
+        s2_ofdm_mrc_q15_emu(w0_q15, y0, w1_q15, y1, z_mrc, 1);
+        s2_ofdm_gather_emu(z_mrc, z_post, tbl_post, S2_OFDM_GATHER_POST_N);
 
-        struct s2_hdz_sym_pkt pkt;
-        struct s2_hdz_rot_slice_params rsp;
+        struct s2_ofdm_sym_pkt pkt;
+        struct s2_ofdm_rot_slice_params rsp;
         std::memset(&pkt, 0, sizeof pkt);
         std::memset(&rsp, 0, sizeof rsp);
-        s2_hdz_demod_prep_slice_dg(&dem, z_post, post_half, c, g - dem.g_baked,
+        s2_ofdm_demod_prep_slice_dg(&dem, z_post, post_half, c, g - dem.g_baked,
                                    good, ph, bpwr, sym_idx, &pkt, &rsp);
-        s2_hdz_rot_slice_emu(z_mrc, &rsp, pkt.nib);
+        s2_ofdm_rot_slice_emu(z_mrc, &rsp, pkt.nib);
 
-        /* Match ap_hdz.c's 2-bank (8-symbol) pre-stream warm-start before emitting USB chunks */
+        /* Match ap_ofdm.c's 2-bank (8-symbol) pre-stream warm-start before emitting USB chunks */
         if (sym_idx >= 8u) {
-            hdz_frontend_push_s2_pkt(fe, pkt.sym_idx, pkt.ph, pkt.flags, pkt.inner_q15, pkt.evm_q15,
+            ofdm_frontend_push_s2_pkt(fe, pkt.sym_idx, pkt.ph, pkt.flags, pkt.inner_q15, pkt.evm_q15,
                                      pkt.band_pwr, pkt.dl_iq, pkt.nib, on_frame_check, &ctx);
             syms_out++;
         }
@@ -1277,9 +1277,9 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
         }
     }
 
-    hdz_status_t st;
-    hdz_frontend_status(fe, &st);
-    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     const uint64_t max_drop = (&tx_mode == &hdz::k720p60) ? 0u : 2u;
     const bool pass = st.locked && st.dropped <= max_drop &&
                       ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
@@ -1289,64 +1289,64 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
                 (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
                 (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0,
                 ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
-    hdz_frontend_destroy(fe);
+    ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
-    hdz_blocks_init();
+    ofdm_blocks_init();
     if (argc >= 3 && std::strcmp(argv[1], "--gen-iq66") == 0) {
         int vf = (argc >= 4) ? std::atoi(argv[3]) : 120;
         return generate_iq66_bench(argv[2], vf);
     }
     int fail = check_channels();
-    fail |= run_40m_test("40M 540p60 Narrow", hdz::k540p60, HDZ_BAND_NARROW, 0x33);
-    fail |= run_40m_test("40M 720p60 Wide",   hdz::k720p60, HDZ_BAND_WIDE,   0x99);
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60",              hdz::k540p60, HDZ_BAND_NARROW, 0x33,     0.0, false);
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 -15.5kHz CFO", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false);
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 Mirrored IQ",  hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, true);
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 receiver DC",  hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 1.0);
+    fail |= run_40m_test("40M 540p60 Narrow", hdz::k540p60, OFDM_BAND_NARROW, 0x33);
+    fail |= run_40m_test("40M 720p60 Wide",   hdz::k720p60, OFDM_BAND_WIDE,   0x99);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60",              hdz::k540p60, OFDM_BAND_NARROW, 0x33,     0.0, false);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 -15.5kHz CFO", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 Mirrored IQ",  hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, true);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 receiver DC",  hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 1.0);
     /* as on the goggles: the equalizer on its own thread */
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 two threads",  hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 1.0, true);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 two threads",  hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 1.0, true);
     /* fpvDROID #90: tries with no signal keep their sums; a VTX switched on locks as before, on an even and an odd try
      * (100 symbols = 127 200 input pairs later) */
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 VTX on later", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 3000000);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 VTX on later", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 3000000);
     /* the radio's shift changes as the level moves: the samples must keep their scale across frames */
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 fading, shift per frame", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 0, 12.0);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 fading, shift per frame", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 0, 12.0);
     /* one antenna, with its own phase, gain and receiver DC (the receiver now keeps one: view.c strongest_antenna) */
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 one antenna", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 0, 0.0, 1);
-    (void)run_sparrow2_iq44_test("Sparrow2 20.48M 720p60 one antenna (info)", hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, false, 0.0, false, 0, 0.0, 1);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 one antenna", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 0, 0.0, 1);
+    (void)run_sparrow2_iq44_test("Sparrow2 20.48M 720p60 one antenna (info)", hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0, false, 0.0, false, 0, 0.0, 1);
     /* two antennas, the radio changing between them every millisecond (RADIO_ALL): what the receiver did before */
-    run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 antennas hop 1ms (info)", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 0, 0.0, 2, 1.0);
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 VTX on later+", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 3127200);
+    run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 antennas hop 1ms (info)", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 0, 0.0, 2, 1.0);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 VTX on later+", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0, false, 0.0, false, 3127200);
     /* Informational: check what 20.48 MS/s sees on Wideband 720p60 (23.4 MHz > 20.48 MHz Nyquist) */
-    (void)run_sparrow2_iq44_test("Sparrow2 20.48M 720p60 Wide (info)",    hdz::k720p60, HDZ_BAND_WIDE,   0x99, -15500.0, false);
+    (void)run_sparrow2_iq44_test("Sparrow2 20.48M 720p60 Wide (info)",    hdz::k720p60, OFDM_BAND_WIDE,   0x99, -15500.0, false);
     /* Sparrow2 bw=5 tap=1 direct (30.72 MS/s IQ44): fits both Wideband 720p60 (27 MS/s) and Narrowband 540p60 */
-    fail |= run_sparrow2_30m_test("Sparrow2 30.72M direct 720p60 Wide",   hdz::k720p60, HDZ_BAND_WIDE,   0x99, -15500.0);
-    fail |= run_sparrow2_30m_test("Sparrow2 30.72M direct 540p60 Narrow", hdz::k540p60, HDZ_BAND_NARROW, 0x33, -15500.0);
+    fail |= run_sparrow2_30m_test("Sparrow2 30.72M direct 720p60 Wide",   hdz::k720p60, OFDM_BAND_WIDE,   0x99, -15500.0);
+    fail |= run_sparrow2_30m_test("Sparrow2 30.72M direct 540p60 Narrow", hdz::k540p60, OFDM_BAND_NARROW, 0x33, -15500.0);
     /* Sparrow2 X.5 MHz LO grid (-500 kHz offset + CFO) */
-    fail |= run_sparrow2_30m_test("Sparrow2 30.72M direct 720p60 -500kHz LO", hdz::k720p60, HDZ_BAND_WIDE,   0x99, -515500.0);
-    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 -500kHz LO",       hdz::k540p60, HDZ_BAND_NARROW, 0x33, -515500.0, false);
+    fail |= run_sparrow2_30m_test("Sparrow2 30.72M direct 720p60 -500kHz LO", hdz::k720p60, OFDM_BAND_WIDE,   0x99, -515500.0);
+    fail |= run_sparrow2_iq44_test("Sparrow2 20.48M 540p60 -500kHz LO",       hdz::k540p60, OFDM_BAND_NARROW, 0x33, -515500.0, false);
     /* Sparrow2 CP offload (30.72 MS/s -> 27.00 MS/s polyphase + 1:1 bypass) */
-    fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 Wide",           hdz::k720p60, HDZ_BAND_WIDE,   0x99,  -15500.0);
-    fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 -500kHz LO",     hdz::k720p60, HDZ_BAND_WIDE,   0x99, -515500.0);
+    fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 Wide",           hdz::k720p60, OFDM_BAND_WIDE,   0x99,  -15500.0);
+    fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 -500kHz LO",     hdz::k720p60, OFDM_BAND_WIDE,   0x99, -515500.0);
     /* Sparrow2 CP offload IQ88 (8-bit + wider filter + adaptive MMSE reg + streaming row IDCT) */
-    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ88 720p60 Wide",         hdz::k720p60, HDZ_BAND_WIDE, 0x99,  -15500.0,  0.0, false);
-    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ88 720p60 -500kHz+bw5",  hdz::k720p60, HDZ_BAND_WIDE, 0x99, -515500.0, 28.0, false);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ88 720p60 Wide",         hdz::k720p60, OFDM_BAND_WIDE, 0x99,  -15500.0,  0.0, false);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ88 720p60 -500kHz+bw5",  hdz::k720p60, OFDM_BAND_WIDE, 0x99, -515500.0, 28.0, false);
     /* Sparrow2 CP offload IQ66 (6-bit packed 40.5 MB/s + wider filter + streaming row IDCT) */
-    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 Wide",         hdz::k720p60, HDZ_BAND_WIDE, 0x99,  -15500.0,  0.0, true);
-    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 -500kHz+bw5",  hdz::k720p60, HDZ_BAND_WIDE, 0x99, -515500.0, 28.0, true);
-    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 Quad Switch",   hdz::k720p60, HDZ_BAND_WIDE, 0x99,  -15500.0,  0.0, true, true);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 Wide",         hdz::k720p60, OFDM_BAND_WIDE, 0x99,  -15500.0,  0.0, true);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 -500kHz+bw5",  hdz::k720p60, OFDM_BAND_WIDE, 0x99, -515500.0, 28.0, true);
+    fail |= run_sparrow2_cp27_packed_test("Sparrow2 CP 27.0M IQ66 720p60 Quad Switch",   hdz::k720p60, OFDM_BAND_WIDE, 0x99,  -15500.0,  0.0, true, true);
     fail |= run_cp_s4_continuity_test();
     fail |= run_sparrow2_mrc4_e2e_test("Sparrow2 MRC4 + CP S4 720p60 Wide", false);
     fail |= run_sparrow2_mrc4_e2e_test("Sparrow2 MRC4 + CP S4 1-Ant Clip",  true);
     /* Sparrow2 native RXDFE 27.000 MS/s + HW +500 kHz NCO -> direct IQ66 (0% CP load) */
-    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 +NCO",   hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, false);
-    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 Mirror", hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0, true);
-    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 540p90 +NCO",   hdz::k540p90, HDZ_BAND_WIDE, 0xEE, -15500.0, false);
-    /* Sparrow2 Phase C standalone 2-ant MRC demodulator (AP+DSP -> 480 B/sym s2_hdz_sym_pkt -> thin host) */
-    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60",      hdz::k720p60, HDZ_BAND_WIDE, 0x99, -15500.0);
-    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90",      hdz::k540p90, HDZ_BAND_WIDE, 0xEE,  +8200.0);
+    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 +NCO",   hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0, false);
+    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 Mirror", hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0, true);
+    fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 540p90 +NCO",   hdz::k540p90, OFDM_BAND_WIDE, 0xEE, -15500.0, false);
+    /* Sparrow2 Phase C standalone 2-ant MRC demodulator (AP+DSP -> 480 B/sym s2_ofdm_sym_pkt -> thin host) */
+    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60",      hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0);
+    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90",      hdz::k540p90, OFDM_BAND_WIDE, 0xEE,  +8200.0);
     std::printf("RESULT: %s\n", fail ? "FAIL" : "ALL PASS");
     return fail;
 }

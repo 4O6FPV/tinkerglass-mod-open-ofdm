@@ -1,5 +1,5 @@
 /*
- * hdzero — the HDZERO row in the stock Select Aircraft menu, like the ANALOG row of the Analog mod
+ * open_ofdm — the OPENOFDM row in the stock Select Aircraft menu, like the ANALOG row of the Analog mod
  * (Goggles 3, fw 01.00.1600; the class map and the three pointers are those of the Analog mod's
  * RE-aircraft-switch.md, AGPL-3.0-or-later).
  *
@@ -8,16 +8,16 @@
  * DuStatusMenuUavSwitchDataSource_OnSetToSetUavType(index). Three pointers are replaced:
  *
  *   vtable Size   what was there + 1
- *   vtable At     the extra index returns a copy of a stock tile, "HDZERO"
- *   GOT setter    the extra index asks the menu to open HDZero's channel list and closes the menus; every other
+ *   vtable At     the extra index returns a copy of a stock tile, "OPENOFDM"
+ *   GOT setter    the extra index asks the menu to open OpenOFDM's channel list and closes the menus; every other
  *                 press goes to what was there
  *
  * "What was there" is called through, whatever it is: DJI's function, another preloaded mod's wrapper of it
  * (aircraft_list), or the hooks of the Analog mod, which adds its own row the same way. This one is put in after a few
  * seconds, so the Analog mod's pointer checks (the slots must hold DJI's function or a wrapper) have been made first,
- * and its row comes before this one's in the list: the stock rows, ANALOG, HDZERO.
+ * and its row comes before this one's in the list: the stock rows, ANALOG, OPENOFDM.
  *
- * Both mods take the radio: with analog on, a press on HDZERO opens nothing (its service holds the radio). Nothing
+ * Both mods take the radio: with analog on, a press on OPENOFDM opens nothing (its service holds the radio). Nothing
  * here writes anywhere but the launch request.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -70,7 +70,7 @@ typedef struct {
 
 static const tg_host *H;
 static ew_syms_t g_ew;
-static int g_row = -1;              /* the index of the HDZERO row last handed to the menu */
+static int g_row = -1;              /* the index of the OPENOFDM row last handed to the menu */
 static char g_launch[192], g_analog_lock[192];
 
 #define NOTE(lvl, ...) do { if (H) TG_LOG(H, lvl, __VA_ARGS__); } while (0)
@@ -89,8 +89,8 @@ static int analog_runs(void)
 static int launch_list(void)
 {
     char path[TG_REQUEST_PATH];
-    static const char line[] = "hdzero\n";
-    return tg_request_put(g_launch, "hdzero", line, sizeof line - 1, path, sizeof path);
+    static const char line[] = "open_ofdm\n";
+    return tg_request_put(g_launch, "open_ofdm", line, sizeof line - 1, path, sizeof path);
 }
 
 /* Built anew for every list: EW collects strings and objects that no live object refers to */
@@ -102,7 +102,7 @@ static void *make_tile(void *ds, int n)
         if (t && *(int32_t *)(t + TILE_TYPE) == TILE_TYPE_UAV_SWITCH) stock = t;
     }
     if (!stock) return NULL;
-    void *title = g_ew.new_str("HDZERO");
+    void *title = g_ew.new_str("OPENOFDM");
     void *value = g_ew.new_obj(g_ew.value_class, 0);
     char *tile = title && value ? g_ew.copy_tile(stock) : NULL;
     if (!tile) return NULL;
@@ -125,16 +125,16 @@ static void *hook_at(void *ds, int index)
     if (n <= 0 || index != n) return g_ew.at(ds, index);
     void *tile = make_tile(ds, n);
     g_row = tile ? index : -1;
-    if (!tile) NOTE(TG_INFO, "no HDZERO row: tile not built");
+    if (!tile) NOTE(TG_INFO, "no OPENOFDM row: tile not built");
     return tile;                    /* the radio group skips NULL */
 }
 
 static void hook_set(void *self, int index)
 {
     if (g_row < 0 || index != g_row) { g_ew.set(self, index); return; }
-    if (analog_runs()) NOTE(TG_INFO, "HDZERO refused: analog has the radio");
-    else if (launch_list() == 0) NOTE(TG_INFO, "HDZERO -> the channel list");
-    else { NOTE(TG_WARN, "HDZERO pressed, but the launch request cannot be written"); return; }
+    if (analog_runs()) NOTE(TG_INFO, "OPENOFDM refused: analog has the radio");
+    else if (launch_list() == 0) NOTE(TG_INFO, "OPENOFDM -> the channel list");
+    else { NOTE(TG_WARN, "OPENOFDM pressed, but the launch request cannot be written"); return; }
     /* Posted, not called: the pressed row is still on the stack */
     g_ew.post((slot_t){ self, g_ew.dismiss }, self);
 }
@@ -152,7 +152,7 @@ static int poke(void **slot, void *value)
     return 1;
 }
 
-static int hdz_aircraft_install(const ew_syms_t *s)
+static int ofdm_aircraft_install(const ew_syms_t *s)
 {
     if (!s->ds_vmt || !s->set_slot || !s->dismiss || !s->value_class || !s->new_str || !s->share_str ||
         !s->new_obj || !s->copy_tile || !s->post) {
@@ -173,20 +173,20 @@ static int hdz_aircraft_install(const ew_syms_t *s)
         NOTE(TG_ERROR, "aircraft row: not installed, mprotect failed");
         return 0;
     }
-    NOTE(TG_INFO, "aircraft row: HDZERO added to Select Aircraft");
+    NOTE(TG_INFO, "aircraft row: OPENOFDM added to Select Aircraft");
     return 1;
 }
 
-#ifdef HDZ_AIRCRAFT_TEST
-void hdz_aircraft_reset(void) { memset(&g_ew, 0, sizeof g_ew); g_row = -1; }
-void hdz_aircraft_paths(const char *launch, const char *lock)
+#ifdef OFDM_AIRCRAFT_TEST
+void ofdm_aircraft_reset(void) { memset(&g_ew, 0, sizeof g_ew); g_row = -1; }
+void ofdm_aircraft_paths(const char *launch, const char *lock)
 {
     snprintf(g_launch, sizeof g_launch, "%s", launch);
     snprintf(g_analog_lock, sizeof g_analog_lock, "%s", lock);
 }
-void *hdz_hook_size(void) { return (void *)hook_size; }
-void *hdz_hook_at(void) { return (void *)hook_at; }
-void *hdz_hook_set(void) { return (void *)hook_set; }
+void *ofdm_hook_size(void) { return (void *)hook_size; }
+void *ofdm_hook_at(void) { return (void *)hook_at; }
+void *ofdm_hook_set(void) { return (void *)hook_set; }
 #else   /* the device side */
 
 #include <dlfcn.h>
@@ -229,7 +229,7 @@ static void *worker(void *arg)
             usleep(SETTLE_MS * 1000);
             ew_syms_t s;
             resolve(h, &s);
-            hdz_aircraft_install(&s);
+            ofdm_aircraft_install(&s);
             return NULL;
         }
         usleep(250 * 1000);
@@ -238,7 +238,7 @@ static void *worker(void *arg)
     return NULL;
 }
 
-void hdz_aircraft_start(const tg_host *host)
+void ofdm_aircraft_start(const tg_host *host)
 {
     H = host;
     snprintf(g_launch, sizeof g_launch, "%s/%s", TG_PATH_RUN, TG_FILE_LAUNCH);

@@ -1,10 +1,10 @@
 {
-  "$comment": "HDZero mod contract values (docs/mods.md).",
-  "hdzero": {
-    "conf_file": "hdzero.conf",
-    "status_file": "hdzero.status",
-    "log_file": "hdzero.log",
-    "pid_file": "hdzero_view.pid",
+  "$comment": "OpenOFDM mod contract values (docs/mods.md).",
+  "open_ofdm": {
+    "conf_file": "open_ofdm.conf",
+    "status_file": "open_ofdm.status",
+    "log_file": "open_ofdm.log",
+    "pid_file": "open_ofdm_view.pid",
     "default_freq": 5658,
     "min_freq": 5470,
     "max_freq": 5969

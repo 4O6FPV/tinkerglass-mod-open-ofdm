@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * entry.c — tinkerglass preload module for HDZero FPV.
+ * entry.c — tinkerglass preload module for OpenOFDM.
  * Runs inside dji_glasses: wires background-clip poll caching, hides O4 UI clutter
- * and keeps the goggles awake while hdzero_view holds its run lock.
+ * and keeps the goggles awake while open_ofdm_view holds its run lock.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -17,12 +17,12 @@
 #include <unistd.h>
 
 #include "tg.h"
-#include "tg_hdzero_contract.h"
+#include "tg_open_ofdm_contract.h"
 #include "clip_poll.h"
 #include "stock_ui.h"
 #include "aircraft.h"
 
-TG_MOD("hdzero");
+TG_MOD("open_ofdm");
 
 static const tg_host *g_host;
 static char g_lock[256], g_status[256];
@@ -55,7 +55,7 @@ static void *worker(void *arg) {
         void *h = dlopen("libew_gls.so", RTLD_NOW | RTLD_NOLOAD);
         if (!h) h = dlopen("/system/lib64/libew_gls.so", RTLD_NOW | RTLD_NOLOAD);
         if (h) {
-            hdz_stock_ui_start(g_host);
+            ofdm_stock_ui_start(g_host);
             break;
         }
         usleep(250 * 1000);
@@ -63,7 +63,7 @@ static void *worker(void *arg) {
     for (;;) {
         const int on = view_running();
         const int batt = on ? read_hud_battery() : 0;
-        hdz_stock_ui_set(on, batt);
+        ofdm_stock_ui_set(on, batt);
         usleep(250 * 1000);
     }
     return NULL;
@@ -77,8 +77,8 @@ int tg_mod_init(const tg_host *h) {
         snprintf(g_lock, sizeof g_lock, "%s/view.lock", run);
         snprintf(g_status, sizeof g_status, "%s/status", run);
     }
-    hdz_clip_poll_start(h);
-    hdz_aircraft_start(h);
+    ofdm_clip_poll_start(h);
+    ofdm_aircraft_start(h);
 
     char band[32] = "", gain[16] = "";
     h->cfg_get(NULL, "band", band, sizeof band);

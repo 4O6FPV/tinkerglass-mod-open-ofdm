@@ -43,7 +43,7 @@ typedef struct {
     int      quality;           /* 1 red, 2 amber, 3 good: the picture's, its colour */
     int      cvbs_ok;           /* 0: NO SIG, in red and without the rows */
     char     channel[3];        /* "R6" */
-    char     tag[8];            /* optional mode tag, e.g. "720P", "540P", "HDZ" */
+    char     tag[8];            /* optional mode tag, e.g. "720P", "540P", "OFDM" */
     int32_t  sig_db;
     int      batt_pct;          /* 0..100 goggles battery, or -1 if unavailable */
     int      batt_charging;     /* 1 while charging */

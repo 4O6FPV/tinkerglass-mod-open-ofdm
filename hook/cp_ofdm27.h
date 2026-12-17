@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* 225-phase 4-tap Kaiser-sinc (beta=2.5, fc=12.9 MHz) Q14 polyphase resampler: 30.72 MS/s -> 27.00 MS/s IQ88 / IQ44. */
-#ifndef TG_HDZERO_CP_HDZ27_H
-#define TG_HDZERO_CP_HDZ27_H
+#ifndef TG_OPEN_OFDM_CP_OFDM27_H
+#define TG_OPEN_OFDM_CP_OFDM27_H
 
 #ifndef IQP_NO_STDINT
 #include <stdint.h>
@@ -9,13 +9,13 @@
 #include "../view/iq_pack.h"
 
 #if defined(__clang__)
-#define CP_HDZ27_OPT_SIZE __attribute__((minsize))
+#define CP_OFDM27_OPT_SIZE __attribute__((minsize))
 #else
-#define CP_HDZ27_OPT_SIZE __attribute__((optimize("Os")))
+#define CP_OFDM27_OPT_SIZE __attribute__((optimize("Os")))
 #endif
 
-/* Auto-generated exact Q14 phases matching hdz_resample.c (up=225, down=256, beta=2.5, fc=12.9 MHz, each phase sums to 16384) */
-static const uint32_t g_hdz27_taps[225][2] = {
+/* Auto-generated exact Q14 phases matching ofdm_resample.c (up=225, down=256, beta=2.5, fc=12.9 MHz, each phase sums to 16384) */
+static const uint32_t g_ofdm27_taps[225][2] = {
     {0x33cb0744u, 0xfd780779u}, {0x33d20711u, 0xfd6d07b0u}, {0x33da06deu, 0xfd6107e7u}, {0x33e006abu, 0xfd56081fu},
     {0x33e50679u, 0xfd4b0857u}, {0x33ea0647u, 0xfd40088fu}, {0x33ef0615u, 0xfd3408c8u}, {0x33f305e3u, 0xfd290901u},
     {0x33f605b2u, 0xfd1d093bu}, {0x33f70582u, 0xfd120975u}, {0x33f80551u, 0xfd0709b0u}, {0x33f90521u, 0xfcfb09ebu},
@@ -79,16 +79,16 @@ typedef struct {
     uint32_t ph;
     uint32_t h0, h1, h2;
     uint32_t have_hist;
-} cp_hdz27_t;
+} cp_ofdm27_t;
 
-static inline void cp_hdz27_reset(cp_hdz27_t *st)
+static inline void cp_ofdm27_reset(cp_ofdm27_t *st)
 {
     st->ph = 0u;
     st->h0 = st->h1 = st->h2 = 0u;
     st->have_hist = 0u;
 }
 
-static inline __attribute__((always_inline)) uint32_t cp_hdz27_sample(
+static inline __attribute__((always_inline)) uint32_t cp_ofdm27_sample(
     uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
     uint32_t t01, uint32_t t23, uint32_t sh)
 {
@@ -127,7 +127,7 @@ static inline __attribute__((always_inline)) uint32_t cp_hdz27_sample(
 #endif
 }
 
-static inline __attribute__((always_inline)) uint16_t cp_hdz27_sample_iq88(
+static inline __attribute__((always_inline)) uint16_t cp_ofdm27_sample_iq88(
     uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
     uint32_t t01, uint32_t t23, uint32_t sh)
 {
@@ -166,7 +166,7 @@ static inline __attribute__((always_inline)) uint16_t cp_hdz27_sample_iq88(
 #endif
 }
 
-static inline __attribute__((always_inline)) uint32_t cp_hdz27_sample_iq66(
+static inline __attribute__((always_inline)) uint32_t cp_ofdm27_sample_iq66(
     uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
     uint32_t t01, uint32_t t23, uint32_t sh)
 {
@@ -214,19 +214,19 @@ typedef struct {
     uint32_t        ph_bytes; /* +0x10 -> r7: ph * 8 (0, 8, ..., 1792) */
     uint32_t        q23;      /* +0x14 -> r8: state0=[Q3|Q2], state1=[Q3|Q4] */
     uint32_t        state;    /* +0x18 -> written on exit: 0=state0, 1=state1 */
-} cp_hdz27_ctx_t;
+} cp_ofdm27_ctx_t;
 
-#define CP_HDZ27_STR_(x) #x
-#define CP_HDZ27_STR(x)  CP_HDZ27_STR_(x)
+#define CP_OFDM27_STR_(x) #x
+#define CP_OFDM27_STR(x)  CP_OFDM27_STR_(x)
 
-#ifdef CP_HDZ27_NEED_S8
+#ifdef CP_OFDM27_NEED_S8
 /* IQ66 4-state dual-MAC assembly loop (S0_even, S1_odd, S0_odd, S1_even):
  * packs 2 samples (12 bits each) per 3 little-endian bytes via unaligned str [r1], #3.
  * Caller passes shift_bits = (14 + shift) in ctx->state, guarantees entry at state 0,
  * even m >= 2, and end = dst + (m / 2) * 3; on return ctx->state holds exit state 0/1. */
-#define CP_HDZ27_IQ66_ASM_FN(NAME, INC_BYTES)                                  \
+#define CP_OFDM27_IQ66_ASM_FN(NAME, INC_BYTES)                                  \
 __attribute__((noinline, naked))                                               \
-static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
+static void NAME(cp_ofdm27_ctx_t *ctx __attribute__((unused)),                  \
                  uint8_t *dst __attribute__((unused)),                         \
                  uint8_t *end __attribute__((unused)),                         \
                  const uint32_t (*taps)[2] __attribute__((unused)))            \
@@ -242,7 +242,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "1:\n\t" /* S0_even */                                                 \
         "pld     [r0, #128]\n\t"                                               \
         "add     r11, r3, r7\n\t"                                              \
-        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r2, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "ldrd    r9, r10, [r11]\n\t"                                           \
         "adds    r7, r7, #248\n\t"                                             \
         "cmp     r7, #1800\n\t"                                                \
@@ -264,7 +264,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "bge     2f\n\t"                                                       \
         "3:\n\t" /* S1_odd */                                                  \
         "add     r11, r3, r7\n\t"                                              \
-        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r2, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "ldrd    r9, r10, [r11]\n\t"                                           \
         "adds    r7, r7, #248\n\t"                                             \
         "cmp     r7, #1800\n\t"                                                \
@@ -293,7 +293,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "b       7f\n\t"                                                       \
         "5:\n\t" /* S0_odd */                                                  \
         "add     r11, r3, r7\n\t"                                              \
-        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r2, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "ldrd    r9, r10, [r11]\n\t"                                           \
         "adds    r7, r7, #248\n\t"                                             \
         "cmp     r7, #1800\n\t"                                                \
@@ -320,7 +320,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "6:\n\t" /* S1_even */                                                 \
         "pld     [r0, #128]\n\t"                                               \
         "add     r11, r3, r7\n\t"                                              \
-        "ldr     r2, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r2, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "ldrd    r9, r10, [r11]\n\t"                                           \
         "adds    r7, r7, #248\n\t"                                             \
         "cmp     r7, #1800\n\t"                                                \
@@ -351,7 +351,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pop     {r4-r11, pc}\n\t"                                             \
         "2:\n\t" /* wrap after S0_even -> advance to S0_odd */                 \
         "sub     r7, r7, #1800\n\t"                                            \
-        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r9, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "pkhbt   r4, r4, r5\n\t"                                               \
         "pkhbt   r5, r5, r9, lsl #16\n\t"                                      \
         "pkhbt   r6, r6, r8\n\t"                                               \
@@ -359,7 +359,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "b       5b\n\t"                                                       \
         "20:\n\t" /* wrap after S0_odd -> advance to S0_even or exit_s0 */     \
         "sub     r7, r7, #1800\n\t"                                            \
-        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r9, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "pkhbt   r4, r4, r5\n\t"                                               \
         "pkhbt   r5, r5, r9, lsl #16\n\t"                                      \
         "pkhbt   r6, r6, r8\n\t"                                               \
@@ -370,7 +370,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "b       9b\n\t"                                                       \
         "4:\n\t" /* wrap after S1_odd -> advance to S1_even or exit_s1 */      \
         "sub     r7, r7, #1800\n\t"                                            \
-        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r9, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "pkhbt   r4, r5, r4\n\t"                                               \
         "pkhbt   r5, r9, r5\n\t"                                               \
         "pkhbt   r6, r8, r6\n\t"                                               \
@@ -381,7 +381,7 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "b       8b\n\t"                                                       \
         "40:\n\t" /* wrap after S1_even -> advance to S1_odd */                \
         "sub     r7, r7, #1800\n\t"                                            \
-        "ldr     r9, [r0], #" CP_HDZ27_STR(INC_BYTES) "\n\t"                   \
+        "ldr     r9, [r0], #" CP_OFDM27_STR(INC_BYTES) "\n\t"                   \
         "pkhbt   r4, r5, r4\n\t"                                               \
         "pkhbt   r5, r9, r5\n\t"                                               \
         "pkhbt   r6, r8, r6\n\t"                                               \
@@ -390,14 +390,14 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
     );                                                                         \
 }
 
-CP_HDZ27_IQ66_ASM_FN(cp_hdz27_iq66_s8_asm, 8)
+CP_OFDM27_IQ66_ASM_FN(cp_ofdm27_iq66_s8_asm, 8)
 #endif
 
 /* Immediate-shift 4-byte-stride IQ66 assembly loop for hot DTCM / L1D tiles:
  * fused ssat #6, asr #SH (no variable shift load, no SHARERAM pld). */
-#define CP_HDZ27_IQ66_S4_SH_ASM(NAME, SH)                                      \
+#define CP_OFDM27_IQ66_S4_SH_ASM(NAME, SH)                                      \
 __attribute__((noinline, naked))                                               \
-static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
+static void NAME(cp_ofdm27_ctx_t *ctx __attribute__((unused)),                  \
                  uint8_t *dst __attribute__((unused)),                         \
                  uint8_t *end __attribute__((unused)),                         \
                  const uint32_t (*taps)[2] __attribute__((unused)))            \
@@ -421,9 +421,9 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pkhbt   r4, r5, r4\n\t"                                               \
         "smlad   r12, r8, r10, r12\n\t"                                        \
         "pkhbt   r6, r8, r6\n\t"                                               \
-        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r11, #6, r11, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhbt   r5, r2, r5\n\t"                                               \
-        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r12, #6, r12, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhtb   r8, r8, r2, asr #16\n\t"                                      \
         "bfi     r11, r12, #6, #6\n\t"                                         \
         "ubfx    lr, r11, #0, #12\n\t"                                         \
@@ -440,9 +440,9 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pkhbt   r4, r4, r5\n\t"                                               \
         "smladx  r12, r8, r10, r12\n\t"                                        \
         "pkhbt   r6, r6, r8\n\t"                                               \
-        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r11, #6, r11, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhbt   r5, r5, r2, lsl #16\n\t"                                      \
-        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r12, #6, r12, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhbt   r8, r8, r2\n\t"                                               \
         "ldr     r2, [sp, #4]\n\t"                                             \
         "bfi     r11, r12, #6, #6\n\t"                                         \
@@ -466,9 +466,9 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pkhbt   r4, r5, r4\n\t"                                               \
         "smlad   r12, r8, r10, r12\n\t"                                        \
         "pkhbt   r6, r8, r6\n\t"                                               \
-        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r11, #6, r11, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhbt   r5, r2, r5\n\t"                                               \
-        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r12, #6, r12, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhtb   r8, r8, r2, asr #16\n\t"                                      \
         "ldr     r2, [sp, #4]\n\t"                                             \
         "bfi     r11, r12, #6, #6\n\t"                                         \
@@ -489,9 +489,9 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
         "pkhbt   r4, r4, r5\n\t"                                               \
         "smladx  r12, r8, r10, r12\n\t"                                        \
         "pkhbt   r6, r6, r8\n\t"                                               \
-        "ssat    r11, #6, r11, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r11, #6, r11, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhbt   r5, r5, r2, lsl #16\n\t"                                      \
-        "ssat    r12, #6, r12, asr #" CP_HDZ27_STR(SH) "\n\t"                  \
+        "ssat    r12, #6, r12, asr #" CP_OFDM27_STR(SH) "\n\t"                  \
         "pkhbt   r8, r8, r2\n\t"                                               \
         "bfi     r11, r12, #6, #6\n\t"                                         \
         "ubfx    lr, r11, #0, #12\n\t"                                         \
@@ -544,11 +544,11 @@ static void NAME(cp_hdz27_ctx_t *ctx __attribute__((unused)),                  \
     );                                                                         \
 }
 
-CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh20_asm, 20)
-CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh21_asm, 21)
-CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh22_asm, 22)
-CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh23_asm, 23)
-CP_HDZ27_IQ66_S4_SH_ASM(cp_hdz27_iq66_s4_sh24_asm, 24)
+CP_OFDM27_IQ66_S4_SH_ASM(cp_ofdm27_iq66_s4_sh20_asm, 20)
+CP_OFDM27_IQ66_S4_SH_ASM(cp_ofdm27_iq66_s4_sh21_asm, 21)
+CP_OFDM27_IQ66_S4_SH_ASM(cp_ofdm27_iq66_s4_sh22_asm, 22)
+CP_OFDM27_IQ66_S4_SH_ASM(cp_ofdm27_iq66_s4_sh23_asm, 23)
+CP_OFDM27_IQ66_S4_SH_ASM(cp_ofdm27_iq66_s4_sh24_asm, 24)
 
 __attribute__((noinline, naked))
 static void cp_copy16_asm(const uint32_t *src __attribute__((unused)),
@@ -569,13 +569,13 @@ static void cp_copy16_asm(const uint32_t *src __attribute__((unused)),
 }
 #endif
 
-#ifdef CP_HDZ27_NEED_S8
+#ifdef CP_OFDM27_NEED_S8
 #if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
-static inline CP_HDZ27_OPT_SIZE uint32_t cp_hdz27_run_iq66_taps(
+static inline CP_OFDM27_OPT_SIZE uint32_t cp_ofdm27_run_iq66_taps(
 #else
-static inline uint32_t cp_hdz27_run_iq66_taps(
+static inline uint32_t cp_ofdm27_run_iq66_taps(
 #endif
-                                               cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+                                               cp_ofdm27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
                                                uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
                                                uint8_t *dst, uint32_t *out_rd_bytes,
                                                const uint32_t (*taps)[2])
@@ -605,7 +605,7 @@ static inline uint32_t cp_hdz27_run_iq66_taps(
             m &= ~1u;
             if (m >= 2u) {
                 const uint32_t w3 = ring_base[off >> 2];
-                cp_hdz27_ctx_t ctx = {
+                cp_ofdm27_ctx_t ctx = {
                     (const uint32_t *)((const uint8_t *)ring_base + off + 8u),
                     (w0 & 0xffffu) | ((w1 & 0xffffu) << 16),
                     (w2 & 0xffffu) | ((w3 & 0xffffu) << 16),
@@ -616,7 +616,7 @@ static inline uint32_t cp_hdz27_run_iq66_taps(
                 };
                 uint8_t *const d0 = dst + (k >> 1) * 3u;
                 uint8_t *const d1 = d0 + (m >> 1) * 3u;
-                cp_hdz27_iq66_s8_asm(&ctx, d0, d1, taps);
+                cp_ofdm27_iq66_s8_asm(&ctx, d0, d1, taps);
                 off = (uint32_t)((const uint8_t *)ctx.rp - (const uint8_t *)ring_base) - 8u;
                 if (off >= ring_len_bytes) off = 0u;
                 if (ctx.state == 0u) {
@@ -637,7 +637,7 @@ static inline uint32_t cp_hdz27_run_iq66_taps(
         const uint32_t w3 = ring_base[off >> 2];
         off += 8u; if (off >= ring_len_bytes) off = 0u;
         const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
-        const uint32_t s0 = cp_hdz27_sample_iq66(w0, w1, w2, w3, t01, t23, sh);
+        const uint32_t s0 = cp_ofdm27_sample_iq66(w0, w1, w2, w3, t01, t23, sh);
         ph += 31u;
         if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3; }
         else { ph -= 225u; w0 = w2; w1 = w3; w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u; }
@@ -647,7 +647,7 @@ static inline uint32_t cp_hdz27_run_iq66_taps(
             const uint32_t w3b = ring_base[off >> 2];
             off += 8u; if (off >= ring_len_bytes) off = 0u;
             const uint32_t t01b = taps[ph][0], t23b = taps[ph][1];
-            s1 = cp_hdz27_sample_iq66(w0, w1, w2, w3b, t01b, t23b, sh);
+            s1 = cp_ofdm27_sample_iq66(w0, w1, w2, w3b, t01b, t23b, sh);
             ph += 31u;
             if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3b; }
             else { ph -= 225u; w0 = w2; w1 = w3b; w2 = ring_base[off >> 2]; off += 8u; if (off >= ring_len_bytes) off = 0u; }
@@ -676,17 +676,17 @@ static inline uint32_t cp_hdz27_run_iq66_taps(
     return pk;
 }
 
-static inline uint32_t cp_hdz27_run_iq66(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+static inline uint32_t cp_ofdm27_run_iq66(cp_ofdm27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
                                           uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
                                           uint8_t *dst, uint32_t *out_rd_bytes)
 {
-    return cp_hdz27_run_iq66_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
-                                  g_hdz27_taps);
+    return cp_ofdm27_run_iq66_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
+                                  g_ofdm27_taps);
 }
-#endif /* CP_HDZ27_NEED_S8 */
+#endif /* CP_OFDM27_NEED_S8 */
 
 /* Linear 4-byte-stride [Q:i16|I:i16] -> IQ66 27.00 MS/s resampler (for hot MRC4 tiles). */
-static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t *src_linear,
+static inline uint32_t cp_ofdm27_run_iq66_s4_taps(cp_ofdm27_t *st, const uint32_t *src_linear,
                                                   uint32_t n_out, uint32_t shift,
                                                   uint8_t *dst, const uint32_t (*taps)[2])
 {
@@ -711,7 +711,7 @@ static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t 
         else if (sh > 24u) sh = 24u;
         const uint32_t m = n_out & ~1u;
         const uint32_t w3 = src_linear[off];
-        cp_hdz27_ctx_t ctx = {
+        cp_ofdm27_ctx_t ctx = {
             src_linear + off + 1u,
             (w0 & 0xffffu) | ((w1 & 0xffffu) << 16),
             (w2 & 0xffffu) | ((w3 & 0xffffu) << 16),
@@ -723,11 +723,11 @@ static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t 
         uint8_t *const d0 = dst;
         uint8_t *const d1 = d0 + (m >> 1) * 3u;
         switch (sh) {
-        case 20u: cp_hdz27_iq66_s4_sh20_asm(&ctx, d0, d1, taps); break;
-        case 21u: cp_hdz27_iq66_s4_sh21_asm(&ctx, d0, d1, taps); break;
-        case 22u: cp_hdz27_iq66_s4_sh22_asm(&ctx, d0, d1, taps); break;
-        case 23u: cp_hdz27_iq66_s4_sh23_asm(&ctx, d0, d1, taps); break;
-        default:  cp_hdz27_iq66_s4_sh24_asm(&ctx, d0, d1, taps); break;
+        case 20u: cp_ofdm27_iq66_s4_sh20_asm(&ctx, d0, d1, taps); break;
+        case 21u: cp_ofdm27_iq66_s4_sh21_asm(&ctx, d0, d1, taps); break;
+        case 22u: cp_ofdm27_iq66_s4_sh22_asm(&ctx, d0, d1, taps); break;
+        case 23u: cp_ofdm27_iq66_s4_sh23_asm(&ctx, d0, d1, taps); break;
+        default:  cp_ofdm27_iq66_s4_sh24_asm(&ctx, d0, d1, taps); break;
         }
         if (ctx.state == 0u) {
             w0 = (ctx.i01 & 0xffffu) | ((ctx.q01 & 0xffffu) << 16);
@@ -745,7 +745,7 @@ static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t 
     while (k < n_out) {
         const uint32_t w3 = src_linear[off++];
         const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
-        const uint32_t s0 = cp_hdz27_sample_iq66(w0, w1, w2, w3, t01, t23, sh);
+        const uint32_t s0 = cp_ofdm27_sample_iq66(w0, w1, w2, w3, t01, t23, sh);
         ph += 31u;
         if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3; }
         else { ph -= 225u; w0 = w2; w1 = w3; w2 = src_linear[off++]; }
@@ -754,7 +754,7 @@ static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t 
         if (k + 1u < n_out) {
             const uint32_t w3b = src_linear[off++];
             const uint32_t t01b = taps[ph][0], t23b = taps[ph][1];
-            s1 = cp_hdz27_sample_iq66(w0, w1, w2, w3b, t01b, t23b, sh);
+            s1 = cp_ofdm27_sample_iq66(w0, w1, w2, w3b, t01b, t23b, sh);
             ph += 31u;
             if (ph < 225u) { w0 = w1; w1 = w2; w2 = w3b; }
             else { ph -= 225u; w0 = w2; w1 = w3b; w2 = src_linear[off++]; }
@@ -775,38 +775,38 @@ static inline uint32_t cp_hdz27_run_iq66_s4_taps(cp_hdz27_t *st, const uint32_t 
     return 0u;
 }
 
-static inline uint32_t cp_hdz27_run_iq66_s4(cp_hdz27_t *st, const uint32_t *src_linear,
+static inline uint32_t cp_ofdm27_run_iq66_s4(cp_ofdm27_t *st, const uint32_t *src_linear,
                                              uint32_t n_out, uint32_t shift, uint8_t *dst)
 {
-    return cp_hdz27_run_iq66_s4_taps(st, src_linear, n_out, shift, dst, g_hdz27_taps);
+    return cp_ofdm27_run_iq66_s4_taps(st, src_linear, n_out, shift, dst, g_ofdm27_taps);
 }
 
-#ifdef TG_HDZERO_AP_MRC4_H
+#ifdef TG_OPEN_OFDM_AP_MRC4_H
 /* Tiled 4-antenna MRC4 + 27 MS/s IQ66 resampler shared identically by AP and CP.
  * Processes <=256 output samples (<=296 input samples) per tile in DTCM/L1D-hot SRAM
  * so no intermediate LK SRAM buffer is ever touched. Returns 12-bit peak (pk >> 4). */
 #if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
-static inline CP_HDZ27_OPT_SIZE uint32_t cp_hdz27_mrc4_iq66_tiled(
+static inline CP_OFDM27_OPT_SIZE uint32_t cp_ofdm27_mrc4_iq66_tiled(
 #else
-static inline uint32_t cp_hdz27_mrc4_iq66_tiled(
+static inline uint32_t cp_ofdm27_mrc4_iq66_tiled(
 #endif
     const uint32_t *w, const uint32_t *ring_base, uint32_t ring_len,
     uint32_t rd_bytes, uint32_t ph0, uint32_t n_out, uint32_t shift_s4,
     uint8_t *dst, uint32_t *tile, uint32_t *out_tile)
 {
-    cp_hdz27_t st;
+    cp_ofdm27_t st;
     st.ph        = ph0;
     st.have_hist = 0u;
     st.h0 = st.h1 = st.h2 = 0u;
 
 #if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
-    typedef void (*cp_s4_fn_t)(cp_hdz27_ctx_t *, uint8_t *, uint8_t *, const uint32_t (*)[2]);
+    typedef void (*cp_s4_fn_t)(cp_ofdm27_ctx_t *, uint8_t *, uint8_t *, const uint32_t (*)[2]);
     static const cp_s4_fn_t s4_fns[5] = {
-        cp_hdz27_iq66_s4_sh20_asm,
-        cp_hdz27_iq66_s4_sh21_asm,
-        cp_hdz27_iq66_s4_sh22_asm,
-        cp_hdz27_iq66_s4_sh23_asm,
-        cp_hdz27_iq66_s4_sh24_asm
+        cp_ofdm27_iq66_s4_sh20_asm,
+        cp_ofdm27_iq66_s4_sh21_asm,
+        cp_ofdm27_iq66_s4_sh22_asm,
+        cp_ofdm27_iq66_s4_sh23_asm,
+        cp_ofdm27_iq66_s4_sh24_asm
     };
     uint32_t sh = 14u + (shift_s4 > IQP_SHIFT_MAX_IQ66 ? IQP_SHIFT_MAX_IQ66 : shift_s4);
     if (sh < 20u) sh = 20u;
@@ -841,7 +841,7 @@ static inline uint32_t cp_hdz27_mrc4_iq66_tiled(
             w0 = st.h0; w1 = st.h1; w2 = st.h2;
         }
         const uint32_t w3 = tile[soff];
-        cp_hdz27_ctx_t ctx = {
+        cp_ofdm27_ctx_t ctx = {
             tile + soff + 1u,
             (w0 & 0xffffu) | ((w1 & 0xffffu) << 16),
             (w2 & 0xffffu) | ((w3 & 0xffffu) << 16),
@@ -851,7 +851,7 @@ static inline uint32_t cp_hdz27_mrc4_iq66_tiled(
             sh
         };
         uint8_t *const od0 = out_tile ? (uint8_t *)out_tile : dst;
-        s4_fn(&ctx, od0, od0 + out_bytes, g_hdz27_taps);
+        s4_fn(&ctx, od0, od0 + out_bytes, g_ofdm27_taps);
         if (ctx.state == 0u) {
             st.h0 = (ctx.i01 & 0xffffu) | ((ctx.q01 & 0xffffu) << 16);
             st.h1 = (ctx.i01 >> 16) | (ctx.q01 & 0xffff0000u);
@@ -873,7 +873,7 @@ static inline uint32_t cp_hdz27_mrc4_iq66_tiled(
         }
 #else
         uint8_t *const od0 = out_tile ? (uint8_t *)out_tile : dst;
-        (void)cp_hdz27_run_iq66_s4(&st, tile, m, shift_s4, od0);
+        (void)cp_ofdm27_run_iq66_s4(&st, tile, m, shift_s4, od0);
         if (out_tile) {
             if ((out_bytes & 7u) == 0u && ((uintptr_t)dst & 3u) == 0u) {
                 uint32_t *const d = (uint32_t *)(void *)dst;
@@ -896,10 +896,10 @@ static inline uint32_t cp_hdz27_mrc4_iq66_tiled(
     }
     return pk >> 4;
 }
-#endif /* TG_HDZERO_AP_MRC4_H */
+#endif /* TG_OPEN_OFDM_AP_MRC4_H */
 
 /* Host IQ88 C reference */
-static inline uint32_t cp_hdz27_run_iq88_taps(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+static inline uint32_t cp_ofdm27_run_iq88_taps(cp_ofdm27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
                                                uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
                                                uint8_t *dst, uint32_t *out_rd_bytes,
                                                const uint32_t (*taps)[2])
@@ -923,7 +923,7 @@ static inline uint32_t cp_hdz27_run_iq88_taps(cp_hdz27_t *st, const uint32_t *ri
         const uint32_t w3 = ring_base[off >> 2];
         off += 8u; if (off >= ring_len_bytes) off = 0u;
         const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
-        const uint16_t v = cp_hdz27_sample_iq88(w0, w1, w2, w3, t01, t23, sh);
+        const uint16_t v = cp_ofdm27_sample_iq88(w0, w1, w2, w3, t01, t23, sh);
         dst[2u * k]      = (uint8_t)(v & 0xffu);
         dst[2u * k + 1u] = (uint8_t)(v >> 8);
         k++;
@@ -946,16 +946,16 @@ static inline uint32_t cp_hdz27_run_iq88_taps(cp_hdz27_t *st, const uint32_t *ri
     return pk;
 }
 
-static inline uint32_t cp_hdz27_run_iq88(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+static inline uint32_t cp_ofdm27_run_iq88(cp_ofdm27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
                                           uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
                                           uint8_t *dst, uint32_t *out_rd_bytes)
 {
-    return cp_hdz27_run_iq88_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
-                                  g_hdz27_taps);
+    return cp_ofdm27_run_iq88_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
+                                  g_ofdm27_taps);
 }
 
 /* Host reference / legacy IQ44 27.00 MS/s CP resampler */
-static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+static inline uint32_t cp_ofdm27_run_taps(cp_ofdm27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
                                          uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
                                          uint8_t *dst, uint32_t *out_rd_bytes,
                                          const uint32_t (*taps)[2])
@@ -979,7 +979,7 @@ static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_ba
         const uint32_t w3 = ring_base[off >> 2];
         off += 8u; if (off >= ring_len_bytes) off = 0u;
         const uint32_t t01 = taps[ph][0], t23 = taps[ph][1];
-        dst[k++] = (uint8_t)cp_hdz27_sample(w0, w1, w2, w3, t01, t23, sh);
+        dst[k++] = (uint8_t)cp_ofdm27_sample(w0, w1, w2, w3, t01, t23, sh);
         ph += 31u;
         if (ph < 225u) {
             w0 = w1; w1 = w2; w2 = w3;
@@ -1005,12 +1005,12 @@ static inline uint32_t cp_hdz27_run_taps(cp_hdz27_t *st, const uint32_t *ring_ba
     return pk;
 }
 
-static inline uint32_t cp_hdz27_run(cp_hdz27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
+static inline uint32_t cp_ofdm27_run(cp_ofdm27_t *st, const uint32_t *ring_base, uint32_t ring_len_bytes,
                                     uint32_t rd_bytes, uint32_t n_out, uint32_t shift,
                                     uint8_t *dst, uint32_t *out_rd_bytes)
 {
-    return cp_hdz27_run_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
-                             g_hdz27_taps);
+    return cp_ofdm27_run_taps(st, ring_base, ring_len_bytes, rd_bytes, n_out, shift, dst, out_rd_bytes,
+                             g_ofdm27_taps);
 }
 
-#endif /* TG_HDZERO_CP_HDZ27_H */
+#endif /* TG_OPEN_OFDM_CP_OFDM27_H */

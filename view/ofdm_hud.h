@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Minimal 5x7 bitmap HUD renderer for NV12 buffers (VIDEO0 live status screen). */
-#ifndef HDZ_HUD_H
-#define HDZ_HUD_H
+#ifndef OFDM_HUD_H
+#define OFDM_HUD_H
 
 #include <stdint.h>
 #include <string.h>
@@ -77,7 +77,7 @@ static inline void hud_text_rim(uint8_t *y, int w, int h, int stride, int x0, in
     hud_text(y, w, h, stride, x0, y0, scale, s, luma);
 }
 
-/* BT.601 limited range; the HDZero goggles' palette: greys 0/19/32, white, pure green and red */
+/* BT.601 limited range; the OpenOFDM goggles' palette: greys 0/19/32, white, pure green and red */
 typedef struct { uint8_t y, u, v; } hud_color_t;
 #define HUD_BG     ((hud_color_t){  16, 128, 128 })
 #define HUD_BAR    ((hud_color_t){  32, 128, 128 })
@@ -115,4 +115,4 @@ static inline void hud_text_c(uint8_t *y, uint8_t *uv, int w, int h, int stride,
     }
 }
 
-#endif /* HDZ_HUD_H */
+#endif /* OFDM_HUD_H */

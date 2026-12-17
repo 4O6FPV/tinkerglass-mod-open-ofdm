@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-dsp_hdz_kernels.py — Clean-room CEVA-XC Phase C HDZero Baseband SIMD Kernels.
+dsp_ofdm_kernels.py — Clean-room CEVA-XC Phase C OpenOFDM Baseband SIMD Kernels.
 
 Provides four standalone, `CevaSim(strict_timing=True)`-verified CEVA-XC leaf subroutines
 using strictly silicon-verified single-issue opcodes from `ceva_asm.py`:
 
-  1. `emit_sub_hdz_gather`:
+  1. `emit_sub_ofdm_gather`:
        4x-pipelined scatter-to-contiguous bin gather (`~0.64 us` for 64 bins, `~1.61 us` for
        152 bins), cutting SHARERAM DDMA + AP L1 D-Cache linefill traffic by >10x.
 
-  2. `emit_sub_hdz_mrc_combine`:
+  2. `emit_sub_ofdm_mrc_combine`:
        2-vector interleaved fused 2-antenna MRC combiner:
          `Z_MRC[k] = sat16((Y0[k] * conj(W0[k]) >> 15) + (Y1[k] * conj(W1[k]) >> 15))`
        in one pass with zero intermediate Z0/Z1 buffers (`~1.0 us` for 1024 bins!).
@@ -19,16 +19,16 @@ using strictly silicon-verified single-issue opcodes from `ceva_asm.py`:
        3-vector interleaved zero-NOP 16-wide packed int16 `<< 3` (`3x VB.vadd16`, `~0.55 us`
        for 1024 bins!).
 
-  4. `emit_sub_hdz_rot_slice`:
+  4. `emit_sub_ofdm_rot_slice`:
        16-register 2-vector interleaved SIMD scalar derotation + half-band sign + 16-QAM
        hard slicer + 2-word pipelined zero-wrap 4-bit nibble packer for all 889 active
-       HDZero OFDM carriers (`K = -444..+444`):
+       OpenOFDM OFDM carriers (`K = -444..+444`):
          - Bins 0..479    (upper half K >= 0): rotated by Q15 conj(rot_hi), written directly to
            `scratch[1024..1503]`
          - Bins 544..1023 (lower half K <  0): rotated by Q15 conj(rot_lo), written directly to
            `scratch[544..1023]`
          - Zero wrap-around, zero duplicate-copy loop; packs 889 nibbles into 448 bytes
-           (`112 x uint32_t`) matching `struct s2_hdz_sym_pkt.nib` bit-for-bit in `~7.8 us/sym`!
+           (`112 x uint32_t`) matching `struct s2_ofdm_sym_pkt.nib` bit-for-bit in `~7.8 us/sym`!
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ import ceva_asm as ca
 import ceva_sim as cs
 
 
-def emit_sub_hdz_gather(asm: ca.CevaAsm, label: str = "sub_hdz_gather") -> None:
+def emit_sub_ofdm_gather(asm: ca.CevaAsm, label: str = "sub_ofdm_gather") -> None:
     """
     4x-pipelined leaf gather kernel: copies `a2` (multiple of 4) 32-bit complex bins from
     `a0[idx_tbl[i]]` to `a1[i]` with overlapped load/add/store latency.
@@ -95,7 +95,7 @@ def emit_sub_hdz_gather(asm: ca.CevaAsm, label: str = "sub_hdz_gather") -> None:
     asm.nop(2)
 
 
-def emit_sub_hdz_mrc_combine(asm: ca.CevaAsm, label: str = "sub_hdz_mrc_combine") -> None:
+def emit_sub_ofdm_mrc_combine(asm: ca.CevaAsm, label: str = "sub_ofdm_mrc_combine") -> None:
     """
     2-vector interleaved fused 2-antenna MRC combiner (16-wide SIMD, Q15):
       `Z[k] = sat16((Y0[k] * conj(W0[k]) >> 15) + (Y1[k] * conj(W1[k]) >> 15))`
@@ -205,14 +205,14 @@ def emit_sub_vshl3_fast(asm: ca.CevaAsm, label: str = "sub_vshl3_fast") -> None:
     asm.nop(2)
 
 
-def emit_sub_hdz_rot_slice(asm: ca.CevaAsm, label: str = "sub_hdz_rot_slice") -> None:
+def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") -> None:
     """
-    16-register 2-vector interleaved SIMD HDZero OFDM derotation + 16-QAM hard slicer +
+    16-register 2-vector interleaved SIMD OpenOFDM OFDM derotation + 16-QAM hard slicer +
     2-word software-pipelined zero-wrap 4-bit nibble packer!
 
     Reads parameters from a 32-byte control block in DMEM at `a0`:
       +0x00: z_mrc_dmem   (1024-bin complex int16 Z_MRC input, 64B aligned)
-      +0x04: nib_out_dmem (448-byte packed output matching `s2_hdz_sym_pkt.nib`, 4B aligned)
+      +0x04: nib_out_dmem (448-byte packed output matching `s2_ofdm_sym_pkt.nib`, 4B aligned)
       +0x08: scratch_dmem (6144-byte scratch buffer, 64B aligned; uses indices [544..1503])
       +0x0c: rot_hi_u32   (packed int16 {lo=cs_hi, hi=-sn_hi} in Q15 for bins 0..479, K >= 0)
       +0x10: rot_lo_u32   (packed int16 {lo=cs_lo, hi=-sn_lo} in Q15 for bins 544..1023, K < 0)
@@ -558,11 +558,11 @@ def _ref_rot_slice(
     return bytes(out)
 
 
-def verify_hdz_kernels() -> None:
-    """Verify all 4 Phase C HDZero kernels bit-exact in `CevaSim(strict_timing=True)`."""
+def verify_ofdm_kernels() -> None:
+    """Verify all 4 Phase C OpenOFDM kernels bit-exact in `CevaSim(strict_timing=True)`."""
     rng = random.Random(0x5248445A)
 
-    # ---- Test 1: sub_hdz_gather (64 bins AND 152 bins) ----
+    # ---- Test 1: sub_ofdm_gather (64 bins AND 152 bins) ----
     for n_bins in (64, 152):
         asm = ca.CevaAsm(0x000002D0)
         asm.sp_init_dmem()
@@ -572,10 +572,10 @@ def verify_hdz_kernels() -> None:
         asm.mov32_d(n_bins, 2)
         asm.mov32_d(0x23000, 3)
         asm.nop(4)
-        asm.call_label("sub_hdz_gather")
+        asm.call_label("sub_ofdm_gather")
         asm.nop(2)
         asm.halt()
-        emit_sub_hdz_gather(asm)
+        emit_sub_ofdm_gather(asm)
         pmem, words = asm.finalize()
 
         sim = cs.CevaSim(words, base_addr=0x000002D0, strict_timing=True)
@@ -587,19 +587,19 @@ def verify_hdz_kernels() -> None:
         got = struct.unpack(f"<{n_bins}I", sim.dump_bytes(0x22000, n_bins * 4))
         exp = tuple(fft_words[o >> 2] for o in idxs)
         bad = sum(1 for a, b in zip(got, exp) if a != b)
-        assert bad == 0, f"sub_hdz_gather({n_bins}): {bad}/{n_bins} mismatches!"
-        print(f"[PASS] sub_hdz_gather({n_bins:3d} bins): {steps:4d} pkts (~{steps/624.0:.2f} us @ 624 MHz), 0/{n_bins} mismatches")
+        assert bad == 0, f"sub_ofdm_gather({n_bins}): {bad}/{n_bins} mismatches!"
+        print(f"[PASS] sub_ofdm_gather({n_bins:3d} bins): {steps:4d} pkts (~{steps/624.0:.2f} us @ 624 MHz), 0/{n_bins} mismatches")
 
-    # ---- Test 2: sub_hdz_mrc_combine (1024 bins) ----
+    # ---- Test 2: sub_ofdm_mrc_combine (1024 bins) ----
     asm_m = ca.CevaAsm(0x000002D0)
     asm_m.sp_init_dmem()
     asm_m.vec_init(enable_stride=True, include_modg=True)
     asm_m.mov32_d(0x20000, 0)
     asm_m.nop(4)
-    asm_m.call_label("sub_hdz_mrc_combine")
+    asm_m.call_label("sub_ofdm_mrc_combine")
     asm_m.nop(2)
     asm_m.halt()
-    emit_sub_hdz_mrc_combine(asm_m)
+    emit_sub_ofdm_mrc_combine(asm_m)
     pmem_m, words_m = asm_m.finalize()
 
     sim_m = cs.CevaSim(words_m, base_addr=0x000002D0, strict_timing=True)
@@ -627,8 +627,8 @@ def verify_hdz_kernels() -> None:
         er, ei = _wrap16(r0 + r1), _wrap16(i0 + i1)
         if gr != er or gi != ei:
             bad_m += 1
-    assert bad_m == 0, f"sub_hdz_mrc_combine: {bad_m}/1024 mismatches!"
-    print(f"[PASS] sub_hdz_mrc_combine(1024): {steps_m:4d} pkts (~{steps_m/624.0:.2f} us @ 624 MHz), 0/1024 mismatches")
+    assert bad_m == 0, f"sub_ofdm_mrc_combine: {bad_m}/1024 mismatches!"
+    print(f"[PASS] sub_ofdm_mrc_combine(1024): {steps_m:4d} pkts (~{steps_m/624.0:.2f} us @ 624 MHz), 0/1024 mismatches")
 
     # ---- Test 3: sub_vshl3_fast (1024 bins) ----
     asm_v = ca.CevaAsm(0x000002D0)
@@ -661,16 +661,16 @@ def verify_hdz_kernels() -> None:
     assert bad_v == 0, f"sub_vshl3_fast: {bad_v}/1024 mismatches!"
     print(f"[PASS] sub_vshl3_fast(1024 bins): {steps_v:4d} pkts (~{steps_v/624.0:.2f} us @ 624 MHz), 0/1024 mismatches")
 
-    # ---- Test 4: sub_hdz_rot_slice (889 carriers -> 448 B) across multiple sh values ----
+    # ---- Test 4: sub_ofdm_rot_slice (889 carriers -> 448 B) across multiple sh values ----
     asm2 = ca.CevaAsm(0x000002D0)
     asm2.sp_init_dmem()
     asm2.vec_init(enable_stride=True, include_modg=True)
     asm2.mov32_d(0x20000, 0)
     asm2.nop(4)
-    asm2.call_label("sub_hdz_rot_slice")
+    asm2.call_label("sub_ofdm_rot_slice")
     asm2.nop(2)
     asm2.halt()
-    emit_sub_hdz_rot_slice(asm2)
+    emit_sub_ofdm_rot_slice(asm2)
     pmem2, words2 = asm2.finalize()
 
     z_mrc = [(rng.randint(-12000, 12000), rng.randint(-12000, 12000)) for _ in range(1024)]
@@ -705,12 +705,12 @@ def verify_hdz_kernels() -> None:
             got_nib = sim2.dump_bytes(0x22000, 448)
             exp_nib = _ref_rot_slice(z_mrc, rot_hi, rot_lo, thr, base_f, drot_32=test_drot)
             bad_b = sum(1 for a, b in zip(got_nib, exp_nib) if a != b)
-            assert bad_b == 0, f"sub_hdz_rot_slice(sh={sh}, drot={test_u32:#x}): {bad_b}/448 byte mismatches!"
+            assert bad_b == 0, f"sub_ofdm_rot_slice(sh={sh}, drot={test_u32:#x}): {bad_b}/448 byte mismatches!"
         print(
-            f"[PASS] sub_hdz_rot_slice(sh={sh:+d}, linear-slope): {steps_s:4d} pkts "
+            f"[PASS] sub_ofdm_rot_slice(sh={sh:+d}, linear-slope): {steps_s:4d} pkts "
             f"(~{steps_s/624.0:.2f} us @ 624 MHz), 0/448 byte mismatches! (code={len(pmem2)} B)"
         )
 
 
 if __name__ == "__main__":
-    verify_hdz_kernels()
+    verify_ofdm_kernels()

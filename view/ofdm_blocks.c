@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* HDZero macroblock bitstream parser & IDCT (ported from fpvDROID native/dsp/hdz/blocks.cpp). */
-#include "hdz_blocks.h"
-#include "hdz_tables.h"
-#include "hdz_vec.h"
+/* OpenOFDM macroblock bitstream parser & IDCT (ported from fpvDROID native/dsp/hdz/blocks.cpp). */
+#include "ofdm_blocks.h"
+#include "ofdm_tables.h"
+#include "ofdm_vec.h"
 #include <math.h>
 #include <string.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#define HDZ_FP16 __attribute__((target("fullfp16")))
+#define OFDM_FP16 __attribute__((target("fullfp16")))
 #endif
 
 #ifndef M_PI
@@ -78,7 +78,7 @@ static inline int32_t dec_val(int neg, int32_t mag, int32_t step, zero_t z) {
     return neg ? -v : v;
 }
 
-static inline int dec_head(bits128_t x, int s, hdz_lw_t lw, int32_t mean_step, int32_t step, zero_t z, int32_t *out) {
+static inline int dec_head(bits128_t x, int s, ofdm_lw_t lw, int32_t mean_step, int32_t step, zero_t z, int32_t *out) {
     zero_t znone = { 0, 0 };
     out[0] = dec_val(bits_at(x, s), bits_num(x, s + 4, lw.L), mean_step, znone);
     for (int k = 0; k < 3; k++) {
@@ -115,9 +115,9 @@ static int dec_luma(bits128_t x, int32_t out[32]) {
     zero_t z  = { LOW * 3 / 2, LOW * 2 };
     zero_t z0 = { 0, 0 };
     int w4 = bits_num(x, 6, 3), w12 = bits_num(x, 13, 3), w16 = bits_num(x, 16, 3), w24 = bits_num(x, 19, 2);
-    hdz_ab_t w8 = HDZ_CFIELD[bits_num(x, 9, 4)];
+    ofdm_ab_t w8 = OFDM_CFIELD[bits_num(x, 9, 4)];
     const int max_k = w24 ? 32 : w16 ? 24 : w12 ? 16 : (w8.a + w8.b) ? 12 : w4 ? 8 : 4;
-    int p = dec_head(x, 21, HDZ_LUMA_TAB[bits_num(x, 0, 6)], HDZ_DC_STEP * 8, LOW_1 << 2, z1, out);
+    int p = dec_head(x, 21, OFDM_LUMA_TAB[bits_num(x, 0, 6)], OFDM_DC_STEP * 8, LOW_1 << 2, z1, out);
     if (max_k > 4)  p = dec_group(x, p, out + 4,  4, w4, w4,   LOW << 2,  z);
     if (max_k > 8)  p = dec_group(x, p, out + 8,  4, w8.a, w8.b, step_8(p), z);
     if (max_k > 12) p = dec_group(x, p, out + 12, 4, w12, w12, step_8(p), z);
@@ -133,8 +133,8 @@ static int dec_chroma(bits128_t x, int32_t out[16]) {
     int code = bits_num(x, 0, 5), w4 = bits_num(x, 5, 3), w8 = bits_num(x, 8, 2);
     int colour = (code != 0);
     const int max_k = w8 ? 16 : (w4 ? 8 : 4);
-    hdz_lw_t lw_zero = { 0, 0 };
-    int p = dec_head(x, 10, colour ? HDZ_LUMA_TAB[code] : lw_zero, HDZ_CDC_STEP * 8, CLOW << 2, colour ? cz1 : z0, out);
+    ofdm_lw_t lw_zero = { 0, 0 };
+    int p = dec_head(x, 10, colour ? OFDM_LUMA_TAB[code] : lw_zero, OFDM_CDC_STEP * 8, CLOW << 2, colour ? cz1 : z0, out);
     if (max_k > 4) p = dec_group(x, colour ? p : 10, out + 4, 4, w4, w4, CLOW << 1, cz4);
     if (max_k > 8) dec_group(x, p, out + 8, 8, w8, w8, CLOW, z0);
     return max_k;
@@ -152,7 +152,7 @@ static float16_t g_dct_cv_h[5][2];
 #endif
 static int     g_dct_ready = 0;
 
-void hdz_blocks_init(void) {
+void ofdm_blocks_init(void) {
     if (g_dct_ready) return;
     for (int k = 0; k < 8; k++) {
         double norm = sqrt(2.0 / 8.0) / (k ? 1.0 : sqrt(2.0));
@@ -181,7 +181,7 @@ void hdz_blocks_init(void) {
             g_dct_cv_h[v][i] = (float16_t)g_dct_cv[v][i];
 #endif
     for (int k = 0; k < 64; k++)
-        g_dct_at[HDZ_ZIGZAG[k].v][HDZ_ZIGZAG[k].u] = (uint8_t)k;
+        g_dct_at[OFDM_ZIGZAG[k].v][OFDM_ZIGZAG[k].u] = (uint8_t)k;
     g_dct_ready = 1;
 }
 
@@ -189,25 +189,25 @@ static inline void idct_8x8(const int32_t *coef, float scale, float *o, ptrdiff_
     float c[64];
     for (int k = 0; k < 32; k++) c[k] = (float)coef[k] * scale;
     for (int k = 32; k < 64; k++) c[k] = 0.0f;
-    hdz_f4 sum[7][2];
+    ofdm_f4 sum[7][2];
     const float *h = &g_dct_d[0][0];
     for (int v = 0; v <= 6; v++) {
         for (int n = 0; n < 2; n++) {
-            hdz_f4 acc = hdz_load4(h + 4 * n) * c[g_dct_at[v][0]];
+            ofdm_f4 acc = ofdm_load4(h + 4 * n) * c[g_dct_at[v][0]];
             for (int u = 1; u + v <= 7; u++)
-                acc += hdz_load4(h + u * 8 + 4 * n) * c[g_dct_at[v][u]];
+                acc += ofdm_load4(h + u * 8 + 4 * n) * c[g_dct_at[v][u]];
             sum[v][n] = acc;
         }
     }
     for (int i = 0; i < 4; i++) {
         for (int n = 0; n < 2; n++) {
-            hdz_f4 even = sum[0][n] * g_dct_d[0][i] + sum[2][n] * g_dct_d[2][i]
+            ofdm_f4 even = sum[0][n] * g_dct_d[0][i] + sum[2][n] * g_dct_d[2][i]
                         + sum[4][n] * g_dct_d[4][i] + sum[6][n] * g_dct_d[6][i];
-            hdz_f4 odd  = sum[1][n] * g_dct_d[1][i] + sum[3][n] * g_dct_d[3][i]
+            ofdm_f4 odd  = sum[1][n] * g_dct_d[1][i] + sum[3][n] * g_dct_d[3][i]
                         + sum[5][n] * g_dct_d[5][i];
-            hdz_f4 top = even + odd, bot = even - odd;
-            hdz_store4(o + i * stride + 4 * n, top);
-            hdz_store4(o + (7 - i) * stride + 4 * n, bot);
+            ofdm_f4 top = even + odd, bot = even - odd;
+            ofdm_store4(o + i * stride + 4 * n, top);
+            ofdm_store4(o + (7 - i) * stride + 4 * n, bot);
         }
     }
 }
@@ -216,24 +216,24 @@ static inline void idct_16x8(const int32_t *coef, float scale, float *o, ptrdiff
     float c[64];
     for (int k = 0; k < 16; k++) c[k] = (float)coef[k] * scale;
     for (int k = 16; k < 64; k++) c[k] = 0.0f;
-    hdz_f4 sum[5][4];
+    ofdm_f4 sum[5][4];
     const float *h = &g_dct_d2[0][0];
     for (int v = 0; v <= 4; v++) {
         for (int n = 0; n < 4; n++) {
-            hdz_f4 acc = hdz_load4(h + 4 * n) * c[g_dct_at[v][0]];
+            ofdm_f4 acc = ofdm_load4(h + 4 * n) * c[g_dct_at[v][0]];
             for (int u = 1; u + v <= 5; u++)
-                acc += hdz_load4(h + u * 16 + 4 * n) * c[g_dct_at[v][u]];
+                acc += ofdm_load4(h + u * 16 + 4 * n) * c[g_dct_at[v][u]];
             sum[v][n] = acc;
         }
     }
     for (int i = 0; i < 4; i++) {
         for (int n = 0; n < 4; n++) {
-            hdz_f4 even = sum[0][n] * g_dct_d[0][i] + sum[2][n] * g_dct_d[2][i]
+            ofdm_f4 even = sum[0][n] * g_dct_d[0][i] + sum[2][n] * g_dct_d[2][i]
                         + sum[4][n] * g_dct_d[4][i];
-            hdz_f4 odd  = sum[1][n] * g_dct_d[1][i] + sum[3][n] * g_dct_d[3][i];
-            hdz_f4 top = even + odd, bot = even - odd;
-            hdz_store4(o + i * stride + 4 * n, top);
-            hdz_store4(o + (7 - i) * stride + 4 * n, bot);
+            ofdm_f4 odd  = sum[1][n] * g_dct_d[1][i] + sum[3][n] * g_dct_d[3][i];
+            ofdm_f4 top = even + odd, bot = even - odd;
+            ofdm_store4(o + i * stride + 4 * n, top);
+            ofdm_store4(o + (7 - i) * stride + 4 * n, bot);
         }
     }
 }
@@ -244,9 +244,9 @@ static inline uint8_t clip_u8(float v) {
     return (uint8_t)v;
 }
 
-static void decode_row_ycbcr(const hdz_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
-                             float Y[8][HDZ_MAX_W], float Cb[8][HDZ_MAX_W], float Cr[8][HDZ_MAX_W]) {
-    int lc = mode->unit.luma, cc = mode->unit.chroma, ucells = hdz_unit_cells(mode->unit);
+static void decode_row_ycbcr(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
+                             float Y[8][OFDM_MAX_W], float Cb[8][OFDM_MAX_W], float Cr[8][OFDM_MAX_W]) {
+    int lc = mode->unit.luma, cc = mode->unit.chroma, ucells = ofdm_unit_cells(mode->unit);
     uint8_t pad[80];
     int32_t coef[32];
     for (int u = 0; u < mode->units; u++) {
@@ -260,16 +260,16 @@ static void decode_row_ycbcr(const hdz_mode_t *mode, const uint8_t *row_cells, s
         for (int j = 0; j < 2; j++) {
             const int mk = dec_luma(block_bits(unit + lc * j, lc), coef);
             for (int k = mk; k < 32; k++) coef[k] = 0;
-            idct_8x8(coef, 128.0f / 24576.0f, &Y[0][u * 16 + 8 * j], HDZ_MAX_W);
+            idct_8x8(coef, 128.0f / 24576.0f, &Y[0][u * 16 + 8 * j], OFDM_MAX_W);
             const int mkc = dec_chroma(block_bits(unit + 2 * lc + cc * j, cc), coef);
             for (int k = mkc; k < 16; k++) coef[k] = 0;
-            idct_16x8(coef, 127.0f / 1920.0f, j ? &Cr[0][u * 16] : &Cb[0][u * 16], HDZ_MAX_W);
+            idct_16x8(coef, 127.0f / 1920.0f, j ? &Cr[0][u * 16] : &Cb[0][u * 16], OFDM_MAX_W);
         }
     }
 }
 
 #if !defined(__aarch64__)
-static void nv12_store_row(int w, int r, float Y[8][HDZ_MAX_W], float Cb[8][HDZ_MAX_W], float Cr[8][HDZ_MAX_W],
+static void nv12_store_row(int w, int r, float Y[8][OFDM_MAX_W], float Cb[8][OFDM_MAX_W], float Cr[8][OFDM_MAX_W],
                            uint8_t *y_dst, uint8_t *uv_dst, int stride) {
     for (int i = 0; i < 8; i++) {
         uint8_t *yp = y_dst + (size_t)(r * 8 + i) * (size_t)stride;
@@ -288,15 +288,15 @@ static void nv12_store_row(int w, int r, float Y[8][HDZ_MAX_W], float Cb[8][HDZ_
 #endif
 
 #if defined(__aarch64__)
-HDZ_FP16 static inline float16x4_t coef4_to_f16(const int32_t *coef, float32x4_t sc) {
+OFDM_FP16 static inline float16x4_t coef4_to_f16(const int32_t *coef, float32x4_t sc) {
     return vcvt_f16_f32(vmulq_f32(vcvtq_f32_s32(vld1q_s32(coef)), sc));
 }
 
-HDZ_FP16 static inline float16x8_t coef8_to_f16(const int32_t *coef, float32x4_t sc) {
+OFDM_FP16 static inline float16x8_t coef8_to_f16(const int32_t *coef, float32x4_t sc) {
     return vcombine_f16(coef4_to_f16(coef, sc), coef4_to_f16(coef + 4, sc));
 }
 
-HDZ_FP16 static inline void idct_8x8_u8_f16(const int32_t *coef, int max_k, const float16x8_t dd[8],
+OFDM_FP16 static inline void idct_8x8_u8_f16(const int32_t *coef, int max_k, const float16x8_t dd[8],
                                             const float16x4_t drow[7], uint8_t *y_dst, int stride) {
     const float32x4_t sc = vdupq_n_f32(128.0f / 24576.0f);
     const float16x8_t off = vdupq_n_f16((float16_t)128.0f);
@@ -422,7 +422,7 @@ HDZ_FP16 static inline void idct_8x8_u8_f16(const int32_t *coef, int max_k, cons
 #undef IDCT8_ROW7
 }
 
-HDZ_FP16 static inline void idct_8x4_u8_f16(const int32_t *coef, int max_k, const float16x8_t dc[6],
+OFDM_FP16 static inline void idct_8x4_u8_f16(const int32_t *coef, int max_k, const float16x8_t dc[6],
                                             const float16x4_t cvh[5], uint8x8_t out_rows[4]) {
     const float32x4_t sc = vdupq_n_f32(127.0f / 1920.0f);
     const float16x8_t off = vdupq_n_f16((float16_t)128.0f);
@@ -487,9 +487,9 @@ HDZ_FP16 static inline void idct_8x4_u8_f16(const int32_t *coef, int max_k, cons
 #undef IDCT4_ROW5
 }
 
-HDZ_FP16 void hdz_decode_row_nv12(const hdz_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
+OFDM_FP16 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
                                   int row, uint8_t *y_dst, uint8_t *uv_dst, int stride) {
-    if (!g_dct_ready) hdz_blocks_init();
+    if (!g_dct_ready) ofdm_blocks_init();
     if (row < 0 || row >= mode->rows) return;
     float16x8_t dd[8], dc[6];
     float16x4_t drow[7], cvh[5];
@@ -500,7 +500,7 @@ HDZ_FP16 void hdz_decode_row_nv12(const hdz_mode_t *mode, const uint8_t *row_cel
         const float16_t tmp[4] = { g_dct_cv_h[u][0], g_dct_cv_h[u][1], 0, 0 };
         cvh[u] = vld1_f16(tmp);
     }
-    const int lc = mode->unit.luma, cc = mode->unit.chroma, ucells = hdz_unit_cells(mode->unit);
+    const int lc = mode->unit.luma, cc = mode->unit.chroma, ucells = ofdm_unit_cells(mode->unit);
     uint8_t pad[80];
     int32_t coef[32];
     uint8_t *const y_row  = y_dst  + (size_t)(row * 8) * (size_t)stride;
@@ -529,38 +529,38 @@ HDZ_FP16 void hdz_decode_row_nv12(const hdz_mode_t *mode, const uint8_t *row_cel
     }
 }
 #else
-void hdz_decode_row_nv12(const hdz_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
+void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
                          int row, uint8_t *y_dst, uint8_t *uv_dst, int stride) {
-    if (!g_dct_ready) hdz_blocks_init();
+    if (!g_dct_ready) ofdm_blocks_init();
     if (row < 0 || row >= mode->rows) return;
-    float Y[8][HDZ_MAX_W], Cb[8][HDZ_MAX_W], Cr[8][HDZ_MAX_W];
+    float Y[8][OFDM_MAX_W], Cb[8][OFDM_MAX_W], Cr[8][OFDM_MAX_W];
     decode_row_ycbcr(mode, row_cells, n_cells, Y, Cb, Cr);
     nv12_store_row(mode->w, row, Y, Cb, Cr, y_dst, uv_dst, stride);
 }
 #endif
 
-void hdz_decode_frame_nv12(const hdz_mode_t *mode, const uint8_t *cells, size_t n_cells,
+void ofdm_decode_frame_nv12(const ofdm_mode_t *mode, const uint8_t *cells, size_t n_cells,
                            uint8_t *y_dst, uint8_t *uv_dst, int stride) {
-    if (!g_dct_ready) hdz_blocks_init();
-    size_t max_c = hdz_mode_stream(mode);
+    if (!g_dct_ready) ofdm_blocks_init();
+    size_t max_c = ofdm_mode_stream(mode);
     if (n_cells > max_c) n_cells = max_c;
-    const size_t rc = hdz_mode_row_cells(mode);
+    const size_t rc = ofdm_mode_row_cells(mode);
     for (int r = 0; r < mode->rows; r++) {
         const size_t at = (size_t)r * rc;
         const size_t avail = at < n_cells ? n_cells - at : 0u;
-        hdz_decode_row_nv12(mode, cells + at, avail < rc ? avail : rc, r, y_dst, uv_dst, stride);
+        ofdm_decode_row_nv12(mode, cells + at, avail < rc ? avail : rc, r, y_dst, uv_dst, stride);
     }
 }
 
-void hdz_decode_frame_rgbx(const hdz_mode_t *mode, const uint8_t *cells, size_t n_cells,
+void ofdm_decode_frame_rgbx(const ofdm_mode_t *mode, const uint8_t *cells, size_t n_cells,
                            uint8_t *rgbx) {
-    if (!g_dct_ready) hdz_blocks_init();
-    size_t max_c = hdz_mode_stream(mode);
+    if (!g_dct_ready) ofdm_blocks_init();
+    size_t max_c = ofdm_mode_stream(mode);
     if (n_cells > max_c) n_cells = max_c;
 
-    float Y[8][HDZ_MAX_W], Cb[8][HDZ_MAX_W], Cr[8][HDZ_MAX_W];
+    float Y[8][OFDM_MAX_W], Cb[8][OFDM_MAX_W], Cr[8][OFDM_MAX_W];
     int w = mode->w;
-    const size_t rc = hdz_mode_row_cells(mode);
+    const size_t rc = ofdm_mode_row_cells(mode);
     for (int r = 0; r < mode->rows; r++) {
         const size_t at = (size_t)r * rc;
         const size_t avail = at < n_cells ? n_cells - at : 0u;

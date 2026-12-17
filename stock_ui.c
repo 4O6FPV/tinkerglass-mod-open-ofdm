@@ -1,10 +1,10 @@
 /*
- * stock_ui — DJI's UI while HDZero is running (Goggles 3, fw 01.00.1600).
+ * stock_ui — DJI's UI while OpenOFDM is running (Goggles 3, fw 01.00.1600).
  *
  * Hides O4 link/battery/telemetry/obstacle clutter on the stock OSD, drops O4
  * "Connecting to DJI O4 Air Unit" and "Connection failed" messages, keeps the
  * goggles awake (no screensaver), and hides DJI's goggles battery icon ONLY while
- * HDZero's overlay HUD is visible with a valid battery reading.
+ * OpenOFDM's overlay HUD is visible with a valid battery reading.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -41,14 +41,14 @@ typedef struct {
     int (*gui_hidden)(void);
     int (*ui_post)(void (*fn)(void *), void *);
     int (*overlay_shown)(void);
-} hdz_display_v3_t;
+} ofdm_display_v3_t;
 
 typedef struct {
     void *view;
     bg_supp s;
-} hdz_bg_view;
+} ofdm_bg_view;
 
-static inline void hdz_bgview_tick(hdz_bg_view *v, int want, void *layer, bgsupp_get_fn get, bgsupp_set_fn set)
+static inline void ofdm_bgview_tick(ofdm_bg_view *v, int want, void *layer, bgsupp_get_fn get, bgsupp_set_fn set)
 {
     if (v->view != layer) {
         if (v->s.suppressed && v->view) {
@@ -63,18 +63,18 @@ static inline void hdz_bgview_tick(hdz_bg_view *v, int want, void *layer, bgsupp
 
 static const tg_host *H;
 static const tg_display_api *g_display;
-static const hdz_display_v3_t *g_overlay;
+static const ofdm_display_v3_t *g_overlay;
 static volatile int g_on, g_pending;
 static void *volatile g_root;
 
-int hdz_stock_ui_active(void) { return __atomic_load_n(&g_on, __ATOMIC_RELAXED); }
+int ofdm_stock_ui_active(void) { return __atomic_load_n(&g_on, __ATOMIC_RELAXED); }
 
 static void (*g_set_visible)(void *, unsigned char);
 
 EXPORT void DuNotificationViewCapsule_UpdateCaption(void *self, void *note)
 {
     REAL(void, "DuNotificationViewCapsule_UpdateCaption", void *, void *);
-    if (hdz_stock_ui_active() && g_set_visible && CONNECTING(note)) {
+    if (ofdm_stock_ui_active() && g_set_visible && CONNECTING(note)) {
         g_set_visible(self, 0);
         return;
     }
@@ -84,7 +84,7 @@ EXPORT void DuNotificationViewCapsule_UpdateCaption(void *self, void *note)
 EXPORT void DuNotificationViewToast_PopUpWithNotification(void *self, void *note)
 {
     REAL(void, "DuNotificationViewToast_PopUpWithNotification", void *, void *);
-    if (hdz_stock_ui_active() && CONNECT_FAILED(note)) note = NULL;
+    if (ofdm_stock_ui_active() && CONNECT_FAILED(note)) note = NULL;
     if (real) real(self, note);
 }
 
@@ -120,8 +120,8 @@ static void (*g_image_opacity)(void *, int);
 #define GONE_MAX 96
 static struct { void *view; int image; bg_supp s; } g_gone[GONE_MAX];
 static int g_ngone;
-static hdz_bg_view g_card;
-static hdz_bg_view g_batt;
+static ofdm_bg_view g_card;
+static ofdm_bg_view g_batt;
 
 static void *vmt_of(void *o) { return o ? *(void **)o : NULL; }
 
@@ -202,7 +202,7 @@ static void apply(void *arg)
     static int was;
     (void)arg;
     void *root = __atomic_load_n(&g_root, __ATOMIC_RELAXED);
-    const int on = hdz_stock_ui_active();
+    const int on = ofdm_stock_ui_active();
     void *osd = root ? child(root, U.osd, 0) : NULL;
     stay_awake(on);
     if (osd) {
@@ -211,9 +211,9 @@ static void apply(void *arg)
         if (U.batt) {
             const int hide_batt = on && __atomic_load_n(&g_hud_battery, __ATOMIC_RELAXED) &&
                                   g_overlay && g_overlay->overlay_shown();
-            hdz_bgview_tick(&g_batt, hide_batt, child(osd, U.batt, 0), U.get_opacity, U.set_opacity);
+            ofdm_bgview_tick(&g_batt, hide_batt, child(osd, U.batt, 0), U.get_opacity, U.set_opacity);
         }
-        hdz_bgview_tick(&g_card, on, child(indicators, U.sd, -1), U.get_opacity, U.set_opacity);
+        ofdm_bgview_tick(&g_card, on, child(indicators, U.sd, -1), U.get_opacity, U.set_opacity);
         if (on != was) {
             void *notes = child(root, U.notes, 0);
             void *c = child(notes, U.capsule, 0);
@@ -229,7 +229,7 @@ static void apply(void *arg)
     __atomic_store_n(&g_pending, 0, __ATOMIC_RELEASE);
 }
 
-void hdz_stock_ui_set(int active, int hud_battery)
+void ofdm_stock_ui_set(int active, int hud_battery)
 {
     if (!g_display) return;
     if (active != g_on) {
@@ -244,7 +244,7 @@ void hdz_stock_ui_set(int active, int hud_battery)
         __atomic_store_n(&g_pending, 0, __ATOMIC_RELAXED);
 }
 
-void hdz_stock_ui_start(const tg_host *host)
+void ofdm_stock_ui_start(const tg_host *host)
 {
     H = host;
     int ok = 1;
@@ -284,5 +284,5 @@ void hdz_stock_ui_start(const tg_host *host)
         return;
     }
     g_display = d;
-    g_overlay = (const hdz_display_v3_t *)host->service_get(TG_SERVICE_DISPLAY, 3);
+    g_overlay = (const ofdm_display_v3_t *)host->service_get(TG_SERVICE_DISPLAY, 3);
 }

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
- * cp_hook.c — Volatile Sparrow2 CP (624 MHz Cortex-M7) offload hook for HDZero
+ * cp_hook.c — Volatile Sparrow2 CP (624 MHz Cortex-M7) offload hook for OpenOFDM
  * 30.72 MS/s -> 27.00 MS/s polyphase resampling + IQ44 packing.
  *
  * Loaded into free CP ITCM (0x0006e500, 6,912 B) by view/load.c via a 1-word branch patch in CP
- * FreeRTOS Idle (0x00004118). 100% volatile RAM; exiting hdzero reloads stock firmware.
+ * FreeRTOS Idle (0x00004118). 100% volatile RAM; exiting open_ofdm reloads stock firmware.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include "cp_offload.h"
 #include "ap_mrc4.h"
-#define CP_HDZ27_NEED_S8
-#include "cp_hdz27.h"
+#define CP_OFDM27_NEED_S8
+#include "cp_ofdm27.h"
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -24,11 +24,11 @@
 #define DWT_CYCCNT    0xe0001004u
 #define DWT_LAR       0xe0001fb0u
 
-static cp_hdz27_t g_hdz27 __attribute__((aligned(32)));
+static cp_ofdm27_t g_ofdm27 __attribute__((aligned(32)));
 static uint32_t   g_cp_tile[304] __attribute__((aligned(32)));
 
 /* Clean+invalidate entire 8 KiB L1D (64 sets x 4 ways = 256 ops) */
-static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_dcache_flush_all(void)
+static __attribute__((noinline)) CP_OFDM27_OPT_SIZE void cp_dcache_flush_all(void)
 {
     __asm__ volatile("dsb sy" ::: "memory");
     for (uint32_t w = 0u; w < 4u; w++)
@@ -37,7 +37,7 @@ static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_dcache_flush_all(void
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 }
 
-static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_mpu_r10_set(int enable)
+static __attribute__((noinline)) CP_OFDM27_OPT_SIZE void cp_mpu_r10_set(int enable)
 {
     REG32(MPU_RNR) = 10u;
     if (enable) {
@@ -49,7 +49,7 @@ static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_mpu_r10_set(int enabl
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 }
 
-static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_init_mpu_dwt(void)
+static __attribute__((noinline)) CP_OFDM27_OPT_SIZE void cp_init_mpu_dwt(void)
 {
     cp_dcache_flush_all();
     cp_mpu_r10_set(0);
@@ -71,14 +71,14 @@ static __attribute__((noinline)) CP_HDZ27_OPT_SIZE void cp_init_mpu_dwt(void)
     REG32(DWT_CTRL)      |= 1u;
 }
 
-__attribute__((section(".text.entry"), noreturn, used)) CP_HDZ27_OPT_SIZE
+__attribute__((section(".text.entry"), noreturn, used)) CP_OFDM27_OPT_SIZE
 void cp_hook_idle(void)
 {
     extern uint32_t __cp_bss_start, __cp_bss_end;
     for (uint32_t *p = &__cp_bss_start; p < &__cp_bss_end; p++) *p = 0u;
 
     cp_init_mpu_dwt();
-    cp_hdz27_reset(&g_hdz27);
+    cp_ofdm27_reset(&g_ofdm27);
 
     cp_ctrl_t *const c = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     c->done_seq     = 0u;
@@ -100,8 +100,8 @@ void cp_hook_idle(void)
                 const uint32_t t0 = REG32(DWT_CYCCNT);
                 const uint32_t op = c->op;
                 if (op == CP_OP_RESET) {
-                    cp_hdz27_reset(&g_hdz27);
-                } else if (op == CP_OP_HDZ27_IQ66) {
+                    cp_ofdm27_reset(&g_ofdm27);
+                } else if (op == CP_OP_OFDM27_IQ66) {
                     const uint32_t *ring_base = (const uint32_t *)(uintptr_t)c->ring_base;
                     uint8_t *dst              = (uint8_t *)(uintptr_t)c->dst_addr;
                     const uint32_t ring_len   = c->ring_len;
@@ -109,7 +109,7 @@ void cp_hook_idle(void)
                     if (ring_base && dst && ring_len > 0u && n_out > 0u) {
                         uint32_t out_rd = c->in_rd;
                         cp_mpu_r10_set(1);
-                        const uint32_t pk = cp_hdz27_run_iq66(&g_hdz27, ring_base, ring_len, c->in_rd, n_out,
+                        const uint32_t pk = cp_ofdm27_run_iq66(&g_ofdm27, ring_base, ring_len, c->in_rd, n_out,
                                                               c->shift, dst, &out_rd);
                         cp_mpu_r10_set(0);
                         /* Clean dirty Write-Back dst lines to LK SRAM + invalidate R10 for next frame */
@@ -117,7 +117,7 @@ void cp_hook_idle(void)
                         c->out_peak = pk;
                         c->out_rd   = out_rd;
                     }
-                } else if (op == CP_OP_HDZ27_MRC4_IQ66) {
+                } else if (op == CP_OP_OFDM27_MRC4_IQ66) {
                     const uint32_t *const ring_base = (const uint32_t *)(uintptr_t)c->ring_base;
                     uint8_t *const dst              = (uint8_t *)(uintptr_t)c->dst_addr;
                     const uint32_t ring_len         = c->ring_len;
@@ -129,7 +129,7 @@ void cp_hook_idle(void)
                         for (uint32_t i = 0u; i < 304u; i += 8u) touch ^= g_cp_tile[i];
                         __asm__ volatile("" :: "r"(touch));
                         cp_mpu_r10_set(1);
-                        const uint32_t pk = cp_hdz27_mrc4_iq66_tiled(w, ring_base, ring_len, c->in_rd,
+                        const uint32_t pk = cp_ofdm27_mrc4_iq66_tiled(w, ring_base, ring_len, c->in_rd,
                                                                      c->mrc_ph, n_out, c->shift, dst,
                                                                      g_cp_tile, (uint32_t *)0);
                         cp_mpu_r10_set(0);

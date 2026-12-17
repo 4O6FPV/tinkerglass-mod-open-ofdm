@@ -422,7 +422,7 @@ int radio_load(const char *path, const volatile int *stop) {
     return stopped() ? -1 : radio_hooked() ? 0 : fail("the hook does not answer");
 }
 
-/* ---- Standalone Sparrow2 Phase C boot (stock l1c.img + standalone cp_hdz.bin + ap_hdz.bin) ---- */
+/* ---- Standalone Sparrow2 Phase C boot (stock l1c.img + standalone cp_ofdm.bin + ap_ofdm.bin) ---- */
 static const struct { const char *part, *file; } STAGE_S2[] = {
     { "modem-pub_key",        FW   "bootarea.img"   },
     { "modem-sparrow-scp",    SET  "scp.img"        },
@@ -513,7 +513,7 @@ static int start_s2(const uint8_t *ap, size_t ap_n, const uint8_t *cp, size_t cp
     }
 
     if (stopped()) goto out;
-    if (stage_ram_bin(fd, tty, "cp_hdz", cp, cp_n, 0x70000000u) < 0) goto out;
+    if (stage_ram_bin(fd, tty, "cp_ofdm", cp, cp_n, 0x70000000u) < 0) goto out;
 
     /* Release CP from reset via LK UART before chaining into AP. */
     {
@@ -530,14 +530,14 @@ static int start_s2(const uint8_t *ap, size_t ap_n, const uint8_t *cp, size_t cp
     }
 
     if (stopped()) goto out;
-    if (stage_ram_bin(fd, tty, "ap_hdz", ap, ap_n, 0x00000400u) < 0) goto out;
+    if (stage_ram_bin(fd, tty, "ap_ofdm", ap, ap_n, 0x00000400u) < 0) goto out;
 
     tcflush(tty, TCIFLUSH);
     if (write(tty, "chain 0x400\r", 12) != 12) {
         fail("chain 0x400 write failed");
         goto out;
     }
-    fprintf(stderr, "radio: chained into standalone ap_hdz @ 0x400\n");
+    fprintf(stderr, "radio: chained into standalone ap_ofdm @ 0x400\n");
     r = 0;
 out:
     if (tty >= 0) close(tty);
@@ -555,7 +555,7 @@ int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *
     g_stop = stop;
     if (ap_n < 1024u || cp_n < 256u) {
         free(ap); free(cp);
-        return fail("invalid ap_hdz/cp_hdz image sizes (%zu / %zu)", ap_n, cp_n);
+        return fail("invalid ap_ofdm/cp_ofdm image sizes (%zu / %zu)", ap_n, cp_n);
     }
     if (agent(0, AGENT_MS) < 0) {
         free(ap); free(cp);
@@ -567,13 +567,13 @@ int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *
     if (r < 0 || stopped()) return -1;
 
     int fd = usb_wait(0x1209, 0x5332, 8000);
-    if (fd < 0) return stopped() ? -1 : fail("standalone ap_hdz USB 3.0 (1209:5332) did not enumerate");
+    if (fd < 0) return stopped() ? -1 : fail("standalone ap_ofdm USB 3.0 (1209:5332) did not enumerate");
     close(fd);
     fprintf(stderr, "radio: standalone Sparrow2 USB 3.0 (1209:5332) ready\n");
     return 0;
 }
 
-/* ---- WIP: Standalone L1C AMT Lite boot (bootarea + scp + l1c_hdz.bin + ap_hdz.bin, zero stock l1c/cp) ---- */
+/* ---- WIP: Standalone L1C AMT Lite boot (bootarea + scp + l1c_ofdm.bin + ap_ofdm.bin, zero stock l1c/cp) ---- */
 static const struct { const char *part, *file; } STAGE_S2_LITE[] = {
     { "modem-pub_key",     FW  "bootarea.img" },
     { "modem-sparrow-scp", SET "scp.img"      },
@@ -602,7 +602,7 @@ static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, siz
     }
 
     if (stopped()) goto out;
-    if (stage_ram_bin(fd, tty, "l1c_hdz", l1c, l1c_n, 0x71000000u) < 0) goto out;
+    if (stage_ram_bin(fd, tty, "l1c_ofdm", l1c, l1c_n, 0x71000000u) < 0) goto out;
 
     /* Release standalone L1C from reset via LK UART before chaining into AP. */
     {
@@ -640,14 +640,14 @@ static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, siz
     }
 
     if (stopped()) goto out;
-    if (stage_ram_bin(fd, tty, "ap_hdz", ap, ap_n, 0x00000400u) < 0) goto out;
+    if (stage_ram_bin(fd, tty, "ap_ofdm", ap, ap_n, 0x00000400u) < 0) goto out;
 
     tcflush(tty, TCIFLUSH);
     if (write(tty, "chain 0x400\r", 12) != 12) {
         fail("chain 0x400 write failed");
         goto out;
     }
-    fprintf(stderr, "radio: chained into standalone ap_hdz @ 0x400 (L1C AMT Lite mode)\n");
+    fprintf(stderr, "radio: chained into standalone ap_ofdm @ 0x400 (L1C AMT Lite mode)\n");
     r = 0;
 out:
     if (tty >= 0) close(tty);
@@ -665,7 +665,7 @@ int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile
     g_stop = stop;
     if (ap_n < 1024u || l1c_n < 256u) {
         free(ap); free(l1c);
-        return fail("invalid ap_hdz/l1c_hdz image sizes (%zu / %zu)", ap_n, l1c_n);
+        return fail("invalid ap_ofdm/l1c_ofdm image sizes (%zu / %zu)", ap_n, l1c_n);
     }
     if (agent(0, AGENT_MS) < 0) {
         free(ap); free(l1c);
@@ -677,7 +677,7 @@ int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile
     if (r < 0 || stopped()) return -1;
 
     int fd = usb_wait(0x1209, 0x5332, 8000);
-    if (fd < 0) return stopped() ? -1 : fail("standalone ap_hdz USB 3.0 (1209:5332) did not enumerate");
+    if (fd < 0) return stopped() ? -1 : fail("standalone ap_ofdm USB 3.0 (1209:5332) did not enumerate");
     close(fd);
     fprintf(stderr, "radio: standalone Sparrow2 L1C AMT Lite USB 3.0 (1209:5332) ready\n");
     return 0;

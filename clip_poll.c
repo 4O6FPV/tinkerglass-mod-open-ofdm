@@ -2,7 +2,7 @@
  * clip_poll — DJI's question for the last background clip (Goggles 3, fw 01.00.1600).
  *
  * While O4 background recording is idle, RecordManager::bgRecTask queries dji_media_server once a second
- * for its last clip (~5-7% across all 4 A55 cores). Caching the first answer while HDZero is active
+ * for its last clip (~5-7% across all 4 A55 cores). Caching the first answer while OpenOFDM is active
  * eliminates that CPU load without interfering with O4 or analog.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -43,7 +43,7 @@ static int clip_ask(clip_get_t real, void *handle, void *param, int64_t now)
     memcpy(head, param, sizeof head);
     if (head[0] != CLIP_MASK || head[1] != CLIP_RECORDER) return real(handle, param);
 
-    const int active = hdz_stock_ui_active();
+    const int active = ofdm_stock_ui_active();
     pthread_mutex_lock(&K.mu);
     const int kept = active && K.known && K.handle == handle && now - K.last <= CLIP_GAP_MS;
     if (kept) { memcpy(param, K.answer, sizeof K.answer); K.last = now; }
@@ -57,7 +57,7 @@ static int clip_ask(clip_get_t real, void *handle, void *param, int64_t now)
     memcpy(K.answer, param, sizeof K.answer);
     K.handle = handle; K.last = now; K.known = 1;
     pthread_mutex_unlock(&K.mu);
-    TG_LOG(H, TG_INFO, "the last background clip: asked once, kept while HDZero runs");
+    TG_LOG(H, TG_INFO, "the last background clip: asked once, kept while OpenOFDM runs");
     return 0;
 }
 
@@ -76,7 +76,7 @@ int media_recorder_get_param(void *handle, void *param)
     return clip_ask(real, handle, param, (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
 
-void hdz_clip_poll_start(const tg_host *host)
+void ofdm_clip_poll_start(const tg_host *host)
 {
     __atomic_store_n(&g_clip_host, host, __ATOMIC_RELEASE);
 }

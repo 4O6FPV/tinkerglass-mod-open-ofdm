@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/* Live HDZero settings from mod.json's config (TG_PATH_CONFIG/hdzero.conf). */
-#ifndef HDZ_SETTINGS_H
-#define HDZ_SETTINGS_H
+/* Live OpenOFDM settings from mod.json's config (TG_PATH_CONFIG/open_ofdm.conf). */
+#ifndef OFDM_SETTINGS_H
+#define OFDM_SETTINGS_H
 
-#define HDZ_SETTINGS_FILE "hdzero.conf"
+#define OFDM_SETTINGS_FILE "open_ofdm.conf"
 
 typedef struct {
     int osd;        /* 1 = show Betaflight MSP DisplayPort OSD */
@@ -11,8 +11,8 @@ typedef struct {
     int hud_vpos;   /* G3H_VPOS_*: 0=Bottom, 1=Middle, 2=Top */
     int hud_size;   /* G3H_SIZE_*: 0=Small, 1=Medium, 2=Large, 3=Extra large */
     int diversity;  /* 1 = Quad (4 antennas), 0 = Single (strongest) */
-} hdz_settings_t;
+} ofdm_settings_t;
 
-void hdz_settings_read(const char *path, hdz_settings_t *s);
+void ofdm_settings_read(const char *path, ofdm_settings_t *s);
 
-#endif /* HDZ_SETTINGS_H */
+#endif /* OFDM_SETTINGS_H */

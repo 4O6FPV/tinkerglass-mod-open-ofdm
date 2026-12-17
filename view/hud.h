@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
- * The HDZero reception HUD over the video picture: active antenna, channel, signal level,
+ * The OpenOFDM reception HUD over the video picture: active antenna, channel, signal level,
  * link quality (EVM / lock), mode tag, and goggles battery, rendered by g3_analog_hud.h and
  * published via core.display's overlay card (run/display/overlay).
  */
-#ifndef HDZ_OVERLAY_HUD_H
-#define HDZ_OVERLAY_HUD_H
+#ifndef OFDM_OVERLAY_HUD_H
+#define OFDM_OVERLAY_HUD_H
 
 #include "g3_analog_hud.h"
 #include "settings.h"
@@ -19,7 +19,7 @@ typedef struct {
     int signal_db;          /* RF level est_dbm(peak, gain_db) */
     int evm_db_x10;         /* OFDM EVM * 10 (e.g. -230 for -23.0 dB) */
     char channel[8];        /* e.g. "R1" */
-    char mode_tag[8];       /* "720P", "540P", "1080", or "HDZ" */
+    char mode_tag[8];       /* "720P", "540P", "1080", or "OFDM" */
     int batt_pct;           /* 0..100 or -1 */
     int batt_charging;      /* 0 or 1 */
 } hud_in_t;
@@ -33,15 +33,15 @@ void hud_battery_look(hud_battery_t *b, const char *path);
 int  hud_battery_known(void);
 
 typedef struct { int db, evm10, ant_db[4]; } hud_shown_t;
-void hud_params(const hud_in_t *in, const hdz_settings_t *set, hud_shown_t *shown, g3h_params_t *out);
+void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *shown, g3h_params_t *out);
 
 typedef struct { char path[256]; tg_popup_hdr *map; size_t len; } hud_out_t;
 int  hud_publish(hud_out_t *o, const g3h_cache_t *c);
 
 typedef void (*hud_sample_fn)(hud_in_t *in);
-typedef void (*hud_settings_fn)(const hdz_settings_t *set);
+typedef void (*hud_settings_fn)(const ofdm_settings_t *set);
 
 void hud_start(hud_sample_fn sample, const char *config, hud_settings_fn on_settings);
 void hud_stop(void);
 
-#endif /* HDZ_OVERLAY_HUD_H */
+#endif /* OFDM_OVERLAY_HUD_H */

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Unpack Sparrow2 IQ44 / IQ44_20M stream bytes to int16 I/Q pairs. */
-#include "hdz_iq.h"
+#include "ofdm_iq.h"
 #include "iq_pack.h"
 
-void hdz_unpack_iq44(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
+void ofdm_unpack_iq44(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
     /* Reconstruct cell center (2*q + 1) scaled into int16 headroom. Using fixed scale << 10
      * keeps signal amplitude normalized across shift changes (like AGC) while preserving sign. */
     (void)shift;
@@ -16,7 +16,7 @@ void hdz_unpack_iq44(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) 
     }
 }
 
-void hdz_unpack_iq88(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
+void ofdm_unpack_iq88(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
     /* Reconstruct cell center (2*v + 1) * 64 into int16 headroom (max 255*64 = 16320). */
     (void)shift;
     for (size_t i = 0; i < n; i++) {
@@ -27,7 +27,7 @@ void hdz_unpack_iq88(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) 
     }
 }
 
-void hdz_unpack_iq66(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
+void ofdm_unpack_iq66(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) {
     /* Reconstruct cell center (2*v + 1) * 256 into int16 headroom (max 63*256 = 16128). */
     (void)shift;
     size_t i = 0;
@@ -53,7 +53,7 @@ void hdz_unpack_iq66(const uint8_t *src, size_t n, uint8_t shift, int16_t *dst) 
     }
 }
 
-size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
+size_t ofdm_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
     size_t n_out = 0;
     for (size_t i = 0; i + 2 < n_in; i += 3) {
         uint32_t s0 = ((uint32_t)(uint16_t)iq_in[2 * i])     | ((uint32_t)(uint16_t)iq_in[2 * i + 1] << 16);
@@ -67,7 +67,7 @@ size_t hdz_pack_iq44_20m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, u
     return n_out;
 }
 
-size_t hdz_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
+size_t ofdm_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
     for (size_t i = 0; i < n_in; i++) {
         uint32_t s = ((uint32_t)(uint16_t)iq_in[2 * i]) | ((uint32_t)(uint16_t)iq_in[2 * i + 1] << 16);
         out[i] = (uint8_t)iqp_b44_sat(s, shift);
@@ -75,7 +75,7 @@ size_t hdz_pack_iq44_30m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, u
     return n_in;
 }
 
-size_t hdz_pack_iq66_27m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
+size_t ofdm_pack_iq66_27m_ref(const int16_t *iq_in, size_t n_in, uint8_t shift, uint8_t *out) {
     const size_t n_even = n_in & ~(size_t)1u;
     uint8_t *d = out;
     for (size_t i = 0; i < n_even; i += 2) {

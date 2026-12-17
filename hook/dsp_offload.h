@@ -15,8 +15,8 @@
  * PMEM 0x000002d0, the DSP runs entirely out of internal PMEM/DMEM and never reads
  * 0x73340000 or 0x73350000 again, so the RXDFE capture ring may reuse SHARERAM freely.
  */
-#ifndef TG_HDZERO_DSP_OFFLOAD_H
-#define TG_HDZERO_DSP_OFFLOAD_H
+#ifndef TG_OPEN_OFDM_DSP_OFFLOAD_H
+#define TG_OPEN_OFDM_DSP_OFFLOAD_H
 
 #ifndef IQP_NO_STDINT
 #include <stdint.h>
@@ -85,11 +85,11 @@
 #define DSP_OP_VSHL3_16         17u
 #define DSP_OP_DEINT_2ANT       18u
 #define DSP_OP_VADD16           19u
-#define DSP_OP_HDZ_GATHER       20u
-#define DSP_OP_HDZ_MRC_COMBINE  21u
-#define DSP_OP_HDZ_ROT_SLICE    22u
+#define DSP_OP_OFDM_GATHER       20u
+#define DSP_OP_OFDM_MRC_COMBINE  21u
+#define DSP_OP_OFDM_ROT_SLICE    22u
 #define DSP_OP_EXEC_BATCH       23u
-#define DSP_OP_HDZ_FFT1024_2ANT 24u
+#define DSP_OP_OFDM_FFT1024_2ANT 24u
 
 typedef struct {
     volatile uint32_t magic;    /* +0x00: DSP writes "S2RP" once ready in poll loop */
@@ -109,4 +109,4 @@ typedef struct {
     uint32_t a4;                /* mbox->a4 (or boot_cycles for STATUS) */
 } dsp_ctl_rsp_t;
 
-#endif /* TG_HDZERO_DSP_OFFLOAD_H */
+#endif /* TG_OPEN_OFDM_DSP_OFFLOAD_H */

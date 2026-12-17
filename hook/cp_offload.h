@@ -6,8 +6,8 @@
 //   Output buffer : 0x611f0000..0x611fdfff (56 KiB LK SRAM: CP WB via R12, AP NC via R4)
 //   CP private BSS: 0x611fe000..0x611fefff (4 KiB LK SRAM: CP WB via R12)
 //   Control block : 0x611ff000..0x611fffff (4 KiB LK SRAM: NC on both AP R4 and CP R13)
-#ifndef TG_HDZERO_CP_OFFLOAD_H
-#define TG_HDZERO_CP_OFFLOAD_H
+#ifndef TG_OPEN_OFDM_CP_OFFLOAD_H
+#define TG_OPEN_OFDM_CP_OFFLOAD_H
 
 #ifndef IQP_NO_STDINT
 #include <stdint.h>
@@ -33,11 +33,11 @@
 /* CP opcodes */
 #define CP_OP_NOP            0u
 #define CP_OP_RESET          1u            /* reset 27 MS/s resampler history/phase */
-#define CP_OP_HDZ27_IQ44     2u            /* 30.72 MS/s ring -> 27.00 MS/s IQ44 */
-#define CP_OP_HDZ27_IQ88     3u            /* 30.72 MS/s ring -> 27.00 MS/s IQ88 (2 bytes/sample) */
-#define CP_OP_HDZ27_IQ66     4u            /* 30.72 MS/s ring -> 27.00 MS/s IQ66 (3 bytes / 2 samples) */
-#define CP_OP_HDZ27_MRC4_IQ66 5u           /* 30.72 MS/s 4-ant SHARERAM -> tiled MRC4 -> 27.00 MS/s IQ66 */
-#define CP_OP_HDZ27_IQ66_S4  CP_OP_HDZ27_MRC4_IQ66
+#define CP_OP_OFDM27_IQ44     2u            /* 30.72 MS/s ring -> 27.00 MS/s IQ44 */
+#define CP_OP_OFDM27_IQ88     3u            /* 30.72 MS/s ring -> 27.00 MS/s IQ88 (2 bytes/sample) */
+#define CP_OP_OFDM27_IQ66     4u            /* 30.72 MS/s ring -> 27.00 MS/s IQ66 (3 bytes / 2 samples) */
+#define CP_OP_OFDM27_MRC4_IQ66 5u           /* 30.72 MS/s 4-ant SHARERAM -> tiled MRC4 -> 27.00 MS/s IQ66 */
+#define CP_OP_OFDM27_IQ66_S4  CP_OP_OFDM27_MRC4_IQ66
 
 typedef struct {
     /* CP-owned status (0x00..0x3f) */
@@ -65,4 +65,4 @@ typedef struct {
     volatile uint32_t mrc_w[6];            /* +0x70..0x87: packed {wr01,wr23,wi01,wi23,nwi01,nwi23} */
 } cp_ctrl_t;
 
-#endif /* TG_HDZERO_CP_OFFLOAD_H */
+#endif /* TG_OPEN_OFDM_CP_OFFLOAD_H */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * s2_hdz_demod.h — Bare-metal Sparrow2 Phase C 2-Antenna MRC HDZero OFDM Demodulator.
+ * s2_ofdm_demod.h — Bare-metal Sparrow2 Phase C 2-Antenna MRC OpenOFDM OFDM Demodulator.
  *
  * Designed to execute cleanly on BOTH:
  *   - Sparrow2 AP Cortex-M7 @ 416 MHz (FPv5-SP hard-float, zero libm, -ffreestanding)
@@ -8,23 +8,23 @@
  *   - Host C/C++ (x86/ARM64) for bit-exact offline & silicon-loopback regression tests.
  *
  * Pipeline per OFDM symbol (1024-pt FFT outputs Y0 [ANT2], Y1 [ANT3] in Q15 int16):
- *   1. `s2_hdz_demod_pre_mrc()`:
+ *   1. `s2_ofdm_demod_pre_mrc()`:
  *        - 24-bin continual-pilot phase & slope tracker -> (c, g, coherence, fine CFO/timing)
  *        - 11-bin DC-hole noise variance estimator per antenna -> MRC weights w0=1/N0, w1=1/N1
  *        - 28-bin scattered-pilot comb phase detector (0..3) + sliding window h2_sum[2][112]
- *   2. `s2_hdz_demod_build_mrc_weights()` (runs once every 16 symbols = 0.62 ms):
+ *   2. `s2_ofdm_demod_build_mrc_weights()` (runs once every 16 symbols = 0.62 ms):
  *        - Half-angle square-root unwrap + 8-tap comb interpolation for ANT2 & ANT3
  *        - Half-band 180-deg antenna sign alignment (`agree[0..1]`) via 24 continual pilots
  *        - Builds normalized Q15 complex weights W0[1024], W1[1024] (with BACK=8 slope absorbed)
  *          for CEVA-XC DSP: Z_MRC = conj(W0)*Y0/32768 + conj(W1)*Y1/32768 (`OP_CMUL_CONJ` + `OP_VADD16`)
- *   3. `s2_hdz_demod_post_mrc_slice()`:
+ *   3. `s2_ofdm_demod_post_mrc_slice()`:
  *        - Fast Q15 integer recurrence derotation exp(-j*(c + g*k)) on combined Z_MRC
  *        - Half-band continual-pilot sign vote + RMS power normalization
  *        - Extracts 3 normalized datalink QPSK symbols (MSP OSD) + slices 889 active carriers
- *          into 448 B packed 4-bit 16-QAM nibbles -> 480-byte `struct s2_hdz_sym_pkt` (12.27 MB/s).
+ *          into 448 B packed 4-bit 16-QAM nibbles -> 480-byte `struct s2_ofdm_sym_pkt` (12.27 MB/s).
  */
-#ifndef S2_HDZ_DEMOD_H
-#define S2_HDZ_DEMOD_H
+#ifndef S2_OFDM_DEMOD_H
+#define S2_OFDM_DEMOD_H
 
 #include <stdint.h>
 #include "s2_usb_proto.h"
@@ -51,12 +51,12 @@ extern "C" {
 #define S2_DEMOD_NOINLINE
 #endif
 
-/* HDZero OFDM air-interface continual pilot carrier indices (-444..+444) and signs */
-static const int16_t k_s2_hdz_pilots[24] = {
+/* OpenOFDM OFDM air-interface continual pilot carrier indices (-444..+444) and signs */
+static const int16_t k_s2_ofdm_pilots[24] = {
     -444, -400, -360, -312, -280, -240, -224, -200, -168, -136, -96, -56,
       56,  104,  128,  160,  184,  216,  264,  280,  312,  364, 404, 444,
 };
-static const int8_t k_s2_hdz_pilot_signs[24] = {
+static const int8_t k_s2_ofdm_pilot_signs[24] = {
     1, -1, 1, 1, 1, -1, -1, -1, -1, -1, 1, 1,
     1, -1, -1, -1, -1, 1, -1, -1, 1, 1, 1, -1,
 };
@@ -232,7 +232,7 @@ static inline int16_t s2_clamp_i16(int32_t v)
 
 /* ---- Demodulator state (~28 KiB total — fits comfortably in AP DTCM BSS) ---- */
 
-struct s2_hdz_demod {
+struct s2_ofdm_demod {
     int32_t  ants;                      /* 1 or 2 */
     int32_t  sh;                        /* integer FFT bin shift (typically -1) */
     int32_t  locked;
@@ -305,7 +305,7 @@ static inline int s2_demod_fft_bin(int j_band, int sh)
     return ((j_band - 444) + 1 + sh) & 1023;
 }
 
-static inline void s2_hdz_demod_init(struct s2_hdz_demod *d, int ants)
+static inline void s2_ofdm_demod_init(struct s2_ofdm_demod *d, int ants)
 {
     uint8_t *p = (uint8_t *)d;
     for (uint32_t i = 0u; i < sizeof(*d); i++) p[i] = 0u;
@@ -317,7 +317,7 @@ static inline void s2_hdz_demod_init(struct s2_hdz_demod *d, int ants)
     d->evm_avg  = -1.0f;
 
     for (int i = 0; i < 24; i++) {
-        d->pil_j[i] = (uint16_t)(k_s2_hdz_pilots[i] + 444);
+        d->pil_j[i] = (uint16_t)(k_s2_ofdm_pilots[i] + 444);
     }
     for (int n = 0; n < 112; n++) {
         d->comb_j[n] = (uint16_t)(n * 8);
@@ -326,7 +326,7 @@ static inline void s2_hdz_demod_init(struct s2_hdz_demod *d, int ants)
         int k = j - 444;
         int is_pil = 0;
         for (int i = 0; i < 24; i++) {
-            if (k_s2_hdz_pilots[i] == k) { is_pil = 1; break; }
+            if (k_s2_ofdm_pilots[i] == k) { is_pil = 1; break; }
         }
         int is_comb = (((k % 8) + 8) % 8 == 4);
         int ak = (k < 0) ? -k : k;
@@ -337,7 +337,7 @@ static inline void s2_hdz_demod_init(struct s2_hdz_demod *d, int ants)
 }
 
 /* Fast re-lock reset after a CP boundary jump / RF dropout (keeps carrier shift `sh` & layout masks) */
-static inline void s2_hdz_demod_relock(struct s2_hdz_demod *d)
+static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
 {
     d->have_ref       = 0;
     d->bad_streak     = 0u;
@@ -359,7 +359,7 @@ static inline void s2_hdz_demod_relock(struct s2_hdz_demod *d)
 }
 
 /* Auto-detect integer FFT bin shift sh in [-6..+6] from occupied-vs-DC-hole spectrum */
-static inline int s2_hdz_demod_detect_shift(struct s2_hdz_demod *d, const int16_t *fft_syms, uint32_t n_syms)
+static inline int s2_ofdm_demod_detect_shift(struct s2_ofdm_demod *d, const int16_t *fft_syms, uint32_t n_syms)
 {
     static float pwr[1024];
     for (int k = 0; k < 1024; k++) pwr[k] = 0.0f;
@@ -399,7 +399,7 @@ static inline int s2_hdz_demod_detect_shift(struct s2_hdz_demod *d, const int16_
 }
 
 /* Step A of channel gain: half-angle roots on [n0..n1) + optional unwrap (~18 us per half!) */
-static S2_DEMOD_NOINLINE void s2_hdz_channel_gain_roots_range(const float *h2r, const float *h2i,
+static S2_DEMOD_NOINLINE void s2_ofdm_channel_gain_roots_range(const float *h2r, const float *h2i,
                                                               const uint16_t *cnt,
                                                               float *amp, float *ur, float *ui,
                                                               int n0, int n1, int do_unwrap)
@@ -430,7 +430,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_channel_gain_roots_range(const float *h2r, 
 }
 
 /* Step B of channel gain: 8th-root comb interpolation on [n0..n1) (~22 us per half!) */
-static S2_DEMOD_NOINLINE void s2_hdz_channel_gain_interp_range(const float *amp, const float *ur, const float *ui,
+static S2_DEMOD_NOINLINE void s2_ofdm_channel_gain_interp_range(const float *amp, const float *ur, const float *ui,
                                                                float *g_re, float *g_im, float *a2,
                                                                int n0, int n1)
 {
@@ -466,19 +466,19 @@ static S2_DEMOD_NOINLINE void s2_hdz_channel_gain_interp_range(const float *amp,
 }
 
 /* Compute interpolated channel gain g = exp(-j*phi)/amp and |H|^2 for one antenna */
-static inline void s2_hdz_channel_gain_ant(const float *h2r, const float *h2i, const uint16_t *cnt,
+static inline void s2_ofdm_channel_gain_ant(const float *h2r, const float *h2i, const uint16_t *cnt,
                                            float *amp, float *ur, float *ui,
                                            float *g_re, float *g_im, float *a2)
 {
-    s2_hdz_channel_gain_roots_range(h2r, h2i, cnt, amp, ur, ui, 0, 112, 1);
-    s2_hdz_channel_gain_interp_range(amp, ur, ui, g_re, g_im, a2, 0, 112);
+    s2_ofdm_channel_gain_roots_range(h2r, h2i, cnt, amp, ur, ui, 0, 112, 1);
+    s2_ofdm_channel_gain_interp_range(amp, ur, ui, g_re, g_im, a2, 0, 112);
 }
 
 /*
  * Step 1 (per symbol, BEFORE CEVA-XC MRC): reads ONLY 24 continual pilots + 11 DC hole bins +
  * 28 scattered comb pilots per antenna from raw FFT outputs `y0` (ANT2) and `y1` (ANT3).
  */
-static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
                                                    const int16_t *y0, const int16_t *y1,
                                                    float *out_c, float *out_g, int *out_good,
                                                    uint8_t *out_ph, float *out_bpwr,
@@ -495,7 +495,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
     float mg[24], phi[24];
     if (!d->have_ref) {
         for (int i = 0; i < 24; i++) {
-            int k = k_s2_hdz_pilots[i];
+            int k = k_s2_ofdm_pilots[i];
             int f = (k + 1 + sh) & 1023;
             float sn, cs;
             s2_sincosf(wph * (float)(k + 1), &sn, &cs);
@@ -512,7 +512,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
     }
 
     for (int i = 0; i < 24; i++) {
-        int k = k_s2_hdz_pilots[i];
+        int k = k_s2_ofdm_pilots[i];
         int f = (k + 1 + sh) & 1023;
         float r0 = (float)y0[2 * f] * kS, i0 = (float)y0[2 * f + 1] * kS;
         float pr = d->pref_re[0][i], pi = d->pref_im[0][i];
@@ -537,7 +537,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
     float sre = 0.0f, sim = 0.0f, mag = 0.0f;
     for (int i = 0; i < 24; i++) {
         float sn, cs;
-        phi[i] = s2_wrapf(phi[i] - g0 * (float)k_s2_hdz_pilots[i]);
+        phi[i] = s2_wrapf(phi[i] - g0 * (float)k_s2_ofdm_pilots[i]);
         s2_sincosf(phi[i], &sn, &cs);
         sre += mg[i] * cs;
         sim += mg[i] * sn;
@@ -548,7 +548,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
 
     float sk = 0.0f, sa = 0.0f, skk = 0.0f, ska = 0.0f;
     for (int i = 0; i < 24; i++) {
-        float kf = (float)k_s2_hdz_pilots[i];
+        float kf = (float)k_s2_ofdm_pilots[i];
         float an = s2_wrapf(phi[i] - c0);
         sk  += kf;
         sa  += an;
@@ -603,7 +603,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
 #pragma clang loop unroll(disable)
 #endif
         for (int i = 0; i < 24; i++) {
-            int k = k_s2_hdz_pilots[i];
+            int k = k_s2_ofdm_pilots[i];
             int f = (k + 1 + sh) & 1023;
             float sn, cs;
             s2_sincosf(wph * (float)(k + 1) - c - g * (float)k, &sn, &cs);
@@ -737,7 +737,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc(struct s2_hdz_demod *d,
 }
 
 /* Zero all 1024 bins of W0/W1 once at startup/relock so step 7 never re-zeros guard bins */
-static inline void s2_hdz_demod_zero_weights(const struct s2_hdz_demod *d,
+static inline void s2_ofdm_demod_zero_weights(const struct s2_ofdm_demod *d,
                                              int16_t *w0_q15, int16_t *w1_q15)
 {
     const int two = (d->ants == 2 && w1_q15 != 0);
@@ -754,7 +754,7 @@ static inline void s2_hdz_demod_zero_weights(const struct s2_hdz_demod *d,
  * Runs 1 step per 4-symbol bank completely hidden behind the 118.7 us DSP bank — ZERO spike!
  * On a timing slip (`g_jumped`), only steps 13..20 need to run (~150 us total)!
  */
-static S2_DEMOD_NOINLINE void s2_hdz_demod_build_mrc_step(struct s2_hdz_demod *d,
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod *d,
                                                           int step, float g_cur,
                                                           int16_t *w0_q15, int16_t *w1_q15)
 {
@@ -784,29 +784,29 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_build_mrc_step(struct s2_hdz_demod *d
             }
         }
     } else if (step == 1) {
-        s2_hdz_channel_gain_roots_range(d->h2_re[0], d->h2_im[0], d->h2_cnt,
+        s2_ofdm_channel_gain_roots_range(d->h2_re[0], d->h2_im[0], d->h2_cnt,
                                         d->amp[0], d->ur[0], d->ui[0], 0, 56, 0);
     } else if (step == 2) {
-        s2_hdz_channel_gain_roots_range(d->h2_re[0], d->h2_im[0], d->h2_cnt,
+        s2_ofdm_channel_gain_roots_range(d->h2_re[0], d->h2_im[0], d->h2_cnt,
                                         d->amp[0], d->ur[0], d->ui[0], 56, 112, 1);
     } else if (step >= 3 && step <= 6) {
         int q = step - 3;
-        s2_hdz_channel_gain_interp_range(d->amp[0], d->ur[0], d->ui[0],
+        s2_ofdm_channel_gain_interp_range(d->amp[0], d->ur[0], d->ui[0],
                                          d->g_re[0], d->g_im[0], d->a2[0], q * 28, (q + 1) * 28);
     } else if (step == 7) {
         if (two) {
-            s2_hdz_channel_gain_roots_range(d->h2_re[1], d->h2_im[1], d->h2_cnt,
+            s2_ofdm_channel_gain_roots_range(d->h2_re[1], d->h2_im[1], d->h2_cnt,
                                             d->amp[1], d->ur[1], d->ui[1], 0, 56, 0);
         }
     } else if (step == 8) {
         if (two) {
-            s2_hdz_channel_gain_roots_range(d->h2_re[1], d->h2_im[1], d->h2_cnt,
+            s2_ofdm_channel_gain_roots_range(d->h2_re[1], d->h2_im[1], d->h2_cnt,
                                             d->amp[1], d->ur[1], d->ui[1], 56, 112, 1);
         }
     } else if (step >= 9 && step <= 12) {
         int q = step - 9;
         if (two) {
-            s2_hdz_channel_gain_interp_range(d->amp[1], d->ur[1], d->ui[1],
+            s2_ofdm_channel_gain_interp_range(d->amp[1], d->ur[1], d->ui[1],
                                              d->g_re[1], d->g_im[1], d->a2[1], q * 28, (q + 1) * 28);
         }
         if (step == 12) {
@@ -978,17 +978,17 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_build_mrc_step(struct s2_hdz_demod *d
 
 /*
  * Monolithic wrapper (used on cold-start bootstrap & host offline unit tests):
- * runs all 21 steps of `s2_hdz_demod_build_mrc_step` back-to-back.
+ * runs all 21 steps of `s2_ofdm_demod_build_mrc_step` back-to-back.
  */
-static inline void s2_hdz_demod_build_mrc_weights(struct s2_hdz_demod *d,
+static inline void s2_ofdm_demod_build_mrc_weights(struct s2_ofdm_demod *d,
                                                   float g_cur,
                                                   int16_t *w0_q15, int16_t *w1_q15)
 {
     if (!d->weights_valid) {
-        s2_hdz_demod_zero_weights(d, w0_q15, w1_q15);
+        s2_ofdm_demod_zero_weights(d, w0_q15, w1_q15);
     }
     for (int st = 0; st < 21; st++) {
-        s2_hdz_demod_build_mrc_step(d, st, g_cur, w0_q15, w1_q15);
+        s2_ofdm_demod_build_mrc_step(d, st, g_cur, w0_q15, w1_q15);
     }
     if (d->pow_avg > 1.0f && d->last_w_ratio > 0.0f) {
         d->pow_avg *= d->last_w_ratio * d->last_w_ratio;
@@ -1015,7 +1015,7 @@ static inline int32_t s2_smuad(uint32_t a, uint32_t b)
 #endif
 }
 
-static S2_DEMOD_NOINLINE void s2_hdz_slice_run(const uint32_t *z32, uint32_t f_start,
+static S2_DEMOD_NOINLINE void s2_ofdm_slice_run(const uint32_t *z32, uint32_t f_start,
                                                int32_t cr, int32_t ci, int32_t thr,
                                                uint8_t *nib_out, uint32_t n_pairs)
 {
@@ -1063,12 +1063,12 @@ static S2_DEMOD_NOINLINE void s2_hdz_slice_run(const uint32_t *z32, uint32_t f_s
  * Pure-integer SINGLE-PASS scalar derotation exp(-j*c) + zero-spill 16-QAM slicer + 64-carrier
  * power/inner/EVM estimator!
  */
-static S2_DEMOD_NOINLINE void s2_hdz_demod_post_mrc_slice(struct s2_hdz_demod *d,
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_post_mrc_slice(struct s2_ofdm_demod *d,
                                                           const int16_t *z_mrc,
                                                           float c, float g, int good,
                                                           uint8_t ph, float bpwr,
                                                           uint32_t sym_idx,
-                                                          struct s2_hdz_sym_pkt *pkt)
+                                                          struct s2_ofdm_sym_pkt *pkt)
 {
     (void)g;
     const int sh = d->sh;
@@ -1084,12 +1084,12 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_post_mrc_slice(struct s2_hdz_demod *d
     for (int half = 0; half < 2; half++) {
         int vote = 0;
         for (int i = half * 12; i < half * 12 + 12; i++) {
-            int f = (k_s2_hdz_pilots[i] + 1 + sh) & 1023;
+            int f = (k_s2_ofdm_pilots[i] + 1 + sh) & 1023;
             uint32_t w = z32[f];
             int32_t zr = (int16_t)(w & 0xffffu);
             int32_t zi = (int16_t)(w >> 16);
             int32_t re = zr * cs_q0 - zi * sn_q0;
-            vote += (int)k_s2_hdz_pilot_signs[i] * ((re > 0) ? 1 : -1);
+            vote += (int)k_s2_ofdm_pilot_signs[i] * ((re > 0) ? 1 : -1);
         }
         sgn_h[half] = (vote < 0) ? -1 : 1;
     }
@@ -1134,8 +1134,8 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_post_mrc_slice(struct s2_hdz_demod *d
     /* 3. Zero-spill 16-QAM hard slicer on lower half (222 pairs) + upper half (222 pairs) */
     uint32_t f_lo = (uint32_t)((1 + sh - 444) & 1023);
     uint32_t f_hi = (uint32_t)((1 + sh) & 1023);
-    s2_hdz_slice_run(z32, f_lo, cs_lo, sn_lo, thr, pkt->nib,       222u);
-    s2_hdz_slice_run(z32, f_hi, cs_hi, sn_hi, thr, pkt->nib + 222, 222u);
+    s2_ofdm_slice_run(z32, f_lo, cs_lo, sn_lo, thr, pkt->nib,       222u);
+    s2_ofdm_slice_run(z32, f_hi, cs_hi, sn_hi, thr, pkt->nib + 222, 222u);
 
     /* Final carrier j = 888 (K = +444) */
     {
@@ -1190,11 +1190,11 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_post_mrc_slice(struct s2_hdz_demod *d
     uint32_t in_q15 = (data_cnt > 0u) ? ((inner_cnt * 32768u) / data_cnt) : 0u;
     uint32_t ev_q15 = (mean_err > 1.99f) ? 65535u : (uint32_t)(mean_err * 32768.0f);
 
-    pkt->magic     = S2_HDZ_SYM_PKT_MAGIC;
+    pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
     pkt->ph        = ph;
-    pkt->flags     = (uint8_t)((good ? S2_HDZ_SYM_FLAG_GOOD : 0u) |
-                               ((d->ants == 2) ? S2_HDZ_SYM_FLAG_2ANT_MRC : 0u) |
-                               (d->need_lock_flag ? S2_HDZ_SYM_FLAG_LOCK_RESET : 0u));
+    pkt->flags     = (uint8_t)((good ? S2_OFDM_SYM_FLAG_GOOD : 0u) |
+                               ((d->ants == 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
+                               (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
     d->need_lock_flag = 0u;
     pkt->sym_idx   = sym_idx;
     pkt->inner_q15 = (uint16_t)((in_q15 > 65535u) ? 65535u : in_q15);
@@ -1204,7 +1204,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_post_mrc_slice(struct s2_hdz_demod *d
 }
 
 /* Host/offline helper: bit-exact Q15 CEVA-XC OP_CMUL_CONJ + OP_VADD16 MRC emulation for unit tests */
-static inline void s2_hdz_mrc_q15_emu(const int16_t *w0, const int16_t *y0,
+static inline void s2_ofdm_mrc_q15_emu(const int16_t *w0, const int16_t *y0,
                                       const int16_t *w1, const int16_t *y1,
                                       int16_t *z_out, int two_ant)
 {
@@ -1230,16 +1230,16 @@ static inline void s2_hdz_mrc_q15_emu(const int16_t *w0, const int16_t *y0,
  *
  * Cuts AP SHARERAM reads from ~240 cold L1 cache lines/sym down to ~23 lines/sym
  * and offloads 889-carrier 16-QAM derotation/slicing/nibble-packing to CEVA-XC
- * `sub_hdz_rot_slice` (~8.4 us/sym vs ~191 us/sym on AP!).
+ * `sub_ofdm_rot_slice` (~8.4 us/sym vs ~191 us/sym on AP!).
  * ============================================================================ */
 
-#define S2_HDZ_GATHER_PRE_FULL_N 148u /* 24 pilots + 11 DC + 112 comb + 1 pad = 592 B */
-#define S2_HDZ_GATHER_PRE_FAST_N  64u /* 24 pilots + 11 DC +  28 comb + 1 pad = 256 B */
-#define S2_HDZ_POST_DATA_N        40u /* 40 evenly-spaced valid data bins (20 lo + 20 hi) */
-#define S2_HDZ_GATHER_POST_N      68u /* 24 pilots +  3 DL +  40 data + 1 pad = 272 B */
+#define S2_OFDM_GATHER_PRE_FULL_N 148u /* 24 pilots + 11 DC + 112 comb + 1 pad = 592 B */
+#define S2_OFDM_GATHER_PRE_FAST_N  64u /* 24 pilots + 11 DC +  28 comb + 1 pad = 256 B */
+#define S2_OFDM_POST_DATA_N        40u /* 40 evenly-spaced valid data bins (20 lo + 20 hi) */
+#define S2_OFDM_GATHER_POST_N      68u /* 24 pilots +  3 DL +  40 data + 1 pad = 272 B */
 
-/* Matches the exact 32-byte DMEM control block read by CEVA-XC `sub_hdz_rot_slice` */
-struct s2_hdz_rot_slice_params {
+/* Matches the exact 32-byte DMEM control block read by CEVA-XC `sub_ofdm_rot_slice` */
+struct s2_ofdm_rot_slice_params {
     uint32_t z_mrc_dmem;
     uint32_t nib_out_dmem;
     uint32_t scratch_dmem;
@@ -1251,17 +1251,17 @@ struct s2_hdz_rot_slice_params {
 };
 
 /* Precompute DMEM byte-offset gather tables (`f * 4`) for `sh = d->sh` */
-static inline void s2_hdz_demod_build_gather_tables(const struct s2_hdz_demod *d,
-                                                    uint32_t tbl_full[S2_HDZ_GATHER_PRE_FULL_N],
-                                                    uint32_t tbl_fast[4][S2_HDZ_GATHER_PRE_FAST_N],
-                                                    uint32_t tbl_post[S2_HDZ_GATHER_POST_N],
-                                                    uint8_t  post_half[S2_HDZ_POST_DATA_N])
+static inline void s2_ofdm_demod_build_gather_tables(const struct s2_ofdm_demod *d,
+                                                    uint32_t tbl_full[S2_OFDM_GATHER_PRE_FULL_N],
+                                                    uint32_t tbl_fast[4][S2_OFDM_GATHER_PRE_FAST_N],
+                                                    uint32_t tbl_post[S2_OFDM_GATHER_POST_N],
+                                                    uint8_t  post_half[S2_OFDM_POST_DATA_N])
 {
     const int sh = d->sh;
 
     /* Shared prefix [0..23] = 24 continual pilots, [24..34] = 11 DC-hole bins */
     for (int i = 0; i < 24; i++) {
-        uint32_t off = (uint32_t)((k_s2_hdz_pilots[i] + 1 + sh) & 1023) * 4u;
+        uint32_t off = (uint32_t)((k_s2_ofdm_pilots[i] + 1 + sh) & 1023) * 4u;
         tbl_full[i] = off;
         tbl_post[i] = off;
         for (int p = 0; p < 4; p++) tbl_fast[p][i] = off;
@@ -1300,9 +1300,9 @@ static inline void s2_hdz_demod_build_gather_tables(const struct s2_hdz_demod *d
 
     /* Post-MRC table [27..66] = 40 evenly-spaced valid data bins (20 lower half, 20 upper half).
      * Store `(half << 7) | pair_idx` in `post_half[cnt]` so `prep_slice_dg` matches CEVA-XC
-     * `sub_hdz_rot_slice`'s 15-pair piecewise linear-slope rotation table bit-for-bit! */
+     * `sub_ofdm_rot_slice`'s 15-pair piecewise linear-slope rotation table bit-for-bit! */
     int cnt = 0;
-    const int half_n = (int)(S2_HDZ_POST_DATA_N / 2u);
+    const int half_n = (int)(S2_OFDM_POST_DATA_N / 2u);
     for (int j = 2; j < 444 && cnt < half_n; j += 20) {
         int jj = j;
         while (jj < 444 && !d->data_mask[jj]) jj++;
@@ -1315,7 +1315,7 @@ static inline void s2_hdz_demod_build_gather_tables(const struct s2_hdz_demod *d
             cnt++;
         }
     }
-    for (int j = 458; j < S2_DEMOD_NB && cnt < (int)S2_HDZ_POST_DATA_N; j += 20) {
+    for (int j = 458; j < S2_DEMOD_NB && cnt < (int)S2_OFDM_POST_DATA_N; j += 20) {
         int jj = j;
         while (jj < S2_DEMOD_NB && !d->data_mask[jj]) jj++;
         if (jj < S2_DEMOD_NB) {
@@ -1327,16 +1327,16 @@ static inline void s2_hdz_demod_build_gather_tables(const struct s2_hdz_demod *d
             cnt++;
         }
     }
-    while (cnt < (int)S2_HDZ_POST_DATA_N) {
+    while (cnt < (int)S2_OFDM_POST_DATA_N) {
         tbl_post[27 + cnt] = tbl_post[27];
         post_half[cnt]     = post_half[0];
         cnt++;
     }
-    tbl_post[27 + S2_HDZ_POST_DATA_N] = 0u;
+    tbl_post[27 + S2_OFDM_POST_DATA_N] = 0u;
 }
 
 /* Predict next symbol's active comb phase `ph` (0..3) and whether full 148-bin gather is needed */
-static inline void s2_hdz_demod_predict_gather(const struct s2_hdz_demod *d, uint32_t sym_offset,
+static inline void s2_ofdm_demod_predict_gather(const struct s2_ofdm_demod *d, uint32_t sym_offset,
                                                int *out_use_full, uint8_t *out_ph)
 {
     uint32_t s = d->sym_in + sym_offset;
@@ -1349,10 +1349,10 @@ static inline void s2_hdz_demod_predict_gather(const struct s2_hdz_demod *d, uin
 }
 
 /*
- * Fast Step 1 (per symbol, BEFORE CEVA-XC MRC): identical math to `s2_hdz_demod_pre_mrc`,
+ * Fast Step 1 (per symbol, BEFORE CEVA-XC MRC): identical math to `s2_ofdm_demod_pre_mrc`,
  * reading ONLY contiguous CEVA-XC gathered buffers `g0` (64 or 148 bins) and `g1`.
  */
-static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc_gathered(struct s2_hdz_demod *d,
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demod *d,
                                                             const int16_t *g0, const int16_t *g1,
                                                             int gathered_full, uint8_t gathered_ph,
                                                             float *out_c, float *out_g, int *out_good,
@@ -1421,7 +1421,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc_gathered(struct s2_hdz_demod 
     float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
     int need_wrap = (s2_fabsf(g0_s) > 0.0065f) ? 1 : 0;
     for (int i = 0; i < 24; i++) {
-        float ang = g0_s * (float)k_s2_hdz_pilots[i];
+        float ang = g0_s * (float)k_s2_ofdm_pilots[i];
         if (need_wrap) ang = s2_wrapf(ang);
         float sn, cs;
         s2_sincosf_coarse(ang, &sn, &cs);
@@ -1450,7 +1450,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc_gathered(struct s2_hdz_demod 
             float den = wr * wr + 0.28f * wi * wi + 1e-30f;
             float an  = (wr >= 0.0f) ? ((wi * wr) / den) : s2_copysignf(1.5707963f, wi);
             sa  += an;
-            ska += (float)k_s2_hdz_pilots[i] * an;
+            ska += (float)k_s2_ofdm_pilots[i] * an;
         }
         c = c0 + sa * (1.0f / 24.0f);
         g = g0_s + ska * (1.0f / 1744064.0f);
@@ -1496,7 +1496,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc_gathered(struct s2_hdz_demod 
 #pragma clang loop unroll(disable)
 #endif
         for (int i = 0; i < 24; i++) {
-            int k = k_s2_hdz_pilots[i];
+            int k = k_s2_ofdm_pilots[i];
             float sn, cs;
             s2_sincosf_fast(wph * (float)(k + 1) - c - g * (float)k, &sn, &cs);
             float r0 = (float)g0[2 * i] * kS, i0 = (float)g0[2 * i + 1] * kS;
@@ -1634,25 +1634,25 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_pre_mrc_gathered(struct s2_hdz_demod 
 }
 
 /*
- * Fast Step 3A (per symbol, AFTER CEVA-XC `sub_hdz_mrc_combine` + 60-bin post-MRC gather):
+ * Fast Step 3A (per symbol, AFTER CEVA-XC `sub_ofdm_mrc_combine` + 60-bin post-MRC gather):
  * Reads ONLY 60 contiguous gathered Z_MRC bins (`240 B = 7.5 cache lines`!):
  *   - Votes half-band sign `sgn_h[0..1]` on [0..23]
  *   - Packs `pkt->dl_iq[6]` from [24..26]
  *   - Updates smoothed RMS power, `inner_q15`, `evm_q15`, and 32-byte header from [27..58]
- *   - Fills `dsp_p` (`rot_hi_u32`, `rot_lo_u32`, `thr_i32`, `base_f`) for CEVA-XC `sub_hdz_rot_slice`!
+ *   - Fills `dsp_p` (`rot_hi_u32`, `rot_lo_u32`, `thr_i32`, `base_f`) for CEVA-XC `sub_ofdm_rot_slice`!
  */
-static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *d,
                                                          const int16_t *z_post,
-                                                         const uint8_t  post_half[S2_HDZ_POST_DATA_N],
+                                                         const uint8_t  post_half[S2_OFDM_POST_DATA_N],
                                                          float c, float dg, int good,
                                                          uint8_t ph, float bpwr,
                                                          uint32_t sym_idx,
-                                                         struct s2_hdz_sym_pkt *pkt,
-                                                         struct s2_hdz_rot_slice_params *dsp_p)
+                                                         struct s2_ofdm_sym_pkt *pkt,
+                                                         struct s2_ofdm_rot_slice_params *dsp_p)
 {
     const int sh = d->sh;
 
-    /* Build exact 15-pair Q15 piecewise linear-slope rotation tables matching CEVA-XC `sub_hdz_rot_slice`:
+    /* Build exact 15-pair Q15 piecewise linear-slope rotation tables matching CEVA-XC `sub_ofdm_rot_slice`:
      *   Pass 1A (upper half, f=0..479):   k_hi0 = 15.5 - (1 + sh), stepping +32 bins/pair
      *   Pass 1B (lower half, f=544..1023): k_lo0 = 559.5 - 1024 - (1 + sh), stepping +32 bins/pair
      * Only 3 trig calls total! Removes ALL residual timing slope dg = g - g_used at 0 extra DSP cycles! */
@@ -1687,7 +1687,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
     for (int half = 0; half < 2; half++) {
         int vote = 0;
         for (int i = half * 12; i < half * 12 + 12; i++) {
-            uint32_t f = (uint32_t)((k_s2_hdz_pilots[i] + 1 + sh) & 1023);
+            uint32_t f = (uint32_t)((k_s2_ofdm_pilots[i] + 1 + sh) & 1023);
             int32_t cr, ci;
             if (half == 0) {
                 uint32_t p = (f >= 544u) ? ((f - 544u) >> 5) : 0u;
@@ -1701,7 +1701,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
             int32_t zr = z_post[2 * i];
             int32_t zi = z_post[2 * i + 1];
             int32_t re = zr * cr - zi * ci;
-            vote += (int)k_s2_hdz_pilot_signs[i] * ((re > 0) ? 1 : -1);
+            vote += (int)k_s2_ofdm_pilot_signs[i] * ((re > 0) ? 1 : -1);
         }
         sgn_h[half] = (vote < 0) ? -1 : 1;
     }
@@ -1709,12 +1709,12 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
     /* Bootstrap smoothed RMS on sym 0..1 from the sampled data bins (Q8 units, matches pow_avg) */
     if (d->pow_avg <= 1.0f || sym_idx <= 1u) {
         float p0 = 0.0f;
-        for (int i = 0; i < (int)S2_HDZ_POST_DATA_N; i++) {
+        for (int i = 0; i < (int)S2_OFDM_POST_DATA_N; i++) {
             float zr = (float)z_post[2 * (27 + i)]     * 256.0f;
             float zi = (float)z_post[2 * (27 + i) + 1] * 256.0f;
             p0 += zr * zr + zi * zi;
         }
-        p0 *= (1.0f / (float)S2_HDZ_POST_DATA_N);
+        p0 *= (1.0f / (float)S2_OFDM_POST_DATA_N);
         d->pow_avg = (p0 > 1.0f) ? p0 : 1.0f;
     }
 
@@ -1728,7 +1728,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
     int32_t cs_lo = cs_lo_q * sgn_h[0], sn_lo = sn_lo_q * sgn_h[0];
     int32_t cs_hi = cs_hi_q * sgn_h[1], sn_hi = sn_hi_q * sgn_h[1];
 
-    /* Populate CEVA-XC `sub_hdz_rot_slice` control parameters!
+    /* Populate CEVA-XC `sub_ofdm_rot_slice` control parameters!
      * Remember `vmpyxp_conj(z, rot)` computes `z * conj(rot) >> 15`:
      *   rot_hi/lo = {lo=+cs, hi=-sn}, and drot_32 = {lo=+cos(32*dg), hi=-sin(32*dg)} = {dcs_q, dsn_q}! */
     dsp_p->rot_hi_u32  = ((uint32_t)(uint16_t)s2_clamp_i16(-sn_hi) << 16) |
@@ -1759,7 +1759,7 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
     uint32_t pw_u32  = 0u;
     uint32_t err_u32 = 0u;
     uint32_t inner_cnt = 0u;
-    for (int i = 0; i < (int)S2_HDZ_POST_DATA_N; i++) {
+    for (int i = 0; i < (int)S2_OFDM_POST_DATA_N; i++) {
         uint8_t tag = post_half[i];
         int is_hi = (tag & 0x80u) ? 1 : 0;
         uint32_t p = tag & 0x0fu;
@@ -1781,21 +1781,21 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
     }
 
     /* Convert Q0 power to Q8^2 units (x 65536) to stay unit-identical with d->pow_avg */
-    float pw_q8 = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_HDZ_POST_DATA_N);
+    float pw_q8 = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
     d->pow_avg += (pw_q8 - d->pow_avg) * (1.0f / 64.0f);
 
-    float mean_err = ((float)err_u32 * 65536.0f) / ((float)S2_HDZ_POST_DATA_N * d->pow_avg);
+    float mean_err = ((float)err_u32 * 65536.0f) / ((float)S2_OFDM_POST_DATA_N * d->pow_avg);
     if (d->evm_avg < 0.0f) d->evm_avg = mean_err;
     else d->evm_avg += (mean_err - d->evm_avg) * (1.0f / 256.0f);
 
-    uint32_t in_q15 = (inner_cnt * 32768u) / S2_HDZ_POST_DATA_N;
+    uint32_t in_q15 = (inner_cnt * 32768u) / S2_OFDM_POST_DATA_N;
     uint32_t ev_q15 = (mean_err > 1.99f) ? 65535u : (uint32_t)(mean_err * 32768.0f);
 
-    pkt->magic     = S2_HDZ_SYM_PKT_MAGIC;
+    pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
     pkt->ph        = ph;
-    pkt->flags     = (uint8_t)((good ? S2_HDZ_SYM_FLAG_GOOD : 0u) |
-                               ((d->ants == 2) ? S2_HDZ_SYM_FLAG_2ANT_MRC : 0u) |
-                               (d->need_lock_flag ? S2_HDZ_SYM_FLAG_LOCK_RESET : 0u));
+    pkt->flags     = (uint8_t)((good ? S2_OFDM_SYM_FLAG_GOOD : 0u) |
+                               ((d->ants == 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
+                               (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
     d->need_lock_flag = 0u;
     pkt->sym_idx   = sym_idx;
     pkt->inner_q15 = (uint16_t)((in_q15 > 65535u) ? 65535u : in_q15);
@@ -1804,20 +1804,20 @@ static S2_DEMOD_NOINLINE void s2_hdz_demod_prep_slice_dg(struct s2_hdz_demod *d,
     pkt->reserved  = 0u;
 }
 
-static inline void s2_hdz_demod_prep_slice(struct s2_hdz_demod *d,
+static inline void s2_ofdm_demod_prep_slice(struct s2_ofdm_demod *d,
                                            const int16_t *z_post,
-                                           const uint8_t  post_half[S2_HDZ_POST_DATA_N],
+                                           const uint8_t  post_half[S2_OFDM_POST_DATA_N],
                                            float c, int good,
                                            uint8_t ph, float bpwr,
                                            uint32_t sym_idx,
-                                           struct s2_hdz_sym_pkt *pkt,
-                                           struct s2_hdz_rot_slice_params *dsp_p)
+                                           struct s2_ofdm_sym_pkt *pkt,
+                                           struct s2_ofdm_rot_slice_params *dsp_p)
 {
-    s2_hdz_demod_prep_slice_dg(d, z_post, post_half, c, 0.0f, good, ph, bpwr, sym_idx, pkt, dsp_p);
+    s2_ofdm_demod_prep_slice_dg(d, z_post, post_half, c, 0.0f, good, ph, bpwr, sym_idx, pkt, dsp_p);
 }
 
-/* Host/offline bit-exact emulators matching CEVA-XC `sub_hdz_gather` + `sub_hdz_rot_slice` */
-static inline void s2_hdz_gather_emu(const int16_t *src_fft, int16_t *dst,
+/* Host/offline bit-exact emulators matching CEVA-XC `sub_ofdm_gather` + `sub_ofdm_rot_slice` */
+static inline void s2_ofdm_gather_emu(const int16_t *src_fft, int16_t *dst,
                                      const uint32_t *idx_bytes, uint32_t count)
 {
     const uint32_t *s32 = (const uint32_t *)src_fft;
@@ -1827,8 +1827,8 @@ static inline void s2_hdz_gather_emu(const int16_t *src_fft, int16_t *dst,
     }
 }
 
-static inline void s2_hdz_rot_slice_emu(const int16_t *z_mrc,
-                                        const struct s2_hdz_rot_slice_params *p,
+static inline void s2_ofdm_rot_slice_emu(const int16_t *z_mrc,
+                                        const struct s2_ofdm_rot_slice_params *p,
                                         uint8_t nib_out[448])
 {
     int32_t r_hi_r = (int16_t)(p->rot_hi_u32 & 0xffffu);
@@ -1862,4 +1862,4 @@ static inline void s2_hdz_rot_slice_emu(const int16_t *z_mrc,
 }
 #endif
 
-#endif /* S2_HDZ_DEMOD_H */
+#endif /* S2_OFDM_DEMOD_H */

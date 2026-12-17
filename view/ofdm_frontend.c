@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* HDZero OFDM FrontEnd (ported from fpvDROID/kepyur native/dsp/hdz/frontend.cpp, mode.h, symbol_kind.h). */
+/* OpenOFDM OFDM FrontEnd (ported from fpvDROID/kepyur native/dsp/hdz/frontend.cpp, mode.h, symbol_kind.h). */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "hdz_frontend.h"
-#include "hdz_channel.h"
-#include "hdz_fft.h"
-#include "hdz_tables.h"
+#include "ofdm_frontend.h"
+#include "ofdm_channel.h"
+#include "ofdm_fft.h"
+#include "ofdm_tables.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -52,25 +52,25 @@
 #define CARRIER(j) ((j) - 513)
 #define B0         BIN(-444)
 #define MID_BIN    BIN(0)
-#define END_BIN    (B0 + HDZ_EQ_NB)
+#define END_BIN    (B0 + OFDM_EQ_NB)
 
 /* ---- Carrier layout ---- */
 typedef struct {
     int      pil[24];
     int      pil_fft[24];
     int      comb[112];
-    uint8_t  data[HDZ_N], scale[HDZ_N], all_data[HDZ_N], band[HDZ_N];
-    uint16_t all_data_m[HDZ_N];
-    float    scale_f[HDZ_N], all_data_f[HDZ_N];
+    uint8_t  data[OFDM_N], scale[OFDM_N], all_data[OFDM_N], band[OFDM_N];
+    uint16_t all_data_m[OFDM_N];
+    float    scale_f[OFDM_N], all_data_f[OFDM_N];
     float    pil_f[24], pil_off[24], pil_k[24], pil_sk, pil_inv_denom;
-    int      occupied[HDZ_N], n_occupied;
+    int      occupied[OFDM_N], n_occupied;
     int      hole[16], n_hole;
     int      n_scale, n_all_data;
-    uint8_t  gx[4][HDZ_N], gx_cell[4][HDZ_N];
-    uint16_t cell[4][HDZ_N];
+    uint8_t  gx[4][OFDM_N], gx_cell[4][OFDM_N];
+    uint16_t cell[4][OFDM_N];
     int      n_cell[4];
 #if defined(__aarch64__)
-    uint16_t scale_m[HDZ_EQ_NB];
+    uint16_t scale_m[OFDM_EQ_NB];
     uint16_t cell_base[4][64];
     uint8_t  cell_wide[4][64];
     uint8_t  cell_idx[4][64][16];
@@ -84,29 +84,29 @@ static int      g_lay_ready = 0;
 static void layout_init(void) {
     if (g_lay_ready) return;
     memset(&g_lay, 0, sizeof g_lay);
-    for (int i = 0; i < 24; i++) g_lay.pil[i] = BIN(HDZ_PILOTS[i]);
+    for (int i = 0; i < 24; i++) g_lay.pil[i] = BIN(OFDM_PILOTS[i]);
     float pil_sk = 0.0f, pil_skk = 0.0f;
     for (int i = 0; i < 24; i++) {
-        const float pk = (float)HDZ_PILOTS[i];
+        const float pk = (float)OFDM_PILOTS[i];
         g_lay.pil_f[i] = (float)g_lay.pil[i];
         g_lay.pil_k[i] = pk;
-        g_lay.pil_fft[i] = (g_lay.pil[i] + HDZ_N / 2) & (HDZ_N - 1);
-        g_lay.pil_off[i] = (float)(g_lay.pil[i] - HDZ_N / 2);
+        g_lay.pil_fft[i] = (g_lay.pil[i] + OFDM_N / 2) & (OFDM_N - 1);
+        g_lay.pil_off[i] = (float)(g_lay.pil[i] - OFDM_N / 2);
         pil_sk += pk;
         pil_skk += pk * pk;
     }
     g_lay.pil_sk = pil_sk;
     g_lay.pil_inv_denom = 1.0f / (24.0f * pil_skk - pil_sk * pil_sk);
     int n_comb = 0;
-    for (int j = 0; j < HDZ_N; j++) {
+    for (int j = 0; j < OFDM_N; j++) {
         int k = CARRIER(j);
         int is_pil = 0;
-        for (int i = 0; i < 24; i++) if (HDZ_PILOTS[i] == k) { is_pil = 1; break; }
+        for (int i = 0; i < 24; i++) if (OFDM_PILOTS[i] == k) { is_pil = 1; break; }
         g_lay.band[j] = (abs(k) <= 444) ? 1 : 0;
         if (g_lay.band[j] && (((k % 8) + 8) % 8) == 4) g_lay.comb[n_comb++] = j;
         g_lay.data[j]  = (g_lay.band[j] && abs(k) >= 12 && !is_pil) ? 1 : 0;
         g_lay.scale[j] = (g_lay.data[j] && (((k % 8) + 8) % 8) != 4) ? 1 : 0;
-        g_lay.all_data[j] = HDZ_DATA_CELL[0][j] & HDZ_DATA_CELL[1][j] & HDZ_DATA_CELL[2][j] & HDZ_DATA_CELL[3][j];
+        g_lay.all_data[j] = OFDM_DATA_CELL[0][j] & OFDM_DATA_CELL[1][j] & OFDM_DATA_CELL[2][j] & OFDM_DATA_CELL[3][j];
         if (g_lay.band[j] && !(k >= -8 && k <= 3)) g_lay.occupied[g_lay.n_occupied++] = k;
         g_lay.n_scale += g_lay.scale[j];
         g_lay.n_all_data += g_lay.all_data[j];
@@ -116,17 +116,17 @@ static void layout_init(void) {
         if (k >= -8 && k <= 3 && k != 0) g_lay.hole[g_lay.n_hole++] = k;
     }
 #if defined(__aarch64__)
-    for (int j = 0; j < HDZ_EQ_NB; j++)
+    for (int j = 0; j < OFDM_EQ_NB; j++)
         g_lay.scale_m[j] = g_lay.scale[B0 + j] ? 0xffffu : 0u;
 #endif
     for (int ph = 0; ph < 4; ph++) {
-        for (int j = HDZ_N - 1; j >= 0; j--) {
-            int fi = HDZ_XOR_PATTERN[ph][j] >> 2;
-            int fq = HDZ_XOR_PATTERN[ph][j] & 3;
+        for (int j = OFDM_N - 1; j >= 0; j--) {
+            int fi = OFDM_XOR_PATTERN[ph][j] >> 2;
+            int fq = OFDM_XOR_PATTERN[ph][j] & 3;
             g_lay.gx[ph][j] = (uint8_t)((fi >= 2) | ((fq >= 2) << 1)
                                         | ((fi == 0 || fi == 3) << 2)
                                         | ((fq == 0 || fq == 3) << 3));
-            if (HDZ_DATA_CELL[ph][j] && g_lay.band[j])
+            if (OFDM_DATA_CELL[ph][j] && g_lay.band[j])
                 g_lay.cell[ph][g_lay.n_cell[ph]++] = (uint16_t)j;
         }
         for (int i = 0; i < g_lay.n_cell[ph]; i++)
@@ -136,7 +136,7 @@ static void layout_init(void) {
         if (blks > 64) blks = 64;
         g_lay.cell_blks[ph] = blks;
         for (int b = 0; b < blks; b++) {
-            uint16_t min_j = HDZ_N, max_j = 0;
+            uint16_t min_j = OFDM_N, max_j = 0;
             for (int k = 0; k < 16; k++) {
                 const uint16_t j = g_lay.cell[ph][16 * b + k];
                 if (j < min_j) min_j = j;
@@ -144,8 +144,8 @@ static void layout_init(void) {
             }
             const int span = (int)max_j - (int)min_j;
             g_lay.cell_base[ph][b] = min_j;
-            if (span < 32 && (int)min_j + 32 <= HDZ_N) g_lay.cell_wide[ph][b] = 0;
-            else if (span < 64 && (int)min_j + 64 <= HDZ_N) g_lay.cell_wide[ph][b] = 1;
+            if (span < 32 && (int)min_j + 32 <= OFDM_N) g_lay.cell_wide[ph][b] = 0;
+            else if (span < 64 && (int)min_j + 64 <= OFDM_N) g_lay.cell_wide[ph][b] = 1;
             else g_lay.cell_wide[ph][b] = 2;
             for (int k = 0; k < 16; k++)
                 g_lay.cell_idx[ph][b][k] = (uint8_t)(g_lay.cell[ph][16 * b + k] - min_j);
@@ -225,10 +225,10 @@ static float corr_add(const float *restrict x, const float *restrict y,
 }
 
 #if defined(__aarch64__)
-#define HDZ_FP16 __attribute__((target("fullfp16")))
-_Static_assert(HDZ_RING_F16_SCALE == HDZ_FFT_H_SCALE, "f16 ring scale must match FFT scale");
+#define OFDM_FP16 __attribute__((target("fullfp16")))
+_Static_assert(OFDM_RING_F16_SCALE == OFDM_FFT_H_SCALE, "f16 ring scale must match FFT scale");
 
-HDZ_FP16 static float corr_add_f16(const hdz_cf16_t *restrict x, const hdz_cf16_t *restrict y,
+OFDM_FP16 static float corr_add_f16(const ofdm_cf16_t *restrict x, const ofdm_cf16_t *restrict y,
                                    float *restrict fr, float *restrict fi, int n) {
     const float16_t *xp = (const float16_t *)x, *yp = (const float16_t *)y;
     float32x4_t pwv = vdupq_n_f32(0.0f);
@@ -256,7 +256,7 @@ HDZ_FP16 static float corr_add_f16(const hdz_cf16_t *restrict x, const hdz_cf16_
     return pw;
 }
 /* exp(i(a + b k)) for k = 0..7 in two vectors and the turn to k + 8: the rotations below make their oscillator as
- * they go, where a separate pass of hdz_ramp wrote and read back 8 KB a symbol (on the goggles it cost the tracker
+ * they go, where a separate pass of ofdm_ramp wrote and read back 8 KB a symbol (on the goggles it cost the tracker
  * as much as the rotations themselves). Chains of 128 steps: a float error of about 1e-5, far below the signal's. */
 typedef struct { float32x4_t r[2], i[2]; float wr, wi; } osc8_t;
 
@@ -288,10 +288,10 @@ static inline void osc8_step(osc8_t *o) {
     }
 }
 
-/* y = x (hdz_cf16_t, pre-scaled by HDZ_RING_F16_SCALE, conjugated when conj) * exp(i(a + b k)) / HDZ_RING_F16_SCALE, into split float32 arrays */
-HDZ_FP16 static void turn_c_ramp_from_f16(const hdz_cf16_t *restrict x, float *restrict yr, float *restrict yi,
+/* y = x (ofdm_cf16_t, pre-scaled by OFDM_RING_F16_SCALE, conjugated when conj) * exp(i(a + b k)) / OFDM_RING_F16_SCALE, into split float32 arrays */
+OFDM_FP16 static void turn_c_ramp_from_f16(const ofdm_cf16_t *restrict x, float *restrict yr, float *restrict yi,
                                           int n, int conj, double a, double b) {
-    osc8_t o = osc8_scaled(a, b, 1.0 / (double)HDZ_RING_F16_SCALE);
+    osc8_t o = osc8_scaled(a, b, 1.0 / (double)OFDM_RING_F16_SCALE);
     const float32x4_t sg = vdupq_n_f32(conj ? -1.0f : 1.0f);
     int k = 0;
     for (; k + 8 <= n; k += 8, osc8_step(&o)) {
@@ -312,8 +312,8 @@ HDZ_FP16 static void turn_c_ramp_from_f16(const hdz_cf16_t *restrict x, float *r
     }
 }
 
-/* y = x (hdz_cf16_t already scaled by HDZ_RING_F16_SCALE == HDZ_FFT_H_SCALE, conjugated when conj) * exp(i(a + b k)), into split FP16 arrays */
-HDZ_FP16 static void turn_c_ramp_f16(const hdz_cf16_t *restrict x, float16_t *restrict yr, float16_t *restrict yi,
+/* y = x (ofdm_cf16_t already scaled by OFDM_RING_F16_SCALE == OFDM_FFT_H_SCALE, conjugated when conj) * exp(i(a + b k)), into split FP16 arrays */
+OFDM_FP16 static void turn_c_ramp_f16(const ofdm_cf16_t *restrict x, float16_t *restrict yr, float16_t *restrict yi,
                                      int n, int conj, double a, double b) {
     float sa, ca, sb, cb;
     sincos_fast(wrap_fast((float)a), &sa, &ca);
@@ -385,7 +385,7 @@ HDZ_FP16 static void turn_c_ramp_f16(const hdz_cf16_t *restrict x, float16_t *re
 }
 
 /* y (split FP16) = x (split FP16) * exp(i(a + b k)); returns scaled band power (0.0625^2 * sum |y|^2). */
-HDZ_FP16 static float turn_to_ramp_f16(const float16_t *restrict xr, const float16_t *restrict xi,
+OFDM_FP16 static float turn_to_ramp_f16(const float16_t *restrict xr, const float16_t *restrict xi,
                                        float16_t *restrict yr, float16_t *restrict yi, int n, double a, double b) {
     float sa, ca, sb, cb;
     sincos_fast(wrap_fast((float)a), &sa, &ca);
@@ -662,34 +662,34 @@ static inline int sk_neither(shares_t c) { return c.axes >= SK_AXES_QAM && c.axe
 
 typedef struct { int header_like, picture; } mode_reader_t;
 
-static const hdz_mode_t *mr_symbol(mode_reader_t *mr, int s, int picture) {
+static const ofdm_mode_t *mr_symbol(mode_reader_t *mr, int s, int picture) {
     if (s >= MR_SHORT_FROM && s <= MR_SHORT_TO && !picture) mr->header_like++;
-    if (s == MR_SHORT_TO && mr->header_like < 5) return &HDZ_MODE_720P60;
+    if (s == MR_SHORT_TO && mr->header_like < 5) return &OFDM_MODE_720P60;
     if (s >= MR_LONG_FROM && s <= MR_LONG_TO && picture) mr->picture++;
-    if (s == MR_LONG_TO && mr->header_like >= 5) return mr->picture >= 4 ? &HDZ_MODE_1080P30 : &HDZ_MODE_540P90CROP;
+    if (s == MR_LONG_TO && mr->header_like >= 5) return mr->picture >= 4 ? &OFDM_MODE_1080P30 : &OFDM_MODE_540P90CROP;
     return NULL;
 }
 
-static int mr_tells(const hdz_mode_t *m) {
-    return m == &HDZ_MODE_720P60 || m == &HDZ_MODE_1080P30 || m == &HDZ_MODE_540P90CROP;
+static int mr_tells(const ofdm_mode_t *m) {
+    return m == &OFDM_MODE_720P60 || m == &OFDM_MODE_1080P30 || m == &OFDM_MODE_540P90CROP;
 }
 
 typedef struct {
-    const hdz_mode_t *mode;
+    const ofdm_mode_t *mode;
     int               settled;
     int               agree;
-    int               other[HDZ_NUM_MODES];
+    int               other[OFDM_NUM_MODES];
 } mode_vote_t;
 
-static int mv_told(mode_vote_t *mv, const hdz_mode_t *m) {
+static int mv_told(mode_vote_t *mv, const ofdm_mode_t *m) {
     if (m == mv->mode) {
-        for (int i = 0; i < HDZ_NUM_MODES; i++) if (mv->other[i] > 0) mv->other[i]--;
+        for (int i = 0; i < OFDM_NUM_MODES; i++) if (mv->other[i] > 0) mv->other[i]--;
         if (!mv->settled && ++mv->agree >= MODE_FIRST) mv->settled = 1;
         return 0;
     }
     mv->agree = 0;
     int idx = 0;
-    for (int i = 0; i < HDZ_NUM_MODES; i++) if (HDZ_MODES[i] == m) { idx = i; break; }
+    for (int i = 0; i < OFDM_NUM_MODES; i++) if (OFDM_MODES[i] == m) { idx = i; break; }
     if (++mv->other[idx] < (mv->settled ? MODE_CHANGE : MODE_FIRST)) return 0;
     mv->mode = m;
     mv->settled = 1;
@@ -699,15 +699,15 @@ static int mv_told(mode_vote_t *mv, const hdz_mode_t *m) {
 
 typedef struct {
     mode_vote_t       vote;
-    const hdz_mode_t *told;
+    const ofdm_mode_t *told;
     mode_reader_t     reader;
-    const hdz_mode_t *said;
+    const ofdm_mode_t *said;
     int               agreed;
 } vtx_mode_t;
 
-static const hdz_mode_t *vm_mode(const vtx_mode_t *vm) { return vm->told ? vm->told : vm->vote.mode; }
+static const ofdm_mode_t *vm_mode(const vtx_mode_t *vm) { return vm->told ? vm->told : vm->vote.mode; }
 
-static int vm_told(vtx_mode_t *vm, const hdz_mode_t *m) {
+static int vm_told(vtx_mode_t *vm, const ofdm_mode_t *m) {
     int other = (m != vm_mode(vm));
     vm->told = m;
     if (other) vm->said = NULL;
@@ -715,7 +715,7 @@ static int vm_told(vtx_mode_t *vm, const hdz_mode_t *m) {
 }
 
 static int vm_frame_begins(vtx_mode_t *vm, int header_seen, uint64_t gap) {
-    const hdz_mode_t *said = vm->said;
+    const ofdm_mode_t *said = vm->said;
     vm->said = NULL;
     memset(&vm->reader, 0, sizeof vm->reader);
     if (!header_seen || !said || vm->told) return 0;
@@ -724,7 +724,7 @@ static int vm_frame_begins(vtx_mode_t *vm, int header_seen, uint64_t gap) {
 }
 
 static int vm_symbol(vtx_mode_t *vm, int s, int picture) {
-    const hdz_mode_t *said = mr_symbol(&vm->reader, s, picture);
+    const ofdm_mode_t *said = mr_symbol(&vm->reader, s, picture);
     if (!said) return 1;
     vm->said = said;
     vm->agreed = (said == vm_mode(vm)) || (vm->told && !mr_tells(vm->told));
@@ -738,7 +738,7 @@ typedef struct {
     unsigned n;
 } pic_start_t;
 
-static void ps_mode(pic_start_t *ps, const hdz_mode_t *m) {
+static void ps_mode(pic_start_t *ps, const ofdm_mode_t *m) {
     memset(ps->began, 0, sizeof ps->began);
     ps->first = ps->from = m->picture_from;
     ps->learn = !m->measured;
@@ -767,53 +767,53 @@ static void ps_symbol(pic_start_t *ps, int s, int picture, int quiet) {
     }
 }
 
-static const hdz_status_mode_t *find_status_mode(uint8_t code) {
-    for (size_t i = 0; i < sizeof(HDZ_STATUS_MODES) / sizeof(HDZ_STATUS_MODES[0]); i++)
-        if (HDZ_STATUS_MODES[i].code == code) return &HDZ_STATUS_MODES[i];
+static const ofdm_status_mode_t *find_status_mode(uint8_t code) {
+    for (size_t i = 0; i < sizeof(OFDM_STATUS_MODES) / sizeof(OFDM_STATUS_MODES[0]); i++)
+        if (OFDM_STATUS_MODES[i].code == code) return &OFDM_STATUS_MODES[i];
     return NULL;
 }
 
-static int is_undecoded_mode(const hdz_osd_t *o) {
+static int is_undecoded_mode(const ofdm_osd_t *o) {
     if (!o->have_status) return 0;
-    const hdz_status_mode_t *sm = find_status_mode(o->status[0]);
+    const ofdm_status_mode_t *sm = find_status_mode(o->status[0]);
     if (!sm) return 0;
-    for (int i = 0; i < HDZ_NUM_MODES; i++)
-        if (strcmp(HDZ_MODES[i]->name, sm->name) == 0) return 0;
+    for (int i = 0; i < OFDM_NUM_MODES; i++)
+        if (strcmp(OFDM_MODES[i]->name, sm->name) == 0) return 0;
     return 1;
 }
 
-static const hdz_mode_t *told_mode_from_osd(const hdz_osd_t *o, hdz_band_t band) {
+static const ofdm_mode_t *told_mode_from_osd(const ofdm_osd_t *o, ofdm_band_t band) {
     if (!o->have_status || o->status_repeats < 2) return NULL;
-    const hdz_status_mode_t *sm = find_status_mode(o->status[0]);
+    const ofdm_status_mode_t *sm = find_status_mode(o->status[0]);
     if (!sm) return NULL;
-    for (int i = 0; i < HDZ_NUM_MODES; i++)
-        if (strcmp(HDZ_MODES[i]->name, sm->name) == 0 && HDZ_MODES[i]->band == band)
-            return HDZ_MODES[i];
+    for (int i = 0; i < OFDM_NUM_MODES; i++)
+        if (strcmp(OFDM_MODES[i]->name, sm->name) == 0 && OFDM_MODES[i]->band == band)
+            return OFDM_MODES[i];
     return NULL;
 }
 
 /* ---- Frame timing math ---- */
 typedef struct { int64_t n, longs; } frames_in_t;
 
-static frames_in_t frames_in(const hdz_mode_t *m, uint64_t gap) {
-    uint64_t cyc = (uint64_t)hdz_mode_cycle(m);
+static frames_in_t frames_in(const ofdm_mode_t *m, uint64_t gap) {
+    uint64_t cyc = (uint64_t)ofdm_mode_cycle(m);
     int64_t n = (int64_t)((gap * (uint64_t)m->long_every + cyc / 2u) / cyc);
     frames_in_t r = { n, (int64_t)gap - n * m->frame };
     return r;
 }
 
-static int whole_frames_mode(const hdz_mode_t *m, uint64_t gap) {
+static int whole_frames_mode(const ofdm_mode_t *m, uint64_t gap) {
     frames_in_t f = frames_in(m, gap);
     return f.n >= 1 && f.longs >= 0 && f.longs <= f.n / m->long_every + 1;
 }
 
-static int whole_frames_band(uint64_t gap, hdz_band_t band) {
-    for (int i = 0; i < HDZ_NUM_MODES; i++)
-        if (HDZ_MODES[i]->band == band && whole_frames_mode(HDZ_MODES[i], gap)) return 1;
+static int whole_frames_band(uint64_t gap, ofdm_band_t band) {
+    for (int i = 0; i < OFDM_NUM_MODES; i++)
+        if (OFDM_MODES[i]->band == band && whole_frames_mode(OFDM_MODES[i], gap)) return 1;
     return 0;
 }
 
-static int late_header(const hdz_mode_t *m, uint64_t gap) {
+static int late_header(const ofdm_mode_t *m, uint64_t gap) {
     frames_in_t f = frames_in(m, gap);
     int64_t late = f.longs - (f.n / m->long_every + 1);
     return f.n >= 1 && late > 0 && late <= m->picture_from - 16;
@@ -822,10 +822,10 @@ static int late_header(const hdz_mode_t *m, uint64_t gap) {
 /* ---- EqIn & FrontEnd struct ---- */
 typedef struct {
 #if defined(__aarch64__)
-    float16_t br[HDZ_N], bi[HDZ_N];     /* raw FFT output from fe_track, rotated in-place to [0..HDZ_EQ_NB-1] */
+    float16_t br[OFDM_N], bi[OFDM_N];     /* raw FFT output from fe_track, rotated in-place to [0..OFDM_EQ_NB-1] */
 #else
-    float     tr[HDZ_N], ti[HDZ_N];
-    hdz_cf_t  band[HDZ_EQ_NB];
+    float     tr[OFDM_N], ti[OFDM_N];
+    ofdm_cf_t  band[OFDM_EQ_NB];
 #endif
     double    A, B;
     float     dc, bp, hole_pw;
@@ -835,18 +835,18 @@ typedef struct {
 } eq_in_t;
 
 #if defined(__aarch64__)
-HDZ_FP16 static inline hdz_cf_t in_band_at(const eq_in_t *in, int idx) {
-    hdz_cf_t v = { (float)in->br[idx], (float)in->bi[idx] };
+OFDM_FP16 static inline ofdm_cf_t in_band_at(const eq_in_t *in, int idx) {
+    ofdm_cf_t v = { (float)in->br[idx], (float)in->bi[idx] };
     return v;
 }
 #else
-static inline hdz_cf_t in_band_at(const eq_in_t *in, int idx) { return in->band[idx]; }
+static inline ofdm_cf_t in_band_at(const eq_in_t *in, int idx) { return in->band[idx]; }
 #endif
 
 /* cp_start's sums (fe_prefix_sums) */
 #define PS_NONE (~(uint64_t)0)
 typedef struct {
-    float    re[HDZ_T], im[HDZ_T];
+    float    re[OFDM_T], im[OFDM_T];
     double   power;
     int      syms;
     uint64_t at;       /* PS_NONE: no samples */
@@ -868,20 +868,20 @@ typedef struct {
     float t_own;      /* the inner points' bound by the symbol's own power (fe_own_share) */
 } equalized_t;
 
-struct hdz_frontend {
-    hdz_band_t band;
+struct ofdm_frontend {
+    ofdm_band_t band;
     double     fs, sp, offset_hz;
     int        avg, look;
 
-    hdz_resampler_t rs;
-    hdz_cf_t  *rs_out;
+    ofdm_resampler_t rs;
+    ofdm_cf_t  *rs_out;
     size_t     rs_out_cap;
 #if defined(__aarch64__)
-    hdz_cf16_t *ring;
-    hdz_cf16_t  fft_buf[HDZ_N];
+    ofdm_cf16_t *ring;
+    ofdm_cf16_t  fft_buf[OFDM_N];
 #else
-    hdz_cf_t   *ring;
-    hdz_cf_t    fft_buf[HDZ_N];
+    ofdm_cf_t   *ring;
+    ofdm_cf_t    fft_buf[OFDM_N];
 #endif
     uint64_t   ny, acq_from;
 
@@ -889,31 +889,31 @@ struct hdz_frontend {
     float      acq_cp, acq_hole, acq_pil;
     double     sym_t, drift, cfo, nco_phase, nco_at, last_c, last_w;
     int        have_ref, bad;
-    hdz_cf_t   pref[24];
+    ofdm_cf_t   pref[24];
 #if defined(__aarch64__)
     float      pref_r[24], pref_i[24];
 #endif
     uint64_t   sym_in;
 
     eq_in_t   *own;
-    hdz_cf_t  *sq;
+    ofdm_cf_t  *sq;
     uint8_t   *win_ph;
     float      ph_votes[4];
     float      h2_sum_r[112], h2_sum_i[112];
     int        h2_cnt[112];
     float      noise;
 
-    hdz_cf_t   eq[HDZ_N];
-    float      fr[HDZ_N], fi[HDZ_N], tr[HDZ_N], ti[HDZ_N];
+    ofdm_cf_t   eq[OFDM_N];
+    float      fr[OFDM_N], fi[OFDM_N], tr[OFDM_N], ti[OFDM_N];
 #if defined(__aarch64__)
-    float16_t  fr_h[HDZ_N], fi_h[HDZ_N], tr_h[HDZ_N], ti_h[HDZ_N];
+    float16_t  fr_h[OFDM_N], fi_h[OFDM_N], tr_h[OFDM_N], ti_h[OFDM_N];
 #endif
-    float      cr[HDZ_N], ci[HDZ_N];
-    float      rot_cr[HDZ_N], rot_ci[HDZ_N];
-    double     pow_bins[HDZ_N];
+    float      cr[OFDM_N], ci[OFDM_N];
+    float      rot_cr[OFDM_N], rot_ci[OFDM_N];
+    double     pow_bins[OFDM_N];
     double     pow_avg;
 
-    uint8_t    eq_qcode[HDZ_N];
+    uint8_t    eq_qcode[OFDM_N];
 
     uint64_t   last_frame_sym, seen_frames;
 
@@ -928,23 +928,23 @@ struct hdz_frontend {
     uint64_t    told_packets;
 
     float       g_amp[113], g_ur[112], g_ui[112], g_re[896], g_im[896], g_a2[896];
-    float       eq_scale_w[HDZ_EQ_NB], eq_data_w[HDZ_EQ_NB], eq_n_scale, eq_n_all;
+    float       eq_scale_w[OFDM_EQ_NB], eq_data_w[OFDM_EQ_NB], eq_n_scale, eq_n_all;
 #if defined(__aarch64__)
     float16_t   g_re_h[896], g_im_h[896];
-    float16_t   eq_r[HDZ_N], eq_i[HDZ_N];
-    uint16_t    eq_scale_m[HDZ_EQ_NB], eq_data_m[HDZ_EQ_NB];
+    float16_t   eq_r[OFDM_N], eq_i[OFDM_N];
+    uint16_t    eq_scale_m[OFDM_EQ_NB], eq_data_m[OFDM_EQ_NB];
 #endif
     uint8_t     eq_pil_ok[24];
     uint8_t    *cells;
     size_t      n_cells;
     int         rows_emitted;
-    hdz_datalink_t dl;
+    ofdm_datalink_t dl;
 
     uint64_t   frames, dropped, held;
     uint64_t   track_us, rot_us, eq_us, wait_us;
     double     evm_acc;
     float      signal;
-    const hdz_mode_t *shown_mode;
+    const ofdm_mode_t *shown_mode;
 
     int        unread;
     uint32_t   prefix_asks, asks_seen, moves, lock_moves, eq_move, moves_read;
@@ -959,7 +959,7 @@ struct hdz_frontend {
     uint64_t              prod;
     uint32_t              epoch;
     uint64_t              eq_sym_in;
-    float                 eq_h2r[HDZ_EQ_NC], eq_h2i[HDZ_EQ_NC], eq_cnt[HDZ_EQ_NC];
+    float                 eq_h2r[OFDM_EQ_NC], eq_h2i[OFDM_EQ_NC], eq_cnt[OFDM_EQ_NC];
     eq_msg_t              rot_q[EQ_Q];
     _Alignas(64) uint64_t rot_head;
     uint64_t              rot_tail_cache;
@@ -983,9 +983,9 @@ struct hdz_frontend {
     pthread_t             eq_th;
     pthread_mutex_t       q_mu;
     pthread_cond_t        q_cv;
-    hdz_frame_cb_t        on_frame;
+    ofdm_frame_cb_t        on_frame;
     void                 *on_ctx;
-    hdz_row_cb_t          on_row;
+    ofdm_row_cb_t          on_row;
     void                 *row_ctx;
 };
 
@@ -995,18 +995,18 @@ static inline uint64_t fe_mono_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
-static inline double fe_carrier_hz(const hdz_frontend_t *fe) {
+static inline double fe_carrier_hz(const ofdm_frontend_t *fe) {
     return fe->offset_hz + fe->cfo + fe->sp;
 }
 
-static void fe_fresh_symbols(hdz_frontend_t *fe) {
+static void fe_fresh_symbols(ofdm_frontend_t *fe) {
     fe->have_ref = 0;
     fe->bad = 0;
     fe->sym_in = fe->last_frame_sym = 0;
     fe->seen_frames = __atomic_load_n(&fe->frames, __ATOMIC_RELAXED);
 }
 
-static void fe_eq_reset(hdz_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
+static void fe_eq_reset(ofdm_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
     if (!is_lock && fe->in_frame) fe->dropped++;
     fe->in_frame = 0;
     fe->rows_emitted = 0;
@@ -1026,21 +1026,21 @@ static void fe_eq_reset(hdz_frontend_t *fe, int is_lock, int is_moved, uint32_t 
     memset(fe->h2_sum_i, 0, sizeof fe->h2_sum_i);
     memset(fe->h2_cnt, 0, sizeof fe->h2_cnt);
     if (is_lock) { fe->signal = 0.0f; fe->noise = -1.0f; }
-    hdz_datalink_reset(&fe->dl);
+    ofdm_datalink_reset(&fe->dl);
     fe->unread_from = is_moved ? 0u : (uint64_t)(ACQ_SYMS / 2);
     fe->eq_move = move_n;
     fe->read_run = 0;
 }
 
-static void fe_rotate_in(hdz_frontend_t *fe, uint64_t slot);
-static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot);
+static void fe_rotate_in(ofdm_frontend_t *fe, uint64_t slot);
+static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot);
 
-static void eq_run(hdz_frontend_t *fe, const eq_msg_t *m) {
+static void eq_run(ofdm_frontend_t *fe, const eq_msg_t *m) {
     if (m->kind == EQ_RESET) fe_eq_reset(fe, m->is_lock, m->is_moved, m->move_n);
     else fe_equalize_in(fe, m->slot);
 }
 
-static inline void eq_wait_space(hdz_frontend_t *fe) {
+static inline void eq_wait_space(ofdm_frontend_t *fe) {
     if (!fe->threaded) return;
     if (fe->rot_head - fe->rot_tail_cache >= EQ_Q) {
         fe->rot_tail_cache = __atomic_load_n(&fe->rot_tail, __ATOMIC_ACQUIRE);
@@ -1060,7 +1060,7 @@ static inline void eq_wait_space(hdz_frontend_t *fe) {
     }
 }
 
-static inline void eq_flush_wake(hdz_frontend_t *fe) {
+static inline void eq_flush_wake(ofdm_frontend_t *fe) {
     if (fe->threaded && __atomic_load_n(&fe->rot_waits, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&fe->rot_mu);
         pthread_cond_broadcast(&fe->rot_cv);
@@ -1068,7 +1068,7 @@ static inline void eq_flush_wake(hdz_frontend_t *fe) {
     }
 }
 
-static void rot_send_to_eq(hdz_frontend_t *fe, eq_msg_t m) {
+static void rot_send_to_eq(ofdm_frontend_t *fe, eq_msg_t m) {
     if (fe->q_head - fe->q_tail_cache >= EQ_Q) {
         fe->q_tail_cache = __atomic_load_n(&fe->q_tail, __ATOMIC_ACQUIRE);
         if (fe->q_head - fe->q_tail_cache >= EQ_Q) {
@@ -1097,7 +1097,7 @@ static void rot_send_to_eq(hdz_frontend_t *fe, eq_msg_t m) {
 }
 
 /* on the tracker's side: hand a message over, or run it here when there is no rotator/equalizer thread */
-static void eq_send(hdz_frontend_t *fe, eq_msg_t m) {
+static void eq_send(ofdm_frontend_t *fe, eq_msg_t m) {
     if (!fe->threaded) {
         if (m.kind == EQ_SYM) fe_rotate_in(fe, m.slot);
         eq_run(fe, &m);
@@ -1117,7 +1117,7 @@ static void eq_send(hdz_frontend_t *fe, eq_msg_t m) {
     }
 }
 
-static void eq_reset(hdz_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
+static void eq_reset(ofdm_frontend_t *fe, int is_lock, int is_moved, uint32_t move_n) {
     fe->epoch++;
     eq_msg_t m = { EQ_RESET, (uint8_t)is_lock, (uint8_t)is_moved, move_n, 0 };
     eq_send(fe, m);
@@ -1137,7 +1137,7 @@ static void fe_pin_core(int core) {
 }
 
 static void *rot_thread(void *arg) {
-    hdz_frontend_t *fe = (hdz_frontend_t *)arg;
+    ofdm_frontend_t *fe = (ofdm_frontend_t *)arg;
     fe_pin_core(3);
     int need_wake_eq = 0;
     for (;;) {
@@ -1207,7 +1207,7 @@ static void *rot_thread(void *arg) {
 }
 
 static void *eq_thread(void *arg) {
-    hdz_frontend_t *fe = (hdz_frontend_t *)arg;
+    ofdm_frontend_t *fe = (ofdm_frontend_t *)arg;
     fe_pin_core(2);
 #if defined(__linux__)
     {
@@ -1264,7 +1264,7 @@ static void *eq_thread(void *arg) {
     return NULL;
 }
 
-static void fe_unlock(hdz_frontend_t *fe) {
+static void fe_unlock(ofdm_frontend_t *fe) {
     eq_reset(fe, 0, 0, 0);
     fe->locked = 0;
     fe->acq_from = fe->sym_t > 0.0 ? (uint64_t)fe->sym_t : 0u;
@@ -1272,19 +1272,19 @@ static void fe_unlock(hdz_frontend_t *fe) {
 
 /* ofdm.cp_start's sums of `syms` symbols of samples from `at` on: per place in the symbol period, every sample against
  * the one N later, and the samples' power */
-static void fe_prefix_sums(const hdz_frontend_t *fe, uint64_t at, int syms, prefix_sums_t *ps) {
+static void fe_prefix_sums(const ofdm_frontend_t *fe, uint64_t at, int syms, prefix_sums_t *ps) {
     memset(ps->re, 0, sizeof ps->re);
     memset(ps->im, 0, sizeof ps->im);
     ps->power = 0.0;
     ps->syms = syms;
     ps->at = at;
     for (int s = 0; s < syms; s++) {
-        for (int n = 0; n < HDZ_T;) {
-            uint64_t i = (at + (uint64_t)s * HDZ_T + (uint64_t)n) & RING_MASK;
-            uint64_t j = (i + HDZ_N) & RING_MASK;
+        for (int n = 0; n < OFDM_T;) {
+            uint64_t i = (at + (uint64_t)s * OFDM_T + (uint64_t)n) & RING_MASK;
+            uint64_t j = (i + OFDM_N) & RING_MASK;
             uint64_t mx = i > j ? i : j;
             uint64_t rem = RING_SZ - mx;
-            int len = (int)((uint64_t)(HDZ_T - n) < rem ? (uint64_t)(HDZ_T - n) : rem);
+            int len = (int)((uint64_t)(OFDM_T - n) < rem ? (uint64_t)(OFDM_T - n) : rem);
 #if defined(__aarch64__)
             ps->power += corr_add_f16(&fe->ring[i], &fe->ring[j], ps->re + n, ps->im + n, len);
 #else
@@ -1297,31 +1297,31 @@ static void fe_prefix_sums(const hdz_frontend_t *fe, uint64_t at, int syms, pref
 
 /* with the sums of the symbols after these: the sums of both */
 static void ps_add(prefix_sums_t *ps, const prefix_sums_t *next) {
-    for (int n = 0; n < HDZ_T; n++) { ps->re[n] += next->re[n]; ps->im[n] += next->im[n]; }
+    for (int n = 0; n < OFDM_T; n++) { ps->re[n] += next->re[n]; ps->im[n] += next->im[n]; }
     ps->power += next->power;
     ps->syms += next->syms;
 }
 
 /* ofdm.cp_start's search: the place from which the CP places agree best; false when under `line` of the power */
 static int ps_search(const prefix_sums_t *ps, double line, int *best_i, double *best_wr, double *best_wi, float *out_ratio) {
-    const double power = ps->power / ((double)ps->syms * HDZ_T);
+    const double power = ps->power / ((double)ps->syms * OFDM_T);
     double wr = 0.0, wi = 0.0, bwr = 0.0, bwi = 0.0, bmag2 = -1.0;
     int bi = 0;
-    for (int m = 0; m < HDZ_CP; m++) { wr += ps->re[m]; wi += ps->im[m]; }
-    for (int i = 0; i < HDZ_T; i++) {
+    for (int m = 0; m < OFDM_CP; m++) { wr += ps->re[m]; wi += ps->im[m]; }
+    for (int i = 0; i < OFDM_T; i++) {
         double m2 = wr * wr + wi * wi;
         if (m2 > bmag2) { bmag2 = m2; bwr = wr; bwi = wi; bi = i; }
-        int j = (i + HDZ_CP) % HDZ_T;
+        int j = (i + OFDM_CP) % OFDM_T;
         wr += (double)ps->re[j] - (double)ps->re[i];
         wi += (double)ps->im[j] - (double)ps->im[i];
     }
     *best_i = bi; *best_wr = bwr; *best_wi = bwi;
-    double ratio = sqrt(bmag2) / ((double)HDZ_CP * (double)ps->syms * power + 1e-30);
+    double ratio = sqrt(bmag2) / ((double)OFDM_CP * (double)ps->syms * power + 1e-30);
     if (out_ratio) *out_ratio = (float)ratio;
     return ratio >= line;
 }
 
-static int fe_cp_start(const hdz_frontend_t *fe, uint64_t a, int syms,
+static int fe_cp_start(const ofdm_frontend_t *fe, uint64_t a, int syms,
                        int *best_i, double *best_wr, double *best_wi, float *out_ratio) {
     prefix_sums_t ps;
     fe_prefix_sums(fe, a, syms, &ps);
@@ -1334,8 +1334,8 @@ static int fe_cp_start(const hdz_frontend_t *fe, uint64_t a, int syms,
  * is, sums its own second half alone and looks first, at LOOK_LINE: the two sums differ by rounding alone (0.65 % of
  * the line at the very most), so where cp_start would find the prefix the look does, and cp_start is then asked as
  * always: every lock is the one it was. */
-static int fe_acq_prefix(hdz_frontend_t *fe, uint64_t a, int *best_i, double *best_wr, double *best_wi, float *out_ratio) {
-    const uint64_t second = a + (uint64_t)(ACQ_SYMS / 2) * HDZ_T;
+static int fe_acq_prefix(ofdm_frontend_t *fe, uint64_t a, int *best_i, double *best_wr, double *best_wi, float *out_ratio) {
+    const uint64_t second = a + (uint64_t)(ACQ_SYMS / 2) * OFDM_T;
     if (fe->kept.at == a) {
         prefix_sums_t both = fe->kept;
         fe_prefix_sums(fe, second, ACQ_SYMS / 2, &fe->kept);
@@ -1352,61 +1352,61 @@ static int fe_acq_prefix(hdz_frontend_t *fe, uint64_t a, int *best_i, double *be
     return 0;
 }
 
-static double fe_fft_symbol(hdz_frontend_t *fe, double start) {
-    double w = start + HDZ_CP - BACK_SAMPLES;
+static double fe_fft_symbol(ofdm_frontend_t *fe, double start) {
+    double w = start + OFDM_CP - BACK_SAMPLES;
     uint64_t i = (uint64_t)floor(w);
     double frac = w - (double)i;
     fe->nco_phase = wrap_d(fe->nco_phase + 2.0 * M_PI * fe->cfo * ((double)i - fe->nco_at) / fe->fs);
     fe->nco_at = (double)i;
     uint64_t at0 = i & RING_MASK;
 #if !defined(__aarch64__)
-    hdz_ramp(fe->cr, fe->ci, HDZ_N, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
+    ofdm_ramp(fe->cr, fe->ci, OFDM_N, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
 #endif
 #if defined(__aarch64__)
-    const hdz_cf16_t *x = &fe->ring[at0];
-    if (at0 + HDZ_N > RING_SZ) {
+    const ofdm_cf16_t *x = &fe->ring[at0];
+    if (at0 + OFDM_N > RING_SZ) {
         size_t first = (size_t)(RING_SZ - at0);
-        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(hdz_cf16_t));
-        memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf16_t));
+        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(ofdm_cf16_t));
+        memcpy(fe->fft_buf + first, fe->ring, (OFDM_N - first) * sizeof(ofdm_cf16_t));
         x = fe->fft_buf;
     }
-    turn_c_ramp_from_f16(x, fe->fr, fe->fi, HDZ_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
-    hdz_fft1024_h(fe->fr, fe->fi, fe->tr, fe->ti);
+    turn_c_ramp_from_f16(x, fe->fr, fe->fi, OFDM_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
+    ofdm_fft1024_h(fe->fr, fe->fi, fe->tr, fe->ti);
 #else
-    const hdz_cf_t *x = &fe->ring[at0];
-    if (at0 + HDZ_N > RING_SZ) {
+    const ofdm_cf_t *x = &fe->ring[at0];
+    if (at0 + OFDM_N > RING_SZ) {
         size_t first = (size_t)(RING_SZ - at0);
-        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(hdz_cf_t));
-        memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf_t));
+        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(ofdm_cf_t));
+        memcpy(fe->fft_buf + first, fe->ring, (OFDM_N - first) * sizeof(ofdm_cf_t));
         x = fe->fft_buf;
     }
-    turn_c((const float *)x, fe->cr, fe->ci, fe->fr, fe->fi, HDZ_N, fe->conj);
-    hdz_fft1024(fe->fr, fe->fi, fe->tr, fe->ti);
+    turn_c((const float *)x, fe->cr, fe->ci, fe->fr, fe->fi, OFDM_N, fe->conj);
+    ofdm_fft1024(fe->fr, fe->fi, fe->tr, fe->ti);
 #endif
-    return 2.0 * M_PI * (frac - BACK_SAMPLES) / HDZ_N;
+    return 2.0 * M_PI * (frac - BACK_SAMPLES) / OFDM_N;
 }
 
 #if defined(__aarch64__)
-static double fe_fft_symbol_track(hdz_frontend_t *fe, double start, float16_t *tr_out, float16_t *ti_out) {
-    double w = start + HDZ_CP - BACK_SAMPLES;
+static double fe_fft_symbol_track(ofdm_frontend_t *fe, double start, float16_t *tr_out, float16_t *ti_out) {
+    double w = start + OFDM_CP - BACK_SAMPLES;
     uint64_t i = (uint64_t)floor(w);
     double frac = w - (double)i;
     fe->nco_phase = wrap_d(fe->nco_phase + 2.0 * M_PI * fe->cfo * ((double)i - fe->nco_at) / fe->fs);
     fe->nco_at = (double)i;
     uint64_t at0 = i & RING_MASK;
-    const hdz_cf16_t *x = &fe->ring[at0];
-    if (at0 + HDZ_N > RING_SZ) {
+    const ofdm_cf16_t *x = &fe->ring[at0];
+    if (at0 + OFDM_N > RING_SZ) {
         size_t first = (size_t)(RING_SZ - at0);
-        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(hdz_cf16_t));
-        memcpy(fe->fft_buf + first, fe->ring, (HDZ_N - first) * sizeof(hdz_cf16_t));
+        memcpy(fe->fft_buf, &fe->ring[at0], first * sizeof(ofdm_cf16_t));
+        memcpy(fe->fft_buf + first, fe->ring, (OFDM_N - first) * sizeof(ofdm_cf16_t));
         x = fe->fft_buf;
     }
-    turn_c_ramp_f16(x, fe->fr_h, fe->fi_h, HDZ_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
-    hdz_fft1024_h_f16(fe->fr_h, fe->fi_h, tr_out, ti_out);
-    return 2.0 * M_PI * (frac - BACK_SAMPLES) / HDZ_N;
+    turn_c_ramp_f16(x, fe->fr_h, fe->fi_h, OFDM_N, fe->conj, -fe->nco_phase, -2.0 * M_PI * fe->cfo / fe->fs);
+    ofdm_fft1024_h_f16(fe->fr_h, fe->fi_h, tr_out, ti_out);
+    return 2.0 * M_PI * (frac - BACK_SAMPLES) / OFDM_N;
 }
 #else
-static double fe_fft_symbol_track(hdz_frontend_t *fe, double start, float *tr_out, float *ti_out) {
+static double fe_fft_symbol_track(ofdm_frontend_t *fe, double start, float *tr_out, float *ti_out) {
     const double wph = fe_fft_symbol(fe, start);
     memcpy(tr_out, fe->tr, sizeof fe->tr);
     memcpy(ti_out, fe->ti, sizeof fe->ti);
@@ -1414,8 +1414,8 @@ static double fe_fft_symbol_track(hdz_frontend_t *fe, double start, float *tr_ou
 }
 #endif
 
-static int fe_acquire(hdz_frontend_t *fe) {
-    uint64_t need = (uint64_t)ACQ_SYMS * HDZ_T + HDZ_N + HDZ_CP;
+static int fe_acquire(ofdm_frontend_t *fe) {
+    uint64_t need = (uint64_t)ACQ_SYMS * OFDM_T + OFDM_N + OFDM_CP;
     if (fe->ny > RING_SZ / 2 && fe->acq_from < fe->ny - RING_SZ / 2)
         fe->acq_from = fe->ny - RING_SZ / 2;
     if (fe->ny < fe->acq_from + need) return 0;
@@ -1426,14 +1426,14 @@ static int fe_acquire(hdz_frontend_t *fe) {
     float cp_ratio = 0.0f;
     if (!fe_acq_prefix(fe, a, &best_i, &bwr, &bwi, &cp_ratio)) {
         fe->acq_cp = cp_ratio;
-        fe->acq_from += (uint64_t)(ACQ_SYMS / 2) * HDZ_T;
+        fe->acq_from += (uint64_t)(ACQ_SYMS / 2) * OFDM_T;
         return 0;
     }
     fe->acq_cp = cp_ratio;
-    double fine = -atan2(bwi, bwr) / (2.0 * M_PI) * fe->fs / HDZ_N;
+    double fine = -atan2(bwi, bwr) / (2.0 * M_PI) * fe->fs / OFDM_N;
     memset(fe->pow_bins, 0, sizeof fe->pow_bins);
-    float prev_r[HDZ_N], prev_i[HDZ_N];
-    double coh_r[HDZ_N], coh_i[HDZ_N];
+    float prev_r[OFDM_N], prev_i[OFDM_N];
+    double coh_r[OFDM_N], coh_i[OFDM_N];
     memset(coh_r, 0, sizeof coh_r);
     memset(coh_i, 0, sizeof coh_i);
 
@@ -1441,8 +1441,8 @@ static int fe_acquire(hdz_frontend_t *fe) {
     int conj_before = fe->conj;
     fe->cfo = fine; fe->conj = 0; fe->nco_at = (double)a; fe->nco_phase = 0.0;
     for (int s = 0; s < SEARCH_SYMS; s++) {
-        fe_fft_symbol(fe, (double)(a + (uint64_t)best_i + (uint64_t)s * HDZ_T));
-        for (int n = 0; n < HDZ_N; n++) {
+        fe_fft_symbol(fe, (double)(a + (uint64_t)best_i + (uint64_t)s * OFDM_T));
+        for (int n = 0; n < OFDM_N; n++) {
             double tr = fe->tr[n], ti = fe->ti[n];
             fe->pow_bins[n] += tr * tr + ti * ti;
             if (s > 0) {
@@ -1466,14 +1466,14 @@ static int fe_acquire(hdz_frontend_t *fe) {
             double o = 0.0, h = 0.0, pc = 0.0;
             for (int i = 0; i < g_lay.n_occupied; i++) {
                 int idx = c ? (-(g_lay.occupied[i] + 1) + d) : (g_lay.occupied[i] + 1 + d);
-                o += fe->pow_bins[idx & (HDZ_N - 1)];
+                o += fe->pow_bins[idx & (OFDM_N - 1)];
             }
             for (int i = 0; i < g_lay.n_hole; i++) {
                 int idx = c ? (-(g_lay.hole[i] + 1) + d) : (g_lay.hole[i] + 1 + d);
-                h += fe->pow_bins[idx & (HDZ_N - 1)];
+                h += fe->pow_bins[idx & (OFDM_N - 1)];
             }
             for (int i = 0; i < 24; i++) {
-                int idx = (c ? (-(HDZ_PILOTS[i] + 1) + d) : (HDZ_PILOTS[i] + 1 + d)) & (HDZ_N - 1);
+                int idx = (c ? (-(OFDM_PILOTS[i] + 1) + d) : (OFDM_PILOTS[i] + 1 + d)) & (OFDM_N - 1);
                 pc += hypot(coh_r[idx], coh_i[idx]) / (fe->pow_bins[idx] + 1e-30);
             }
             o /= g_lay.n_occupied;
@@ -1490,7 +1490,7 @@ static int fe_acquire(hdz_frontend_t *fe) {
     fe->acq_pil  = (float)best_pil;
     fe->acq_d    = best_d;
     if (!(best_hr < 0.25 || (best_pil >= 0.45 && best_hr < 0.45))) {
-        fe->acq_from += (uint64_t)(ACQ_SYMS / 2) * HDZ_T;
+        fe->acq_from += (uint64_t)(ACQ_SYMS / 2) * OFDM_T;
         return 0;
     }
     fe->locked = 1;
@@ -1508,12 +1508,12 @@ static int fe_acquire(hdz_frontend_t *fe) {
 }
 
 #if defined(__aarch64__)
-HDZ_FP16 static float eq_pass1_f16(const float16_t *restrict br, const float16_t *restrict bi,
+OFDM_FP16 static float eq_pass1_f16(const float16_t *restrict br, const float16_t *restrict bi,
                                    const float16_t *restrict gr_h, const float16_t *restrict gi_h,
                                    const uint16_t *restrict scale_m, float16_t *restrict eq_r, float16_t *restrict eq_i) {
     float32x4_t pw0 = vdupq_n_f32(0.0f), pw1 = vdupq_n_f32(0.0f);
-    for (int jb = 0; jb < HDZ_EQ_NB; jb += 64) {
-        const int je = (jb + 64 <= HDZ_EQ_NB) ? (jb + 64) : HDZ_EQ_NB;
+    for (int jb = 0; jb < OFDM_EQ_NB; jb += 64) {
+        const int je = (jb + 64 <= OFDM_EQ_NB) ? (jb + 64) : OFDM_EQ_NB;
         float16x8_t acc0 = vdupq_n_f16((float16_t)0.0f), acc1 = vdupq_n_f16((float16_t)0.0f);
         int j = jb;
         for (; j + 16 <= je; j += 16) {
@@ -1551,7 +1551,7 @@ HDZ_FP16 static float eq_pass1_f16(const float16_t *restrict br, const float16_t
     return 8.0f * vaddvq_f32(vaddq_f32(pw0, pw1));
 }
 
-HDZ_FP16 static void eq_pass2_f16(const float16_t *restrict eq_r, const float16_t *restrict eq_i,
+OFDM_FP16 static void eq_pass2_f16(const float16_t *restrict eq_r, const float16_t *restrict eq_i,
                                   const uint16_t *restrict data_m,
                                   int j0, int j1, float k, int calc_err, uint8_t *restrict qc,
                                   float *out_inner, float *out_axes, float *out_err) {
@@ -1683,12 +1683,12 @@ HDZ_FP16 static void eq_pass2_f16(const float16_t *restrict eq_r, const float16_
 }
 #endif
 
-static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_in_t *then,
+static equalized_t fe_equalize_symbol(ofdm_frontend_t *fe, uint64_t s, const eq_in_t *then,
                                       const float *h2r, const float *h2i, const float *cnt, float dc, int calc_err) {
     int fresh = !fe->gain_ok || (s % GAIN_EVERY == 0);
     fe->gain_ok = 1;
     if (fresh) {
-        hdz_channel_gain(h2r, h2i, cnt, dc, fe->band, fe->noise,
+        ofdm_channel_gain(h2r, h2i, cnt, dc, fe->band, fe->noise,
                          fe->g_amp, fe->g_ur, fe->g_ui, fe->g_re, fe->g_im, fe->g_a2);
         float p = 0.0f;
         for (int n = 0; n < 112; n++) p += fe->g_amp[n] * fe->g_amp[n];
@@ -1703,7 +1703,7 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
         const uint16x8_t one16 = vdupq_n_u16(1);
         uint16x8_t ns_u = vdupq_n_u16(0), na_u = vdupq_n_u16(0);
         int j = 0;
-        for (; j + 8 <= HDZ_EQ_NB; j += 8) {
+        for (; j + 8 <= OFDM_EQ_NB; j += 8) {
             const uint32x4_t c0 = vcgeq_f32(vld1q_f32(&fe->g_a2[j]), thr_v);
             const uint32x4_t c1 = vcgeq_f32(vld1q_f32(&fe->g_a2[j + 4]), thr_v);
             const uint16x8_t m16 = vcombine_u16(vmovn_u32(c0), vmovn_u32(c1));
@@ -1715,7 +1715,7 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
             na_u = vaddq_u16(na_u, vandq_u16(dm, one16));
         }
         float ns = (float)vaddvq_u16(ns_u), na = (float)vaddvq_u16(na_u);
-        for (; j < HDZ_EQ_NB; j++) {
+        for (; j < OFDM_EQ_NB; j++) {
             const uint16_t ok = (fe->g_a2[j] >= thr) ? 0xffffu : 0u;
             const uint16_t sm = g_lay.scale_m[j] & ok;
             const uint16_t dm = g_lay.all_data_m[B0 + j] & ok;
@@ -1733,19 +1733,19 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
         fe->eq_n_scale = ns;
         fe->eq_n_all   = na;
         for (int i = 0; i < 24; i++) fe->eq_pil_ok[i] = (fe->g_a2[g_lay.pil[i] - B0] >= thr) ? 1 : 0;
-        for (j = 0; j + 8 <= HDZ_EQ_NB; j += 8) {
+        for (j = 0; j + 8 <= OFDM_EQ_NB; j += 8) {
             vst1q_f16(&fe->g_re_h[j], vcombine_f16(vcvt_f16_f32(vld1q_f32(&fe->g_re[j])),
                                                    vcvt_f16_f32(vld1q_f32(&fe->g_re[j + 4]))));
             vst1q_f16(&fe->g_im_h[j], vcombine_f16(vcvt_f16_f32(vld1q_f32(&fe->g_im[j])),
                                                    vcvt_f16_f32(vld1q_f32(&fe->g_im[j + 4]))));
         }
-        for (; j < HDZ_EQ_NB; j++) {
+        for (; j < OFDM_EQ_NB; j++) {
             fe->g_re_h[j] = (float16_t)fe->g_re[j];
             fe->g_im_h[j] = (float16_t)fe->g_im[j];
         }
 #else
         float ns = 0.0f, na = 0.0f;
-        for (int j = 0; j < HDZ_EQ_NB; j++) {
+        for (int j = 0; j < OFDM_EQ_NB; j++) {
             const float w = (fe->g_a2[j] >= thr) ? 1.0f : 0.0f;
             const float sw = g_lay.scale_f[B0 + j] * w;
             const float dw = g_lay.all_data_f[B0 + j] * w;
@@ -1755,7 +1755,7 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
             na += dw;
         }
         if (na < 100.0f || ns < 50.0f) {
-            for (int j = 0; j < HDZ_EQ_NB; j++) {
+            for (int j = 0; j < OFDM_EQ_NB; j++) {
                 fe->eq_scale_w[j] = g_lay.scale_f[B0 + j];
                 fe->eq_data_w[j]  = g_lay.all_data_f[B0 + j];
             }
@@ -1775,7 +1775,7 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
     const float *x = (const float *)then->band;
     float *o = (float *)&fe->eq[B0];
     const float *sf = fe->eq_scale_w;
-    for (int j = 0; j < HDZ_EQ_NB; j++) {
+    for (int j = 0; j < OFDM_EQ_NB; j++) {
         float a = x[2 * j], b = x[2 * j + 1];
         float re = a * fe->g_re[j] - b * fe->g_im[j];
         float im = a * fe->g_im[j] + b * fe->g_re[j];
@@ -1787,9 +1787,9 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
     int dl_n = (-12 + 444) / 8;
     float inv_dl = 1.0f / (fe->g_amp[dl_n] + 1e-30f);
     float hr = fe->g_ur[dl_n] * inv_dl, hi = -fe->g_ui[dl_n] * inv_dl;
-    hdz_cf_t dl[3];
+    ofdm_cf_t dl[3];
     for (int i = 0; i < 3; i++) {
-        hdz_cf_t v = in_band_at(then, BIN(-9 - i) - B0);
+        ofdm_cf_t v = in_band_at(then, BIN(-9 - i) - B0);
         dl[i].re = v.re * hr - v.im * hi;
         dl[i].im = v.re * hi + v.im * hr;
     }
@@ -1804,26 +1804,26 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
         for (int i = half * 12; i < half * 12 + 12; i++) {
             if (!fe->eq_pil_ok[i]) continue;
 #if defined(__aarch64__)
-            vote += HDZ_PILOT_SIGNS[i] * ((float)fe->eq_r[g_lay.pil[i]] > 0.0f ? 1 : -1);
+            vote += OFDM_PILOT_SIGNS[i] * ((float)fe->eq_r[g_lay.pil[i]] > 0.0f ? 1 : -1);
 #else
-            vote += HDZ_PILOT_SIGNS[i] * (fe->eq[g_lay.pil[i]].re > 0.0f ? 1 : -1);
+            vote += OFDM_PILOT_SIGNS[i] * (fe->eq[g_lay.pil[i]].re > 0.0f ? 1 : -1);
 #endif
         }
         if (vote == 0) {
             for (int i = half * 12; i < half * 12 + 12; i++) {
 #if defined(__aarch64__)
-                vote += HDZ_PILOT_SIGNS[i] * ((float)fe->eq_r[g_lay.pil[i]] > 0.0f ? 1 : -1);
+                vote += OFDM_PILOT_SIGNS[i] * ((float)fe->eq_r[g_lay.pil[i]] > 0.0f ? 1 : -1);
 #else
-                vote += HDZ_PILOT_SIGNS[i] * (fe->eq[g_lay.pil[i]].re > 0.0f ? 1 : -1);
+                vote += OFDM_PILOT_SIGNS[i] * (fe->eq[g_lay.pil[i]].re > 0.0f ? 1 : -1);
 #endif
             }
         }
         sc[half] = (vote < 0 ? -1.0f : 1.0f) * inv_rms;
     }
 
-    hdz_cf_t dlc[3];
+    ofdm_cf_t dlc[3];
     for (int i = 0; i < 3; i++) { dlc[i].re = dl[i].re * sc[0]; dlc[i].im = dl[i].im * sc[0]; }
-    hdz_datalink_push(&fe->dl, dlc);
+    ofdm_datalink_push(&fe->dl, dlc);
 
     /* the inner points, re and im in (-0.67, 0.67], are the larger of |re| and |im| up to 0.67 but for a part at -0.67
      * itself: the same count from what `axes` needs anyway */
@@ -1860,10 +1860,10 @@ static equalized_t fe_equalize_symbol(hdz_frontend_t *fe, uint64_t s, const eq_i
 
 /* The share of the cells every phase carries on the inner points by the symbol's own power, of the symbol
  * fe_equalize_symbol has just left in fe->eq (sk_picture_cells' own(), for few symbols) */
-typedef struct { const hdz_frontend_t *fe; const equalized_t *e; } own_arg_t;
+typedef struct { const ofdm_frontend_t *fe; const equalized_t *e; } own_arg_t;
 
 #if defined(__aarch64__)
-HDZ_FP16 static float fe_own_share(const void *arg) {
+OFDM_FP16 static float fe_own_share(const void *arg) {
     const own_arg_t *oa = (const own_arg_t *)arg;
     uint16x8_t acc = vdupq_n_u16(0);
     int tail_n = 0;
@@ -1901,18 +1901,18 @@ static float fe_own_share(const void *arg) {
 }
 #endif
 
-static void fe_mode_changed(hdz_frontend_t *fe) {
-    const hdz_mode_t *m = vm_mode(&fe->vtx_mode);
+static void fe_mode_changed(ofdm_frontend_t *fe) {
+    const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
     fe->cycle = (1u << m->long_every) - 1u;
     fe->shown_mode = m;
     ps_mode(&fe->picture, m);
 }
 
-static void fe_take_cells(hdz_frontend_t *fe, int ph) {
+static void fe_take_cells(ofdm_frontend_t *fe, int ph) {
     const uint16_t *at = g_lay.cell[ph];
     const uint8_t *gxc = g_lay.gx_cell[ph];
     const uint8_t *qc = fe->eq_qcode;
-    size_t max_stream = hdz_mode_stream(vm_mode(&fe->vtx_mode));
+    size_t max_stream = ofdm_mode_stream(vm_mode(&fe->vtx_mode));
     size_t avail = max_stream > fe->n_cells ? max_stream - fe->n_cells : 0;
     size_t n = (size_t)g_lay.n_cell[ph] < avail ? (size_t)g_lay.n_cell[ph] : avail;
     uint8_t *restrict dst = fe->cells + fe->n_cells;   /* a local: byte stores through fe made it reload fe->cells */
@@ -1946,15 +1946,15 @@ static void fe_take_cells(hdz_frontend_t *fe, int ph) {
     fe->n_cells += n;
 }
 
-static void fe_start_frame(hdz_frontend_t *fe, uint64_t s, int picture) {
+static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
     fe->special_run = picture ? 0 : fe->special_run + 1;
-    const hdz_mode_t *m = vm_mode(&fe->vtx_mode);
-    int le = m->long_every, cyc = hdz_mode_cycle(m);
+    const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
+    int le = m->long_every, cyc = ofdm_mode_cycle(m);
     uint64_t start = s >= 15 ? s - 15 : 0;
     uint64_t gap = fe->have_start ? start - fe->frame_start : 0;
     int seen = (fe->special_run == 13 && s >= 15);
     int long_hdr = (fe->vtx_mode.said == m && m->picture_from > MR_SHORT_TO);
-    uint64_t own_span = long_hdr ? (uint64_t)(m->frame - (m->picture_from - 16)) : (uint64_t)HDZ_HEADER_SPAN;
+    uint64_t own_span = long_hdr ? (uint64_t)(m->frame - (m->picture_from - 16)) : (uint64_t)OFDM_HEADER_SPAN;
     if (seen && fe->have_start && gap < own_span) {
         if (gap == 1 && fe->in_frame && fe->frame_sched) { fe->frame_sched = 0; fe->fly = 0; }
         return;
@@ -1999,35 +1999,35 @@ static void fe_start_frame(hdz_frontend_t *fe, uint64_t s, int picture) {
     fe->rows_emitted = 0;
 }
 
-static void fe_rotate_in(hdz_frontend_t *fe, uint64_t slot) {
+static void fe_rotate_in(ofdm_frontend_t *fe, uint64_t slot) {
     eq_in_t *in = &fe->own[slot % fe->n_own];
-    const int lo = HDZ_N / 2 - B0;
+    const int lo = OFDM_N / 2 - B0;
 #if defined(__aarch64__)
     float16_t lo_r[448], lo_i[448];
-    memcpy(lo_r, in->br, (size_t)(HDZ_EQ_NB - lo) * sizeof(float16_t));
-    memcpy(lo_i, in->bi, (size_t)(HDZ_EQ_NB - lo) * sizeof(float16_t));
-    float bp = turn_to_ramp_f16(&in->br[HDZ_N - lo], &in->bi[HDZ_N - lo], in->br, in->bi, lo, in->A + in->B * B0, in->B);
-    bp += turn_to_ramp_f16(lo_r, lo_i, in->br + lo, in->bi + lo, HDZ_EQ_NB - lo, in->A + in->B * (B0 + lo), in->B);
+    memcpy(lo_r, in->br, (size_t)(OFDM_EQ_NB - lo) * sizeof(float16_t));
+    memcpy(lo_i, in->bi, (size_t)(OFDM_EQ_NB - lo) * sizeof(float16_t));
+    float bp = turn_to_ramp_f16(&in->br[OFDM_N - lo], &in->bi[OFDM_N - lo], in->br, in->bi, lo, in->A + in->B * B0, in->B);
+    bp += turn_to_ramp_f16(lo_r, lo_i, in->br + lo, in->bi + lo, OFDM_EQ_NB - lo, in->A + in->B * (B0 + lo), in->B);
 #else
     float *o = (float *)in->band;
-    hdz_ramp(fe->rot_cr, fe->rot_ci, HDZ_EQ_NB, in->A + in->B * B0, in->B);
-    turn_to(&in->tr[HDZ_N - lo], &in->ti[HDZ_N - lo], fe->rot_cr, fe->rot_ci, o, lo);
-    turn_to(in->tr, in->ti, &fe->rot_cr[lo], &fe->rot_ci[lo], o + 2 * lo, HDZ_EQ_NB - lo);
+    ofdm_ramp(fe->rot_cr, fe->rot_ci, OFDM_EQ_NB, in->A + in->B * B0, in->B);
+    turn_to(&in->tr[OFDM_N - lo], &in->ti[OFDM_N - lo], fe->rot_cr, fe->rot_ci, o, lo);
+    turn_to(in->tr, in->ti, &fe->rot_cr[lo], &fe->rot_ci[lo], o + 2 * lo, OFDM_EQ_NB - lo);
     float bp = 0.0f;
-    for (int bfi = 0; bfi < 2 * HDZ_EQ_NB; bfi++) bp += o[bfi] * o[bfi];
+    for (int bfi = 0; bfi < 2 * OFDM_EQ_NB; bfi++) bp += o[bfi] * o[bfi];
 #endif
     float pw = 0.0f;
     for (int i = 0; i < g_lay.n_hole; i++) {
-        const hdz_cf_t v = in_band_at(in, BIN(g_lay.hole[i]) - B0);
+        const ofdm_cf_t v = in_band_at(in, BIN(g_lay.hole[i]) - B0);
         pw += v.re * v.re + v.im * v.im;
     }
     in->bp = bp;
     in->hole_pw = pw / (float)g_lay.n_hole;
 }
 
-static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
+static void fe_equalize_in(ofdm_frontend_t *fe, uint64_t slot) {
     eq_in_t *in = &fe->own[slot % fe->n_own];
-    hdz_frame_cb_t on_frame = fe->on_frame;
+    ofdm_frame_cb_t on_frame = fe->on_frame;
     void *ctx = fe->on_ctx;
     const float bp = in->bp;
     {
@@ -2035,7 +2035,7 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
         fe->noise = fe->noise < 0.0f ? pw : fe->noise + (pw - fe->noise) * (1.0f / 64.0f);
     }
     const uint64_t sym_in = fe->eq_sym_in;
-    hdz_cf_t *sq = &fe->sq[(size_t)(sym_in % (uint64_t)fe->avg) * 28u];
+    ofdm_cf_t *sq = &fe->sq[(size_t)(sym_in % (uint64_t)fe->avg) * 28u];
     if (sym_in >= (uint64_t)fe->avg) {
         const int ph_old = fe->win_ph[sym_in % (uint64_t)fe->avg];
         for (int n = ph_old; n < 112; n += 4) {
@@ -2050,7 +2050,7 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     for (int b = 0; ask && b < 4; b++) {
         float pw[28];
         for (int n = 0; n < 28; n++) {
-            const hdz_cf_t v = in_band_at(in, g_lay.comb[b + 4 * n] - B0);
+            const ofdm_cf_t v = in_band_at(in, g_lay.comb[b + 4 * n] - B0);
             pw[n] = v.re * v.re + v.im * v.im;
         }
         const float med = select_kth(pw, 28, 13) + select_kth(pw, 28, 14);
@@ -2064,8 +2064,8 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     const int ph_cur = (((best_off - (int)(sym_in % 4u)) % 4) + 4) % 4;
     fe->win_ph[sym_in % (uint64_t)fe->avg] = (uint8_t)ph_cur;
     for (int n = ph_cur; n < 112; n += 4) {
-        const hdz_cf_t v = in_band_at(in, g_lay.comb[n] - B0);
-        const hdz_cf_t sqv = { v.re * v.re - v.im * v.im, 2.0f * v.re * v.im };
+        const ofdm_cf_t v = in_band_at(in, g_lay.comb[n] - B0);
+        const ofdm_cf_t sqv = { v.re * v.re - v.im * v.im, 2.0f * v.re * v.im };
         sq[n / 4] = sqv;
         fe->h2_sum_r[n] += sqv.re;
         fe->h2_sum_i[n] += sqv.im;
@@ -2082,7 +2082,7 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
          * this one runs (on the goggles the equalizer otherwise waited on memory) */
         const char *nx = (const char *)&fe->own[(slot + 1u - (uint64_t)fe->look) % fe->n_own];
 #if defined(__aarch64__)
-        const size_t pf_lim = (size_t)HDZ_EQ_NB * sizeof(float16_t);
+        const size_t pf_lim = (size_t)OFDM_EQ_NB * sizeof(float16_t);
         for (size_t o = 0; o < pf_lim; o += 64) {
             __builtin_prefetch(nx + offsetof(eq_in_t, br) + o);
             __builtin_prefetch(nx + offsetof(eq_in_t, bi) + o);
@@ -2096,7 +2096,7 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     if (!fe->gain_ok || (s % GAIN_EVERY == 0)) {
         memcpy(fe->eq_h2r, fe->h2_sum_r, sizeof fe->eq_h2r);
         memcpy(fe->eq_h2i, fe->h2_sum_i, sizeof fe->eq_h2i);
-        for (int n = 0; n < HDZ_EQ_NC; n++) fe->eq_cnt[n] = (float)fe->h2_cnt[n];
+        for (int n = 0; n < OFDM_EQ_NC; n++) fe->eq_cnt[n] = (float)fe->h2_cnt[n];
     }
     const int calc_err = fe->frame_sched || ((s & 3u) == 0u);
     equalized_t e = fe_equalize_symbol(fe, s, then, fe->eq_h2r, fe->eq_h2i, fe->eq_cnt, in->dc, calc_err);
@@ -2122,7 +2122,7 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
         fe->in_frame = 0; fe->dropped++;
     }
 
-    const hdz_mode_t *m = vm_mode(&fe->vtx_mode);
+    const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
     int deliver = 0;
     if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
         int noise = e.shares.inner > SK_NOISE;
@@ -2136,14 +2136,14 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
             fe_take_cells(fe, ph);
 
         if (fe->on_row && !is_undecoded_mode(&fe->dl.osd)) {
-            const size_t rc = hdz_mode_row_cells(m);
+            const size_t rc = ofdm_mode_row_cells(m);
             while (fe->rows_emitted < m->rows && fe->n_cells >= (size_t)(fe->rows_emitted + 1) * rc) {
                 fe->on_row(fe->row_ctx, fe->rows_emitted, fe->cells + (size_t)fe->rows_emitted * rc, rc, m);
                 fe->rows_emitted++;
             }
         }
 
-        if (fe->n_cells >= hdz_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + HDZ_TAIL_END + 1u) {
+        if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
             if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
                 fe->dropped++;
@@ -2156,7 +2156,7 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
 
     if (fe->dl.osd.packets != fe->told_packets) {
         fe->told_packets = fe->dl.osd.packets;
-        const hdz_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
+        const ofdm_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
         if (tm && vm_told(&fe->vtx_mode, tm)) {
             if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
             fe_mode_changed(fe);
@@ -2173,10 +2173,10 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     }
 }
 
-static void fe_track(hdz_frontend_t *fe) {
+static void fe_track(ofdm_frontend_t *fe) {
     while (fe->locked) {
-        double w = fe->sym_t + HDZ_CP - BACK_SAMPLES;
-        if ((double)fe->ny < w + HDZ_N + 1.0) break;
+        double w = fe->sym_t + OFDM_CP - BACK_SAMPLES;
+        if ((double)fe->ny < w + OFDM_N + 1.0) break;
 
         eq_wait_space(fe);
         eq_in_t *in = &fe->own[fe->prod % fe->n_own];
@@ -2219,7 +2219,7 @@ static void fe_track(hdz_frontend_t *fe) {
         }
         float num = 0.0f;
         for (int i = 0; i < 23; i++) num += wrap_fast(phi[i + 1] - phi[i]);
-        g0 = num / (float)(HDZ_PILOTS[23] - HDZ_PILOTS[0]);
+        g0 = num / (float)(OFDM_PILOTS[23] - OFDM_PILOTS[0]);
         float32x4_t sre_v = vdupq_n_f32(0.0f), sim_v = vdupq_n_f32(0.0f), mag_v = vdupq_n_f32(0.0f);
         for (int i = 0; i < 24; i += 4) {
             const float32x4_t phv = wrap_fast_v4(vfmsq_n_f32(vld1q_f32(phi + i), vld1q_f32(g_lay.pil_k + i), g0));
@@ -2247,8 +2247,8 @@ static void fe_track(hdz_frontend_t *fe) {
 #else
         if (!fe->have_ref) {
             for (int i = 0; i < 24; i++) {
-                int j = g_lay.pil[i], f = (j + HDZ_N / 2) & (HDZ_N - 1);
-                float a = (float)(wph * (j - HDZ_N / 2));
+                int j = g_lay.pil[i], f = (j + OFDM_N / 2) & (OFDM_N - 1);
+                float a = (float)(wph * (j - OFDM_N / 2));
                 float cs = cosf(a), sn = sinf(a);
                 fe->pref[i].re = in->tr[f] * cs - in->ti[f] * sn;
                 fe->pref[i].im = in->tr[f] * sn + in->ti[f] * cs;
@@ -2256,21 +2256,21 @@ static void fe_track(hdz_frontend_t *fe) {
             fe->have_ref = 1;
         }
         for (int i = 0; i < 24; i++) {
-            int j = g_lay.pil[i], f = (j + HDZ_N / 2) & (HDZ_N - 1);
+            int j = g_lay.pil[i], f = (j + OFDM_N / 2) & (OFDM_N - 1);
             float pr = fe->pref[i].re, pi = fe->pref[i].im;
             float zr = in->tr[f] * pr + in->ti[f] * pi;
             float zi = in->ti[f] * pr - in->tr[f] * pi;
             float pp = pr * pr + pi * pi;
             mg[i] = sqrtf(zr * zr + zi * zi) / (pp + 1e-30f);
-            phi[i] = atan2_fast(zi, zr) + (float)wph * (float)(j - HDZ_N / 2);
+            phi[i] = atan2_fast(zi, zr) + (float)wph * (float)(j - OFDM_N / 2);
         }
         float num = 0.0f;
         for (int i = 0; i < 23; i++) num += wrap_fast(phi[i + 1] - phi[i]);
-        g0 = num / (float)(HDZ_PILOTS[23] - HDZ_PILOTS[0]);
+        g0 = num / (float)(OFDM_PILOTS[23] - OFDM_PILOTS[0]);
         float sre = 0.0f, sim = 0.0f, mag = 0.0f;
         for (int i = 0; i < 24; i++) {
             float sn, cs;
-            phi[i] = wrap_fast(phi[i] - g0 * (float)HDZ_PILOTS[i]);
+            phi[i] = wrap_fast(phi[i] - g0 * (float)OFDM_PILOTS[i]);
             sincos_fast(phi[i], &sn, &cs);
             sre += mg[i] * cs; sim += mg[i] * sn; mag += mg[i];
         }
@@ -2278,7 +2278,7 @@ static void fe_track(hdz_frontend_t *fe) {
         coherence = sqrtf(sre * sre + sim * sim) / (mag + 1e-30f);
         float sk = 0.0f, sa = 0.0f, skk = 0.0f, ska = 0.0f;
         for (int i = 0; i < 24; i++) {
-            float k = (float)HDZ_PILOTS[i], an = wrap_fast(phi[i] - c0);
+            float k = (float)OFDM_PILOTS[i], an = wrap_fast(phi[i] - c0);
             sk += k; sa += an; skk += k * k; ska += k * an;
         }
         g1 = (24.0f * ska - sk * sa) / (24.0f * skk - sk * sk);
@@ -2295,10 +2295,10 @@ static void fe_track(hdz_frontend_t *fe) {
         fe->asks_seen = asks;
         if (pilots_ask || eq_asks) {
             int at = 0; double bwr = 0.0, bwi = 0.0;
-            uint64_t base = fe->sym_t >= 8.0 * HDZ_T ? (uint64_t)fe->sym_t - 8u * HDZ_T : 0u;
+            uint64_t base = fe->sym_t >= 8.0 * OFDM_T ? (uint64_t)fe->sym_t - 8u * OFDM_T : 0u;
             if (fe_cp_start(fe, base, 8, &at, &bwr, &bwi, NULL)) {
-                int move = (at <= HDZ_T / 2) ? at : (at - HDZ_T);
-                if (abs(move) > (pilots_ask ? 8 : HDZ_CP)) {
+                int move = (at <= OFDM_T / 2) ? at : (at - OFDM_T);
+                if (abs(move) > (pilots_ask ? 8 : OFDM_CP)) {
                     const uint32_t mr = __atomic_load_n(&fe->moves_read, __ATOMIC_RELAXED);
                     uint32_t ref_m = fe->lock_moves > mr ? fe->lock_moves : mr;
                     if (fe->moves - ref_m < MOVES_UNREAD) {
@@ -2316,7 +2316,7 @@ static void fe_track(hdz_frontend_t *fe) {
         if (fe->bad >= HOLD_SYMS) { fe_unlock(fe); break; }
 
         const double B = wph - g;
-        const double A = -wph * (HDZ_N / 2) - c - g * CARRIER(0);
+        const double A = -wph * (OFDM_N / 2) - c - g * CARRIER(0);
         if (good) {
 #if defined(__aarch64__)
             const float32x4_t alpha = vdupq_n_f32(1.0f / 64.0f);
@@ -2346,12 +2346,12 @@ static void fe_track(hdz_frontend_t *fe) {
         }
 
         if (fe->sym_in > 0 && good && was_good)
-            fe->cfo += KF_LOOP * wrap_d(c - fe->last_c - 2.0 * M_PI * (w - fe->last_w) / HDZ_N) / (2.0 * M_PI) * fe->fs / HDZ_T;
+            fe->cfo += KF_LOOP * wrap_d(c - fe->last_c - 2.0 * M_PI * (w - fe->last_w) / OFDM_N) / (2.0 * M_PI) * fe->fs / OFDM_T;
         if (good) { fe->last_c = c; fe->last_w = w; }
 
-        double delta = good ? g * HDZ_N / (2.0 * M_PI) : 0.0;
+        double delta = good ? g * OFDM_N / (2.0 * M_PI) : 0.0;
         fe->drift -= KI_LOOP * delta;
-        fe->sym_t += HDZ_T + fe->drift - KP_LOOP * delta;
+        fe->sym_t += OFDM_T + fe->drift - KP_LOOP * delta;
 
         const uint64_t slot = fe->prod++;
         in->sym = fe->sym_in++;
@@ -2376,57 +2376,57 @@ static void fe_track(hdz_frontend_t *fe) {
     }
 }
 
-hdz_frontend_t *hdz_frontend_create(uint32_t in_hz, double offset_hz, int avg_cycles, hdz_band_t band) {
+ofdm_frontend_t *ofdm_frontend_create(uint32_t in_hz, double offset_hz, int avg_cycles, ofdm_band_t band) {
     layout_init();
-    hdz_fft_init();
+    ofdm_fft_init();
     void *mem = NULL;
-    if (posix_memalign(&mem, 64, sizeof(hdz_frontend_t)) != 0 || !mem) return NULL;
-    hdz_frontend_t *fe = (hdz_frontend_t *)mem;
+    if (posix_memalign(&mem, 64, sizeof(ofdm_frontend_t)) != 0 || !mem) return NULL;
+    ofdm_frontend_t *fe = (ofdm_frontend_t *)mem;
     memset(fe, 0, sizeof *fe);
     pthread_mutex_init(&fe->rot_mu, NULL);
     pthread_cond_init(&fe->rot_cv, NULL);
     pthread_mutex_init(&fe->q_mu, NULL);
     pthread_cond_init(&fe->q_cv, NULL);
     fe->band = band;
-    fe->fs = (double)hdz_band_msps(band) * 1e6;
-    fe->sp = fe->fs / HDZ_N;
+    fe->fs = (double)ofdm_band_msps(band) * 1e6;
+    fe->sp = fe->fs / OFDM_N;
     fe->offset_hz = offset_hz;
     fe->avg = 4 * (avg_cycles < 1 ? 1 : avg_cycles);
     fe->look = fe->avg / 2 - 1;
     fe->evm_acc = -1.0;
     fe->kept.at = PS_NONE;
 
-    if (hdz_resampler_init(&fe->rs, in_hz, offset_hz, band) < 0) { free(fe); return NULL; }
-    fe->rs_out_cap = hdz_resampler_capacity(&fe->rs, 4096);
-    fe->rs_out     = (hdz_cf_t *)malloc(fe->rs_out_cap * sizeof(hdz_cf_t));
+    if (ofdm_resampler_init(&fe->rs, in_hz, offset_hz, band) < 0) { free(fe); return NULL; }
+    fe->rs_out_cap = ofdm_resampler_capacity(&fe->rs, 4096);
+    fe->rs_out     = (ofdm_cf_t *)malloc(fe->rs_out_cap * sizeof(ofdm_cf_t));
 #if defined(__aarch64__)
-    fe->ring       = (hdz_cf16_t *)calloc(RING_SZ, sizeof(hdz_cf16_t));
+    fe->ring       = (ofdm_cf16_t *)calloc(RING_SZ, sizeof(ofdm_cf16_t));
 #else
-    fe->ring       = (hdz_cf_t *)calloc(RING_SZ, sizeof(hdz_cf_t));
+    fe->ring       = (ofdm_cf_t *)calloc(RING_SZ, sizeof(ofdm_cf_t));
 #endif
     fe->n_own      = (size_t)fe->look + 1u + 2u * EQ_Q;
     fe->own        = (eq_in_t *)calloc(fe->n_own, sizeof(eq_in_t));
-    fe->sq         = (hdz_cf_t *)calloc((size_t)fe->avg * 28u, sizeof(hdz_cf_t));
+    fe->sq         = (ofdm_cf_t *)calloc((size_t)fe->avg * 28u, sizeof(ofdm_cf_t));
     fe->win_ph     = (uint8_t *)calloc((size_t)fe->avg, 1);
     fe->kinds.came_n = (size_t)fe->look + 3u;
     fe->kinds.came = (came_t *)calloc(fe->kinds.came_n, sizeof(came_t));
-    fe->cells      = (uint8_t *)malloc(HDZ_MAX_STREAM);
+    fe->cells      = (uint8_t *)malloc(OFDM_MAX_STREAM);
     if (!fe->rs_out || !fe->ring || !fe->own || !fe->sq || !fe->win_ph || !fe->kinds.came || !fe->cells) {
-        hdz_frontend_destroy(fe);
+        ofdm_frontend_destroy(fe);
         return NULL;
     }
 
-    fe->vtx_mode.vote.mode = &HDZ_MODE_720P60;
-    fe->vtx_mode.told = (band == HDZ_BAND_NARROW) ? &HDZ_MODE_540P60 : NULL;
+    fe->vtx_mode.vote.mode = &OFDM_MODE_720P60;
+    fe->vtx_mode.told = (band == OFDM_BAND_NARROW) ? &OFDM_MODE_540P60 : NULL;
     fe->shown_mode = vm_mode(&fe->vtx_mode);
     ps_mode(&fe->picture, fe->shown_mode);
     fe->cycle = (1u << fe->shown_mode->long_every) - 1u;
     sk_reset(&fe->kinds);
-    hdz_datalink_init(&fe->dl);
+    ofdm_datalink_init(&fe->dl);
     return fe;
 }
 
-int hdz_frontend_start_thread(hdz_frontend_t *fe) {
+int ofdm_frontend_start_thread(ofdm_frontend_t *fe) {
     if (fe->threaded) return 0;
     if (pthread_create(&fe->eq_th, NULL, eq_thread, fe) != 0) return -1;
     if (pthread_create(&fe->rot_th, NULL, rot_thread, fe) != 0) {
@@ -2441,7 +2441,7 @@ int hdz_frontend_start_thread(hdz_frontend_t *fe) {
     return 0;
 }
 
-void hdz_frontend_drain(hdz_frontend_t *fe) {
+void ofdm_frontend_drain(ofdm_frontend_t *fe) {
     if (!fe->threaded) return;
     pthread_mutex_lock(&fe->rot_mu);
     pthread_cond_broadcast(&fe->rot_cv);
@@ -2461,7 +2461,7 @@ void hdz_frontend_drain(hdz_frontend_t *fe) {
     pthread_mutex_unlock(&fe->q_mu);
 }
 
-void hdz_frontend_destroy(hdz_frontend_t *fe) {
+void ofdm_frontend_destroy(ofdm_frontend_t *fe) {
     if (!fe) return;
     if (fe->threaded) {
         pthread_mutex_lock(&fe->rot_mu);
@@ -2480,7 +2480,7 @@ void hdz_frontend_destroy(hdz_frontend_t *fe) {
     pthread_cond_destroy(&fe->rot_cv);
     pthread_mutex_destroy(&fe->q_mu);
     pthread_cond_destroy(&fe->q_cv);
-    hdz_resampler_free(&fe->rs);
+    ofdm_resampler_free(&fe->rs);
     free(fe->rs_out);
     free(fe->ring);
     free(fe->own);
@@ -2492,28 +2492,28 @@ void hdz_frontend_destroy(hdz_frontend_t *fe) {
 }
 
 #if defined(__aarch64__)
-HDZ_FP16 static void cf32_to_cf16_scaled(const hdz_cf_t *restrict src, hdz_cf16_t *restrict dst, size_t n) {
-    const float32x4_t sc = vdupq_n_f32(HDZ_RING_F16_SCALE);
+OFDM_FP16 static void cf32_to_cf16_scaled(const ofdm_cf_t *restrict src, ofdm_cf16_t *restrict dst, size_t n) {
+    const float32x4_t sc = vdupq_n_f32(OFDM_RING_F16_SCALE);
     size_t i = 0;
     for (; i + 4 <= n; i += 4)
         vst1q_f16((float16_t *)(dst + i), vcombine_f16(vcvt_f16_f32(vmulq_f32(vld1q_f32(&src[i].re), sc)),
                                                        vcvt_f16_f32(vmulq_f32(vld1q_f32(&src[i + 2].re), sc))));
     for (; i < n; i++) {
-        dst[i].re = (float16_t)(src[i].re * HDZ_RING_F16_SCALE);
-        dst[i].im = (float16_t)(src[i].im * HDZ_RING_F16_SCALE);
+        dst[i].re = (float16_t)(src[i].re * OFDM_RING_F16_SCALE);
+        dst[i].im = (float16_t)(src[i].im * OFDM_RING_F16_SCALE);
     }
 }
 
-void hdz_frontend_push_resampled_f16(hdz_frontend_t *fe, const hdz_cf16_t *y, size_t rem,
-                                     hdz_frame_cb_t on_frame, void *ctx) {
+void ofdm_frontend_push_resampled_f16(ofdm_frontend_t *fe, const ofdm_cf16_t *y, size_t rem,
+                                     ofdm_frame_cb_t on_frame, void *ctx) {
     fe->on_frame = on_frame;
     fe->on_ctx = ctx;
     while (rem > 0) {
         size_t m = rem < 2048u ? rem : 2048u;
         size_t at = (size_t)(fe->ny & RING_MASK);
         size_t first = m < (RING_SZ - at) ? m : (RING_SZ - at);
-        memcpy(&fe->ring[at], y, first * sizeof(hdz_cf16_t));
-        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(hdz_cf16_t));
+        memcpy(&fe->ring[at], y, first * sizeof(ofdm_cf16_t));
+        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(ofdm_cf16_t));
         fe->ny += m; y += m; rem -= m;
 
         for (;;) {
@@ -2530,8 +2530,8 @@ void hdz_frontend_push_resampled_f16(hdz_frontend_t *fe, const hdz_cf16_t *y, si
 }
 #endif
 
-void hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t rem,
-                                 hdz_frame_cb_t on_frame, void *ctx) {
+void ofdm_frontend_push_resampled(ofdm_frontend_t *fe, const ofdm_cf_t *y, size_t rem,
+                                 ofdm_frame_cb_t on_frame, void *ctx) {
     fe->on_frame = on_frame;    /* the equalizer calls it, on its thread when it has one */
     fe->on_ctx = ctx;
     while (rem > 0) {
@@ -2544,8 +2544,8 @@ void hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t r
         cf32_to_cf16_scaled(y, &fe->ring[at], first);
         if (m > first) cf32_to_cf16_scaled(y + first, fe->ring, m - first);
 #else
-        memcpy(&fe->ring[at], y, first * sizeof(hdz_cf_t));
-        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(hdz_cf_t));
+        memcpy(&fe->ring[at], y, first * sizeof(ofdm_cf_t));
+        if (m > first) memcpy(fe->ring, y + first, (m - first) * sizeof(ofdm_cf_t));
 #endif
         fe->ny += m; y += m; rem -= m;
 
@@ -2562,9 +2562,9 @@ void hdz_frontend_push_resampled(hdz_frontend_t *fe, const hdz_cf_t *y, size_t r
     eq_flush_wake(fe);
 }
 
-static void fe_push_packed_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+static void fe_push_packed_direct(ofdm_frontend_t *fe, ofdm_resampler_t *rs,
                                   const uint8_t *src, size_t rem, unsigned shift, int mode,
-                                  hdz_frame_cb_t on_frame, void *ctx) {
+                                  ofdm_frame_cb_t on_frame, void *ctx) {
     fe->on_frame = on_frame;
     fe->on_ctx = ctx;
     while (rem > 0) {
@@ -2577,13 +2577,13 @@ static void fe_push_packed_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
                     m &= ~1u;
                 } else {
 #if defined(__aarch64__)
-                    hdz_cf16_t tmp[2];
+                    ofdm_cf16_t tmp[2];
                     const size_t n2 = rem >= 2u ? 2u : 1u;
-                    const size_t got = hdz_resampler_process_iq66_f16(rs, src, n2, shift, tmp);
+                    const size_t got = ofdm_resampler_process_iq66_f16(rs, src, n2, shift, tmp);
 #else
-                    hdz_cf_t tmp[2];
+                    ofdm_cf_t tmp[2];
                     const size_t n2 = rem >= 2u ? 2u : 1u;
-                    const size_t got = hdz_resampler_process_iq66(rs, src, n2, shift, tmp);
+                    const size_t got = ofdm_resampler_process_iq66(rs, src, n2, shift, tmp);
 #endif
                     for (size_t k = 0; k < got; k++) fe->ring[(size_t)((fe->ny + k) & RING_MASK)] = tmp[k];
                     fe->ny += got;
@@ -2593,21 +2593,21 @@ static void fe_push_packed_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
                 }
             }
 #if defined(__aarch64__)
-            const size_t got = hdz_resampler_process_iq66_f16(rs, src, m, shift, &fe->ring[at]);
+            const size_t got = ofdm_resampler_process_iq66_f16(rs, src, m, shift, &fe->ring[at]);
 #else
-            const size_t got = hdz_resampler_process_iq66(rs, src, m, shift, &fe->ring[at]);
+            const size_t got = ofdm_resampler_process_iq66(rs, src, m, shift, &fe->ring[at]);
 #endif
             fe->ny += got;
             src += (m >> 1) * 3u;
         } else {
 #if defined(__aarch64__)
             const size_t got = (mode == 2)
-                             ? hdz_resampler_process_iq88_f16(rs, src, m, shift, &fe->ring[at])
-                             : hdz_resampler_process_iq44_f16(rs, src, m, shift, &fe->ring[at]);
+                             ? ofdm_resampler_process_iq88_f16(rs, src, m, shift, &fe->ring[at])
+                             : ofdm_resampler_process_iq44_f16(rs, src, m, shift, &fe->ring[at]);
 #else
             const size_t got = (mode == 2)
-                             ? hdz_resampler_process_iq88(rs, src, m, shift, &fe->ring[at])
-                             : hdz_resampler_process_iq44(rs, src, m, shift, &fe->ring[at]);
+                             ? ofdm_resampler_process_iq88(rs, src, m, shift, &fe->ring[at])
+                             : ofdm_resampler_process_iq44(rs, src, m, shift, &fe->ring[at]);
 #endif
             fe->ny += got;
             src += m * (size_t)mode;
@@ -2628,42 +2628,42 @@ static void fe_push_packed_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
     eq_flush_wake(fe);
 }
 
-void hdz_frontend_push_iq44_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+void ofdm_frontend_push_iq44_direct(ofdm_frontend_t *fe, ofdm_resampler_t *rs,
                                    const uint8_t *iq44, size_t rem, unsigned shift,
-                                   hdz_frame_cb_t on_frame, void *ctx) {
+                                   ofdm_frame_cb_t on_frame, void *ctx) {
     fe_push_packed_direct(fe, rs, iq44, rem, shift, 1, on_frame, ctx);
 }
 
-void hdz_frontend_push_iq88_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+void ofdm_frontend_push_iq88_direct(ofdm_frontend_t *fe, ofdm_resampler_t *rs,
                                    const uint8_t *iq88, size_t rem, unsigned shift,
-                                   hdz_frame_cb_t on_frame, void *ctx) {
+                                   ofdm_frame_cb_t on_frame, void *ctx) {
     fe_push_packed_direct(fe, rs, iq88, rem, shift, 2, on_frame, ctx);
 }
 
-void hdz_frontend_push_iq66_direct(hdz_frontend_t *fe, hdz_resampler_t *rs,
+void ofdm_frontend_push_iq66_direct(ofdm_frontend_t *fe, ofdm_resampler_t *rs,
                                    const uint8_t *iq66, size_t rem, unsigned shift,
-                                   hdz_frame_cb_t on_frame, void *ctx) {
+                                   ofdm_frame_cb_t on_frame, void *ctx) {
     fe_push_packed_direct(fe, rs, iq66, rem, shift, 3, on_frame, ctx);
 }
 
-void hdz_frontend_set_row_cb(hdz_frontend_t *fe, hdz_row_cb_t on_row, void *ctx) {
+void ofdm_frontend_set_row_cb(ofdm_frontend_t *fe, ofdm_row_cb_t on_row, void *ctx) {
     if (!fe) return;
     fe->on_row = on_row;
     fe->row_ctx = ctx;
 }
 
-void hdz_frontend_push(hdz_frontend_t *fe, const int16_t *iq, size_t pairs,
-                       hdz_frame_cb_t on_frame, void *ctx) {
+void ofdm_frontend_push(ofdm_frontend_t *fe, const int16_t *iq, size_t pairs,
+                       ofdm_frame_cb_t on_frame, void *ctx) {
     while (pairs > 0) {
         size_t n = pairs < 4096u ? pairs : 4096u;
-        size_t got = hdz_resampler_process(&fe->rs, iq, n, fe->rs_out);
+        size_t got = ofdm_resampler_process(&fe->rs, iq, n, fe->rs_out);
         iq += 2 * n;
         pairs -= n;
-        hdz_frontend_push_resampled(fe, fe->rs_out, got, on_frame, ctx);
+        ofdm_frontend_push_resampled(fe, fe->rs_out, got, on_frame, ctx);
     }
 }
 
-void hdz_frontend_status(const hdz_frontend_t *fe, hdz_status_t *out) {
+void ofdm_frontend_status(const ofdm_frontend_t *fe, ofdm_status_t *out) {
     out->locked     = fe->locked;
     out->conj       = fe->conj;
     out->acq_d      = fe->acq_d;
@@ -2671,7 +2671,7 @@ void hdz_frontend_status(const hdz_frontend_t *fe, hdz_status_t *out) {
     out->acq_hole   = fe->acq_hole;
     out->acq_pil    = fe->acq_pil;
     out->carrier_hz = fe_carrier_hz(fe);
-    out->clock_ppm  = fe->drift / HDZ_T * 1e6;
+    out->clock_ppm  = fe->drift / OFDM_T * 1e6;
     out->evm_db     = fe->evm_acc >= 0.0 ? 10.0 * log10(fe->evm_acc) : 0.0;
     out->frames     = fe->frames;
     out->dropped    = fe->dropped;
@@ -2685,11 +2685,11 @@ void hdz_frontend_status(const hdz_frontend_t *fe, hdz_status_t *out) {
     out->wait_us    = fe->wait_us;
 }
 
-const hdz_osd_t *hdz_frontend_osd(const hdz_frontend_t *fe) {
+const ofdm_osd_t *ofdm_frontend_osd(const ofdm_frontend_t *fe) {
     return &fe->dl.osd;
 }
 
-void hdz_frontend_antenna_changed(hdz_frontend_t *fe) {
+void ofdm_frontend_antenna_changed(ofdm_frontend_t *fe) {
     if (!fe || !fe->locked) return;
     fe_fresh_symbols(fe);
     eq_reset(fe, 0, 1, ++fe->moves);
@@ -2699,14 +2699,14 @@ static float s2_own_const(const void *arg) {
     return *(const float *)arg;
 }
 
-void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
+void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
                               uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
                               const int16_t dl_iq[6], const uint8_t nib[448],
-                              hdz_frame_cb_t on_frame, void *ctx) {
+                              ofdm_frame_cb_t on_frame, void *ctx) {
     (void)sym_idx;
     if (!fe || !nib) return;
 
-    if (flags & 4u) { /* S2_HDZ_SYM_FLAG_LOCK_RESET */
+    if (flags & 4u) { /* S2_OFDM_SYM_FLAG_LOCK_RESET */
         fe->in_frame    = 0;
         fe->special_run = 0;
         fe->have_start  = 0;
@@ -2718,11 +2718,11 @@ void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, 
         fe->frame_sched = 0;
         fe->frame_syms  = fe->frame_bad = fe->frame_noise = 0;
         sk_reset(&fe->kinds);
-        hdz_datalink_reset(&fe->dl);
+        ofdm_datalink_reset(&fe->dl);
     }
 
     const uint64_t s = fe->eq_sym_in++;
-    const int good = (flags & 1u) != 0u; /* S2_HDZ_SYM_FLAG_GOOD */
+    const int good = (flags & 1u) != 0u; /* S2_OFDM_SYM_FLAG_GOOD */
     fe->bad = good ? 0 : (fe->bad + 1);
     if (good) {
         fe->locked = 1;
@@ -2736,7 +2736,7 @@ void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, 
     /* Unpack 889 4-bit 16-QAM nibbles into fe->eq_qcode[B0..END_BIN-1] and compute exact
      * full-carrier inner-ring share over all ~744 data carriers (eliminating 40-bin jitter). */
     uint32_t in_cnt = 0u;
-    for (int j = 0; j < HDZ_EQ_NB; j++) {
+    for (int j = 0; j < OFDM_EQ_NB; j++) {
         const uint8_t b = (j & 1) ? (uint8_t)(nib[j >> 1] >> 4) : (uint8_t)(nib[j >> 1] & 0x0fu);
         const int idx = B0 + j;
         fe->eq_qcode[idx] = b;
@@ -2747,12 +2747,12 @@ void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, 
                       : ((float)inner_q15 / 32768.0f);
 
     if (dl_iq) {
-        hdz_cf_t dlc[3];
+        ofdm_cf_t dlc[3];
         for (int i = 0; i < 3; i++) {
             dlc[i].re = (float)dl_iq[2 * i]     * (1.0f / 4096.0f);
             dlc[i].im = (float)dl_iq[2 * i + 1] * (1.0f / 4096.0f);
         }
-        hdz_datalink_push(&fe->dl, dlc);
+        ofdm_datalink_push(&fe->dl, dlc);
     }
 
     sk_came(&fe->kinds, s, band_pwr);
@@ -2770,7 +2770,7 @@ void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, 
         fe->dropped++;
     }
 
-    const hdz_mode_t *m = vm_mode(&fe->vtx_mode);
+    const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
     int deliver = 0;
     if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
         const int noise = inner > SK_NOISE;
@@ -2786,14 +2786,14 @@ void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, 
         }
 
         if (fe->on_row && !is_undecoded_mode(&fe->dl.osd)) {
-            const size_t rc = hdz_mode_row_cells(m);
+            const size_t rc = ofdm_mode_row_cells(m);
             while (fe->rows_emitted < m->rows && fe->n_cells >= (size_t)(fe->rows_emitted + 1) * rc) {
                 fe->on_row(fe->row_ctx, fe->rows_emitted, fe->cells + (size_t)fe->rows_emitted * rc, rc, m);
                 fe->rows_emitted++;
             }
         }
 
-        if (fe->n_cells >= hdz_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + HDZ_TAIL_END + 1u) {
+        if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
             if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
                 fe->dropped++;
@@ -2806,7 +2806,7 @@ void hdz_frontend_push_s2_pkt(hdz_frontend_t *fe, uint32_t sym_idx, uint8_t ph, 
 
     if (fe->dl.osd.packets != fe->told_packets) {
         fe->told_packets = fe->dl.osd.packets;
-        const hdz_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
+        const ofdm_mode_t *tm = told_mode_from_osd(&fe->dl.osd, fe->band);
         if (tm && vm_told(&fe->vtx_mode, tm)) {
             if (fe->in_frame) { fe->in_frame = 0; fe->dropped++; }
             fe_mode_changed(fe);

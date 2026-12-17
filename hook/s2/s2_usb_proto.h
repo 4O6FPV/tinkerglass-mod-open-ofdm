@@ -35,7 +35,7 @@
 #define S2_USB_OP_RXDFE_NCO_WRITE    19u /* a0=nco_step (0 & a1==0 restores stock), a1=force -> patches L1C 0x71016862 */
 #define S2_USB_OP_FFT_SLIP           20u /* mid-stream EP1 OUT: a0=(int32_t)delta_samps (adjusts FFT_STREAM rd_samp) */
 #define S2_USB_OP_SET_IQMC           21u /* a0=enable(0/1), a1=(w6<<16)|(w5&0xffff), a2=(w0<<16)|w4, a3=ant_mask(0=all) */
-#define S2_USB_OP_TELEM              22u /* query 80-byte live Sparrow2 HDZero front-end telemetry (extra_len=80) */
+#define S2_USB_OP_TELEM              22u /* query 80-byte live Sparrow2 OpenOFDM front-end telemetry (extra_len=80) */
 #define S2_USB_OP_AUTO_IQMC          23u /* local SHARERAM Gram-Schmidt IQMC cal for ANT2+ANT3 -> programs 0x731948f0 */
 #define S2_USB_OP_DEMOD_STREAM       24u /* Phase C autonomous 2-ant MRC demod -> 480 B/sym packed cells (12.2 MB/s) */
 #define S2_USB_OP_DEMOD_BATCH        25u /* Phase C zero-VTX silicon loopback: feed 2-ant IQ -> demod -> 480 B/sym */
@@ -47,10 +47,10 @@
 #define S2_FFT_FLAG_SHL3             (1u << 9)  /* run 16-bit SIMD <<3 (OP_VSHL3_16) before FFT (+18 dB SQNR) */
 #define S2_FFT_FLAG_AUTO_FE          (1u << 10) /* Phase B autonomous Sparrow2 AP front-end (AGC/CP/slip/NCO) */
 
-#define S2_HDZ_TELEM_ADDR            0x733f0100u
-#define S2_HDZ_TELEM_MAGIC           0x5332544du /* "S2TM" */
+#define S2_OFDM_TELEM_ADDR            0x733f0100u
+#define S2_OFDM_TELEM_MAGIC           0x5332544du /* "S2TM" */
 
-struct s2_hdz_telem {
+struct s2_ofdm_telem {
     uint32_t magic;         /* +0x00: "S2TM" */
     uint32_t seq;           /* +0x04: incremented every 32-sym (1.25 ms) control tick */
     uint32_t state;         /* +0x08: 0=IDLE, 1=ACQ, 2=TRACK */
@@ -73,19 +73,19 @@ struct s2_hdz_telem {
     uint32_t chunks_sent;   /* +0x4c: total 32-sym FFT chunks streamed */
 };
 
-_Static_assert(sizeof(struct s2_hdz_telem) == 80u, "s2_hdz_telem size");
+_Static_assert(sizeof(struct s2_ofdm_telem) == 80u, "s2_ofdm_telem size");
 
 /* Phase C compact per-OFDM-symbol demodulated output packet (480 B/sym = 12.27 MB/s @ 25,568 sym/s;
  * 32 symbols = 15,360 B = exact 15 x 1024 B USB 3.0 burst, zero ZLP, 8.5x smaller than FFT stream!). */
-#define S2_HDZ_SYM_PKT_MAGIC         0x5348u /* "SH" */
-#define S2_HDZ_SYM_FLAG_GOOD         (1u << 0)
-#define S2_HDZ_SYM_FLAG_2ANT_MRC     (1u << 1)
-#define S2_HDZ_SYM_FLAG_LOCK_RESET   (1u << 2)
+#define S2_OFDM_SYM_PKT_MAGIC         0x5348u /* "SH" */
+#define S2_OFDM_SYM_FLAG_GOOD         (1u << 0)
+#define S2_OFDM_SYM_FLAG_2ANT_MRC     (1u << 1)
+#define S2_OFDM_SYM_FLAG_LOCK_RESET   (1u << 2)
 
-struct s2_hdz_sym_pkt {
-    uint16_t magic;       /* +0x00: S2_HDZ_SYM_PKT_MAGIC (0x5348) */
+struct s2_ofdm_sym_pkt {
+    uint16_t magic;       /* +0x00: S2_OFDM_SYM_PKT_MAGIC (0x5348) */
     uint8_t  ph;          /* +0x02: scattered pilot comb phase (0..3) */
-    uint8_t  flags;       /* +0x03: S2_HDZ_SYM_FLAG_* */
+    uint8_t  flags;       /* +0x03: S2_OFDM_SYM_FLAG_* */
     uint32_t sym_idx;     /* +0x04: monotonic symbol index */
     uint16_t inner_q15;   /* +0x08: inner-ring share [0..32768] (QPSK header vs 16-QAM picture) */
     uint16_t evm_q15;     /* +0x0a: mean constellation err * 32768 */
@@ -97,7 +97,7 @@ struct s2_hdz_sym_pkt {
                            *        bit0=(re>0), bit1=(im>0), bit2=(|re|>0.67), bit3=(|im|>0.67) */
 };
 
-_Static_assert(sizeof(struct s2_hdz_sym_pkt) == 480u, "s2_hdz_sym_pkt size");
+_Static_assert(sizeof(struct s2_ofdm_sym_pkt) == 480u, "s2_ofdm_sym_pkt size");
 
 struct s2_usb_cmd {
     uint32_t magic;

@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * channels.c — HDZero FPV channel picker for the tinkerglass console, laid out like the HDZero goggles' own menu: a
- * dark status bar, a grey menu with red side rules, a sidebar (Scan Now, Raceband, Lowband) and the band's channel
- * grid (R1-R4 | R5-R8 | E1 F1 F2 F4, or L1-L4 | L5-L8) with each channel's status mark and signal bars. Drawn with
- * our own code (layout and colours only; none of HDZero's images).
+ * channels.c — OpenOFDM channel picker for the tinkerglass console: a dark status bar, a grey menu panel with red
+ * side rules, a sidebar (Scan Now, Raceband, Lowband) and the band's channel grid (R1-R4 | R5-R8 | E1 F1 F2 F4, or
+ * L1-L4 | L5-L8) with each channel's status mark and signal bars. Drawn entirely with our own code and primitives.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -17,14 +16,14 @@
 #include <unistd.h>
 
 #include "tg_contract.h"
-#include "tg_hdzero_contract.h"
+#include "tg_open_ofdm_contract.h"
 #include "tg_ui.h"
 #include "tgc.h"
-#include "view/hdz_channels.h"
+#include "view/ofdm_channels.h"
 
-#define NUM_CH HDZ_NUM_CH
+#define NUM_CH OFDM_NUM_CH
 
-/* the HDZero goggles' palette */
+/* UI colour palette */
 #define C_BAR    0xff131313u
 #define C_PANEL  0xff202020u
 #define C_RULE   0xffff0000u
@@ -38,11 +37,11 @@
 
 typedef struct {
     int dbm;
-    int hit;        /* 0 = none, 1 = HDZ narrow (17M), 2 = HDZ wide (27M) */
+    int hit;        /* 0 = none, 1 = OFDM narrow (17M), 2 = OFDM wide (27M) */
     int scanned;
 } ch_row_t;
 
-/* the two band pages, column by column as the goggles show them; a label not in HDZ_CH is below the radio's range */
+/* the two band pages, column by column as the goggles show them; a label not in OFDM_CH is below the radio's range */
 static const char *const PAGE[2][3][4] = {
     { { "R1", "R2", "R3", "R4" }, { "R5", "R6", "R7", "R8" }, { "E1", "F1", "F2", "F4" } },
     { { "L1", "L2", "L3", "L4" }, { "L5", "L6", "L7", "L8" }, { NULL, NULL, NULL, NULL } },
@@ -52,15 +51,15 @@ static const char *const SIDE[3] = { "Scan Now", "Raceband", "Lowband" };
 
 static int ch_of_label(const char *l) {
     if (!l) return -1;
-    for (int i = 0; i < NUM_CH; i++) if (strcmp(HDZ_CH[i].label, l) == 0) return i;
+    for (int i = 0; i < NUM_CH; i++) if (strcmp(OFDM_CH[i].label, l) == 0) return i;
     return -1;
 }
 
 static int read_saved_freq(const char *conf_path) {
     char buf[512];
-    if (tgc_read(conf_path, buf, sizeof buf) < 0) return TG_HDZERO_DEFAULT_FREQ;
+    if (tgc_read(conf_path, buf, sizeof buf) < 0) return TG_OPEN_OFDM_DEFAULT_FREQ;
     const char *p = strstr(buf, "freq_mhz=");
-    return p ? atoi(p + 9) : TG_HDZERO_DEFAULT_FREQ;
+    return p ? atoi(p + 9) : TG_OPEN_OFDM_DEFAULT_FREQ;
 }
 
 static void save_freq(const char *conf_path, const char *label, int freq_mhz) {
@@ -84,7 +83,7 @@ static void read_mod_cfg(const char *cfg_path, char *band, size_t blen, int *gai
     if (op) *osd = atoi(op + 4);
 }
 
-/* rows[] in HDZ_CH order; returns how many channels the file had */
+/* rows[] in OFDM_CH order; returns how many channels the file had */
 static int load_rows(ch_row_t rows[NUM_CH], const char *scan_path) {
     for (int i = 0; i < NUM_CH; i++) rows[i] = (ch_row_t){ .dbm = -120 };
     char buf[4096];
@@ -95,7 +94,7 @@ static int load_rows(ch_row_t rows[NUM_CH], const char *scan_path) {
         if (eol) *eol = 0;
         char lbl[16]; int fq = 0, dbm = -120, hit = 0; double c17 = 0, c27 = 0;
         if (sscanf(p, "%15s %d %d %lf %lf %d", lbl, &fq, &dbm, &c17, &c27, &hit) >= 3) {
-            int i = hdz_ch_index(fq);
+            int i = ofdm_ch_index(fq);
             if (i >= 0) { rows[i] = (ch_row_t){ .dbm = dbm, .hit = hit, .scanned = 1 }; got++; }
         }
         if (!eol) break;
@@ -154,17 +153,17 @@ static void draw_cell(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH], i
         tg_ui_outline(ui, x, y, CELL_W, CELL_H, 0, 3, C_WHITE);
     }
     const ch_row_t *row = i >= 0 ? &rows[i] : NULL;
-    /* status mark: green HDZero narrow, amber HDZero wide, grey nothing (yet) */
+    /* status mark: green OpenOFDM narrow, amber OpenOFDM wide, grey nothing (yet) */
     uint32_t mark = !row ? C_DIM : row->hit == 1 ? C_GREEN : row->hit == 2 ? C_AMBER : row->scanned ? C_GREY : C_DIM;
     tg_ui_rect(ui, x + 22, y + 30, 30, 30, 0, mark);
     const int lw = tg_ui_text(ui, TG_FONT_TITLE, x + 72, y + 18, lbl, row ? C_WHITE : C_DIM);
     char s[48];
     if (!row) snprintf(s, sizeof s, "below range");
-    else if (row->scanned) snprintf(s, sizeof s, "%d MHz  %d dBm", HDZ_CH[i].freq_mhz, row->dbm);
-    else snprintf(s, sizeof s, "%d MHz", HDZ_CH[i].freq_mhz);
+    else if (row->scanned) snprintf(s, sizeof s, "%d MHz  %d dBm", OFDM_CH[i].freq_mhz, row->dbm);
+    else snprintf(s, sizeof s, "%d MHz", OFDM_CH[i].freq_mhz);
     tg_ui_text(ui, TG_FONT_SMALL, x + 72, y + 84, s, row ? C_GREY : C_DIM);
     if (row) draw_bars(ui, x + CELL_W - 92, y + 24, level_of(row));
-    if (row && HDZ_CH[i].freq_mhz == v->saved_freq)
+    if (row && OFDM_CH[i].freq_mhz == v->saved_freq)
         tg_ui_text(ui, TG_FONT_SMALL, x + 72 + lw + 14, y + 36, "last", C_GREY);
 }
 
@@ -174,9 +173,9 @@ static void draw(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH]) {
 
     /* status bar */
     tg_ui_rect(ui, 0, 0, TG_UI_W, BAR_H, 0, C_BAR);
-    tg_ui_text(ui, TG_FONT_TITLE, 40, (BAR_H - tg_ui_line_height(ui, TG_FONT_TITLE)) / 2, "HDZERO", C_WHITE);
+    tg_ui_text(ui, TG_FONT_TITLE, 40, (BAR_H - tg_ui_line_height(ui, TG_FONT_TITLE)) / 2, "OPENOFDM", C_WHITE);
     const int ty = (BAR_H - tg_ui_line_height(ui, TG_FONT_BODY)) / 2;
-    snprintf(s, sizeof s, "RF: HDZero %s", hdz_ch_label(v->saved_freq));
+    snprintf(s, sizeof s, "RF: OpenOFDM %s", ofdm_ch_label(v->saved_freq));
     tg_ui_text(ui, TG_FONT_BODY, 420, ty, s, C_WHITE);
     snprintf(s, sizeof s, "Mode: %s",
              strcmp(v->band, "wide") == 0 ? "Wide 27M" :
@@ -238,7 +237,7 @@ static void grid_enter(view_t *v) {
     for (int c = 0; c < PAGE_COLS[v->page]; c++)
         for (int r = 0; r < 4; r++) {
             int i = ch_of_label(PAGE[v->page][c][r]);
-            if (i >= 0 && HDZ_CH[i].freq_mhz == v->saved_freq) { v->col = c; v->row = r; }
+            if (i >= 0 && OFDM_CH[i].freq_mhz == v->saved_freq) { v->col = c; v->row = r; }
         }
 }
 
@@ -249,7 +248,7 @@ static void grid_to_channel(view_t *v, int ch) {
                 if (ch_of_label(PAGE[p][c][r]) == ch) { v->page = p; v->focus = 1; v->col = c; v->row = r; return; }
 }
 
-/* The scan in a child; its results file grows a line a channel (hdzero_view scan writes <out>.tmp as it goes) */
+/* The scan in a child; its results file grows a line a channel (open_ofdm_view scan writes <out>.tmp as it goes) */
 static void do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *scan_path) {
     char tmp[300], gain_s[16];
     snprintf(tmp, sizeof tmp, "%s.tmp", scan_path);
@@ -257,8 +256,8 @@ static void do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *sca
     unlink(tmp);
     pid_t pid = fork();
     if (pid == 0) {
-        const char *bin = TG_PATH_CURRENT "/mods/hdzero/bin/hdzero_view";
-        execl(bin, "hdzero_view", "scan", "--gain", gain_s, "--out", scan_path, (char *)NULL);
+        const char *bin = TG_PATH_CURRENT "/mods/open_ofdm/bin/open_ofdm_view";
+        execl(bin, "open_ofdm_view", "scan", "--gain", gain_s, "--out", scan_path, (char *)NULL);
         _exit(127);
     }
     if (pid < 0) { snprintf(v->status, sizeof v->status, "Scan failed to start"); return; }
@@ -281,8 +280,8 @@ static void do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *sca
     for (int i = 0; i < NUM_CH; i++)
         if (rows[i].hit) { found++; if (best < 0 || rows[i].dbm > rows[best].dbm) best = i; }
     if (!got) snprintf(v->status, sizeof v->status, "Scan stopped");
-    else if (!found) snprintf(v->status, sizeof v->status, "Scanning done: no HDZero signal found");
-    else snprintf(v->status, sizeof v->status, "Scanning done: %d HDZero found", found);
+    else if (!found) snprintf(v->status, sizeof v->status, "Scanning done: no OpenOFDM signal found");
+    else snprintf(v->status, sizeof v->status, "Scanning done: %d OpenOFDM found", found);
     if (best >= 0) grid_to_channel(v, best);
 }
 
@@ -291,27 +290,27 @@ int main(void) {
     const char *cfg_file = getenv("TG_CONFIG_FILE");
     char conf_path[256] = "", scan_path[256] = "";
     if (data_dir && data_dir[0]) {
-        snprintf(conf_path, sizeof conf_path, "%s/%s", data_dir, TG_HDZERO_CONF_FILE);
+        snprintf(conf_path, sizeof conf_path, "%s/%s", data_dir, TG_OPEN_OFDM_CONF_FILE);
         snprintf(scan_path, sizeof scan_path, "%s/scan-results.txt", data_dir);
     } else {
-        snprintf(scan_path, sizeof scan_path, "/tmp/hdzero-scan.txt");
+        snprintf(scan_path, sizeof scan_path, "/tmp/open_ofdm-scan.txt");
     }
 
     char band[16]; int gain = 12, osd = 1;
     read_mod_cfg(cfg_file, band, sizeof band, &gain, &osd);
-    view_t v = { .saved_freq = conf_path[0] ? read_saved_freq(conf_path) : TG_HDZERO_DEFAULT_FREQ,
+    view_t v = { .saved_freq = conf_path[0] ? read_saved_freq(conf_path) : TG_OPEN_OFDM_DEFAULT_FREQ,
                  .gain = gain, .band = band, .total = NUM_CH };
     ch_row_t rows[NUM_CH];
     v.done = load_rows(rows, scan_path);
     snprintf(v.status, sizeof v.status, v.done ? "Last scan" : "Scan Ready");
 
     /* start on the last channel's page, in the grid */
-    const int last = hdz_ch_index(v.saved_freq);
+    const int last = ofdm_ch_index(v.saved_freq);
     if (last >= 0) grid_to_channel(&v, last);
     else grid_enter(&v);
     v.side = v.page + 1;
 
-    tg_ui *ui = tg_ui_open("hdzero_channels");
+    tg_ui *ui = tg_ui_open("open_ofdm_channels");
     if (!ui) return 1;
     tg_ui_key_sounds(ui);
 
@@ -343,14 +342,14 @@ int main(void) {
     if (launch < 0) return 0;
     if (rows[launch].hit == 1) snprintf(band, sizeof band, "narrow");
     else if (rows[launch].hit == 2) snprintf(band, sizeof band, "wide");
-    if (conf_path[0]) save_freq(conf_path, HDZ_CH[launch].label, HDZ_CH[launch].freq_mhz);
+    if (conf_path[0]) save_freq(conf_path, OFDM_CH[launch].label, OFDM_CH[launch].freq_mhz);
 
     char freq_s[16], gain_s[16], osd_s[8];
-    snprintf(freq_s, sizeof freq_s, "%d", HDZ_CH[launch].freq_mhz);
+    snprintf(freq_s, sizeof freq_s, "%d", OFDM_CH[launch].freq_mhz);
     snprintf(gain_s, sizeof gain_s, "%d", gain);
     snprintf(osd_s, sizeof osd_s, "%d", osd);
 
-    const char *bin = TG_PATH_CURRENT "/mods/hdzero/bin/hdzero_view";
-    execl(bin, "hdzero_view", "-f", freq_s, "--band", band, "--gain", gain_s, "--osd", osd_s, (char *)NULL);
+    const char *bin = TG_PATH_CURRENT "/mods/open_ofdm/bin/open_ofdm_view";
+    execl(bin, "open_ofdm_view", "-f", freq_s, "--band", band, "--gain", gain_s, "--osd", osd_s, (char *)NULL);
     return 1;
 }

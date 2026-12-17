@@ -1,19 +1,19 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * s2_radio.h — USB 3.0 (1209:5332) client for standalone Sparrow2 Phase C demodulator (ap_hdz + cp_hdz).
+ * s2_radio.h — USB 3.0 (1209:5332) client for standalone Sparrow2 Phase C demodulator (ap_ofdm + cp_ofdm).
  *
- * Streams 480 B/symbol `struct s2_hdz_sym_pkt` (~12.27 MB/s @ 27 MS/s) from Sparrow2 AP + CEVA-XC DSP,
+ * Streams 480 B/symbol `struct s2_ofdm_sym_pkt` (~12.27 MB/s @ 27 MS/s) from Sparrow2 AP + CEVA-XC DSP,
  * leaving the host CPU to perform only lightweight frame timing, Viterbi OSD, and NV12 IDCT.
  */
-#ifndef HDZ_S2_RADIO_H
-#define HDZ_S2_RADIO_H
+#ifndef OFDM_S2_RADIO_H
+#define OFDM_S2_RADIO_H
 
 #include <stddef.h>
 #include <stdint.h>
 #include "../hook/s2/s2_usb_proto.h"
 
 #define S2_DEMOD_CHUNK_SYMS 32u
-#define S2_DEMOD_CHUNK_SZ   (S2_DEMOD_CHUNK_SYMS * sizeof(struct s2_hdz_sym_pkt)) /* 15,360 B */
+#define S2_DEMOD_CHUNK_SZ   (S2_DEMOD_CHUNK_SYMS * sizeof(struct s2_ofdm_sym_pkt)) /* 15,360 B */
 
 typedef struct {
     uint64_t chunks;
@@ -28,7 +28,7 @@ typedef struct {
     int      failed;
 } s2_radio_stats_t;
 
-/* Non-intrusive sysfs probe: returns 1 if standalone ap_hdz (1209:5332) is currently enumerated. */
+/* Non-intrusive sysfs probe: returns 1 if standalone ap_ofdm (1209:5332) is currently enumerated. */
 int s2_radio_present(void);
 
 /* Open USB 3.0 device, verify CP IPC ready, upload clean-room dsp_boot.bin & dsp_rpc.bin,
@@ -39,7 +39,7 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path);
  * optional Gram-Schmidt HW IQMC, and +500 kHz lock-free atomic RXDFE NCO). Call while stopped. */
 int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int use_nco, int do_iqmc);
 
-/* Start continuous Phase C demodulation streaming (`struct s2_hdz_sym_pkt` x 32 per URB). */
+/* Start continuous Phase C demodulation streaming (`struct s2_ofdm_sym_pkt` x 32 per URB). */
 int s2_radio_start(int two_ant, int auto_fe);
 
 /* Non-blocking mid-stream gain latch (when auto_fe == 0 or manual override). */
@@ -47,12 +47,12 @@ int s2_radio_gain(int gain_db, int two_ant);
 
 /* Pop next 32-symbol chunk (returns pointer to S2_DEMOD_CHUNK_SYMS packets, or NULL on timeout).
  * Pointer stays valid until s2_radio_done(). */
-const struct s2_hdz_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count);
+const struct s2_ofdm_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count);
 void s2_radio_done(void);
 
 /* Read current host + AP telemetry snapshot. */
 void s2_radio_stats(s2_radio_stats_t *out);
-int  s2_radio_telem(struct s2_hdz_telem *out);
+int  s2_radio_telem(struct s2_ofdm_telem *out);
 
 /* Stop streaming cleanly (mid-stream stop + URB reap + final AP stats query). */
 void s2_radio_stop(void);
@@ -60,4 +60,4 @@ void s2_radio_stop(void);
 /* Stop streaming, restore stock NCO/resampler/filter, exit AMT mode, halt DSP, and close USB. */
 void s2_radio_close(void);
 
-#endif /* HDZ_S2_RADIO_H */
+#endif /* OFDM_S2_RADIO_H */

@@ -9,8 +9,8 @@
  *
  * Pure integer + Thumb-2 SIMD: zero floating point, zero libc, bit-identical host fallback.
  */
-#ifndef TG_HDZERO_AP_MRC4_H
-#define TG_HDZERO_AP_MRC4_H
+#ifndef TG_OPEN_OFDM_AP_MRC4_H
+#define TG_OPEN_OFDM_AP_MRC4_H
 
 #ifndef IQP_NO_STDINT
 #include <stdint.h>
@@ -344,4 +344,4 @@ static inline uint32_t ap_mrc4_combine(const ap_mrc4_t *m, const uint32_t *ring_
     return ap_mrc4_combine_packed(&m->wr01, ring_base, ring_len, rd_bytes, n_in, dst_linear);
 }
 
-#endif /* TG_HDZERO_AP_MRC4_H */
+#endif /* TG_OPEN_OFDM_AP_MRC4_H */

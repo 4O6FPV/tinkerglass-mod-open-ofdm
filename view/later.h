@@ -3,8 +3,8 @@
  * Small files and log lines written on a dedicated low-priority thread so flash
  * stalls never delay the real-time radio or decoder threads.
  */
-#ifndef TG_HDZ_LATER_H
-#define TG_HDZ_LATER_H
+#ifndef TG_OFDM_LATER_H
+#define TG_OFDM_LATER_H
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -99,4 +99,4 @@ static void later_stop(void) {
     sem_destroy(&g_later.sem);
     g_later.running = 0;
 }
-#endif /* TG_HDZ_LATER_H */
+#endif /* TG_OFDM_LATER_H */

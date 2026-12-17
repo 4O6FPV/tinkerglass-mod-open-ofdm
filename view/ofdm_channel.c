@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Comb pilot channel estimation & interpolation (ported from fpvDROID native/dsp/hdz/channel.cpp). */
-#include "hdz_channel.h"
+#include "ofdm_channel.h"
 #include <math.h>
 #include <string.h>
 #if defined(__aarch64__)
@@ -82,8 +82,8 @@ static inline float32x4_t neon_sqrt1(float32x4_t x) {
 }
 #endif
 
-void hdz_channel_gain(const float *h2r, const float *h2i, const float *cnt,
-                      float dc, hdz_band_t band, float noise_pw,
+void ofdm_channel_gain(const float *h2r, const float *h2i, const float *cnt,
+                      float dc, ofdm_band_t band, float noise_pw,
                       float *amp, float *ur, float *ui,
                       float *g_re, float *g_im, float *a2) {
 #if defined(__aarch64__)

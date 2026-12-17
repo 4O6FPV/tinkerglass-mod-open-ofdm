@@ -13,7 +13,7 @@
  *   4. Per-chunk (1.25 ms / 32-symbol) early/on-time/late (-4/0/+4) CP timing tracker
  *      with 2-tick persistence and even +-2 sample slips + damped quantized live RXDFE
  *      NCO CFO tracking (patches L1C ITCM 0x71016862..0x71016869 with zero re-tune).
- *   5. Publishes 80-byte struct s2_hdz_telem at S2_HDZ_TELEM_ADDR (0x733f0100).
+ *   5. Publishes 80-byte struct s2_ofdm_telem at S2_OFDM_TELEM_ADDR (0x733f0100).
  *
  * Strictly receive-only (never touches TXDFE 0x52080000..0x5209ffff) and strictly volatile.
  */
@@ -27,10 +27,10 @@
 #include "s2_l1c_amt.h"
 #include "s2_usb_proto.h"
 
-/* HDZero OFDM constants at 27.000 MSPS */
-#define S2_HDZ_NFFT         1024u
-#define S2_HDZ_CP           32u
-#define S2_HDZ_TSYM         1056u
+/* OpenOFDM OFDM constants at 27.000 MSPS */
+#define S2_OFDM_NFFT         1024u
+#define S2_OFDM_CP           32u
+#define S2_OFDM_TSYM         1056u
 
 /* Tuned AGC constants matching s2_loop_sim.py (wide 9 dB deadband prevents +-2 dB step ping-pong!) */
 #define S2_AGC_TARGET_RMS   280u
@@ -47,7 +47,7 @@
 #define S2_AGC_SETTLE_TICKS 32u   /* 32 * 1.25 ms = 40 ms SPI settle hold (zero ping-pong!) */
 
 /* CP coherence threshold in Q10 (380/1024 ~= 0.371, >5.5 sigma above 128-tap thermal noise):
- * locks real HDZero signals down to ~0 dB SNR while completely blocking false noise slips/CFO */
+ * locks real OpenOFDM signals down to ~0 dB SNR while completely blocking false noise slips/CFO */
 #define S2_CP_COH_LOCK_Q10  380u
 
 struct s2_agc_ch {
@@ -88,11 +88,11 @@ struct s2_auto_fe {
 };
 
 /* Static BSS fold buffers for 4x-faster O(N/2) even-offset CP acquisition (6.3 KiB in AP DTCM) */
-#define S2_HDZ_HALF_TSYM    (S2_HDZ_TSYM / 2u) /* 528 even offsets */
-#define S2_HDZ_HALF_CP      (S2_HDZ_CP / 2u)   /* 16 even CP taps */
-static int32_t g_s2_fe_fold_re[S2_HDZ_HALF_TSYM];
-static int32_t g_s2_fe_fold_im[S2_HDZ_HALF_TSYM];
-static int32_t g_s2_fe_fold_en[S2_HDZ_HALF_TSYM];
+#define S2_OFDM_HALF_TSYM    (S2_OFDM_TSYM / 2u) /* 528 even offsets */
+#define S2_OFDM_HALF_CP      (S2_OFDM_CP / 2u)   /* 16 even CP taps */
+static int32_t g_s2_fe_fold_re[S2_OFDM_HALF_TSYM];
+static int32_t g_s2_fe_fold_im[S2_OFDM_HALF_TSYM];
+static int32_t g_s2_fe_fold_en[S2_OFDM_HALF_TSYM];
 
 /* Freestanding 64-bit unsigned/signed division (zero libgcc/__aeabi_* runtime deps) */
 static inline uint64_t s2_udiv64(uint64_t n, uint64_t d)
@@ -146,7 +146,7 @@ static inline uint32_t s2_abs32(int32_t v)
 }
 
 /*
- * Fast pure-integer atan2(im, re) -> HDZero CP CFO in Hz (range [-13184..+13184 Hz]).
+ * Fast pure-integer atan2(im, re) -> OpenOFDM CP CFO in Hz (range [-13184..+13184 Hz]).
  * Uses rational/polynomial first-octant approximation accurate to < 16 Hz across all 360 deg:
  *   atan(r) / (pi/4) ~= r * (1.2732 - 0.2732 * r)  for r in [0..1]
  *   pi rad = 131072 Q15-octant units = 27,000,000 / (2 * 1024) = 13,183.59 Hz.
@@ -399,8 +399,8 @@ static inline int s2_agc_ch_tick(struct s2_agc_ch *ch, uint32_t rms, uint32_t pe
 static inline void s2_auto_fe_publish_telem(const struct s2_auto_fe *fe,
                                             uint32_t overruns, uint32_t dsp_us, uint32_t chunks_sent)
 {
-    volatile struct s2_hdz_telem *tm = (volatile struct s2_hdz_telem *)(uintptr_t)S2_HDZ_TELEM_ADDR;
-    tm->magic        = S2_HDZ_TELEM_MAGIC;
+    volatile struct s2_ofdm_telem *tm = (volatile struct s2_ofdm_telem *)(uintptr_t)S2_OFDM_TELEM_ADDR;
+    tm->magic        = S2_OFDM_TELEM_MAGIC;
     tm->seq          = fe->seq;
     tm->state        = fe->state;
     tm->gain_a2      = fe->agc_a2.gain_db;
@@ -525,7 +525,7 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
 /*
  * Fast 4-symbol even-strided CP-boundary acquisition (<0.18 ms on CM7 @ 416 MHz).
  * Expects RXDFE ring to hold >= 5 * 1056 = 5,280 samples ahead of `base_samp`.
- * Locks `*rd_samp` to the exact even-aligned HDZero symbol boundary, advances `*rd_samp`
+ * Locks `*rd_samp` to the exact even-aligned OpenOFDM symbol boundary, advances `*rd_samp`
  * by exact multiples of 1056 so it sits cleanly behind live `wr_samp` (zero overrun!),
  * and snaps live RXDFE NCO when CP coherence >= 420/1024 and active RMS >= 35 LSB.
  */
@@ -533,7 +533,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
                                      uint32_t ring_mask, uint32_t base_samp,
                                      uint32_t *rd_samp, uint32_t wr_samp)
 {
-    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, 4u * S2_HDZ_TSYM);
+    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, 4u * S2_OFDM_TSYM);
 
     /* Choose stronger active antenna (0=ANT2, 1=ANT3) */
     uint32_t aw = 0u;
@@ -543,7 +543,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         aw = 1u;
     }
 
-    for (uint32_t j = 0u; j < S2_HDZ_HALF_TSYM; j++) {
+    for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
         g_s2_fe_fold_re[j] = 0;
         g_s2_fe_fold_im[j] = 0;
         g_s2_fe_fold_en[j] = 0;
@@ -551,11 +551,11 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
 
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
     for (uint32_t sym = 0u; sym < 4u; sym++) {
-        uint32_t sbase = base_samp + sym * S2_HDZ_TSYM;
-        for (uint32_t j = 0u; j < S2_HDZ_HALF_TSYM; j++) {
+        uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
+        for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
             uint32_t m    = j << 1;
             uint32_t idx0 = (sbase + m) & ring_mask;
-            uint32_t idx1 = (sbase + m + S2_HDZ_NFFT) & ring_mask;
+            uint32_t idx1 = (sbase + m + S2_OFDM_NFFT) & ring_mask;
             uint32_t w0   = ring[(idx0 << 1) + aw];
             uint32_t w1   = ring[(idx1 << 1) + aw];
             int32_t a0 = (int16_t)(w0 & 0xffffu), b0 = (int16_t)(w0 >> 16);
@@ -568,7 +568,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
 
     /* Running 16-tap circular boxcar over 528 even offsets (= 32-sample CP, 128-bit DDMA aligned) */
     int64_t sr = 0LL, si = 0LL, se = 0LL;
-    for (uint32_t k = 0u; k < S2_HDZ_HALF_CP; k++) {
+    for (uint32_t k = 0u; k < S2_OFDM_HALF_CP; k++) {
         sr += g_s2_fe_fold_re[k];
         si += g_s2_fe_fold_im[k];
         se += g_s2_fe_fold_en[k];
@@ -577,7 +577,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     uint64_t best_m2  = 0ULL;
     int64_t  best_re  = 0LL, best_im = 0LL, best_en = 1LL;
     uint32_t best_off = 0u;
-    for (uint32_t j = 0u; j < S2_HDZ_HALF_TSYM; j++) {
+    for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
         int64_t sr_s = sr >> 4, si_s = si >> 4;
         uint64_t m2 = (uint64_t)(sr_s * sr_s + si_s * si_s);
         if (m2 > best_m2) {
@@ -587,8 +587,8 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             best_en  = (se > 16LL) ? (se >> 4) : 1LL;
             best_off = j << 1;
         }
-        uint32_t add_j = j + S2_HDZ_HALF_CP;
-        if (add_j >= S2_HDZ_HALF_TSYM) add_j -= S2_HDZ_HALF_TSYM;
+        uint32_t add_j = j + S2_OFDM_HALF_CP;
+        if (add_j >= S2_OFDM_HALF_TSYM) add_j -= S2_OFDM_HALF_TSYM;
         sr += (int64_t)g_s2_fe_fold_re[add_j] - (int64_t)g_s2_fe_fold_re[j];
         si += (int64_t)g_s2_fe_fold_im[add_j] - (int64_t)g_s2_fe_fold_im[j];
         se += (int64_t)g_s2_fe_fold_en[add_j] - (int64_t)g_s2_fe_fold_en[j];
@@ -611,9 +611,9 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             wr_samp = ((wr_now - ring_base) >> 3) & ring_mask;
         }
         uint32_t lag = (wr_samp - locked) & ring_mask;
-        if (lag > 4u * S2_HDZ_TSYM && lag < (ring_mask >> 1)) {
-            uint32_t skip_syms = (lag - 2u * S2_HDZ_TSYM) / S2_HDZ_TSYM;
-            locked = (locked + skip_syms * S2_HDZ_TSYM) & ring_mask;
+        if (lag > 4u * S2_OFDM_TSYM && lag < (ring_mask >> 1)) {
+            uint32_t skip_syms = (lag - 2u * S2_OFDM_TSYM) / S2_OFDM_TSYM;
+            locked = (locked + skip_syms * S2_OFDM_TSYM) & ring_mask;
         }
         *rd_samp = locked;
         int32_t cfo_est = s2_atan2_cfo_hz(best_re, best_im);
@@ -637,10 +637,10 @@ static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_m
     int64_t sr = 0LL, si = 0LL;
     uint64_t se = 0ULL;
     for (uint32_t s = 0u; s < 32u; s += 4u) {
-        uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_HDZ_TSYM) + delta);
-        for (uint32_t k = 0u; k < S2_HDZ_CP; k += 2u) {
+        uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
+        for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
             uint32_t idx0 = (sbase + k) & ring_mask;
-            uint32_t idx1 = (sbase + k + S2_HDZ_NFFT) & ring_mask;
+            uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
             uint32_t w0   = ring[(idx0 << 1) + aw];
             uint32_t w1   = ring[(idx1 << 1) + aw];
             int32_t a0 = (int16_t)(w0 & 0xffffu), b0 = (int16_t)(w0 >> 16);
@@ -660,7 +660,7 @@ static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_m
  *   1. Independent per-antenna hysteresis AGC (ANT2 + ANT3, target 280 LSB, one-shot 0x000100ac).
  *   2. Early/On-Time/Late (-4/0/+4) CP timing tracker -> even +-2 sample slips directly on `*rd_samp`.
  *   3. Damped quantized live RXDFE NCO CFO tracking (zero re-tune).
- *   4. Publishes 80-byte live telemetry struct at S2_HDZ_TELEM_ADDR (0x733f0100).
+ *   4. Publishes 80-byte live telemetry struct at S2_OFDM_TELEM_ADDR (0x733f0100).
  */
 static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, uint32_t ring_mask,
                                    uint32_t chunk_start_samp, uint32_t *rd_samp, uint32_t wr_samp,
@@ -673,7 +673,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
      * Note: stock L1C AMT RX gain path (0x7100e7d8..e0 + 0x71203600) applies one scalar gain
      * to both RFIC channels, so controlling from max(ANT2, ANT3) keeps the hotter antenna at
      * the 280 LSB linear P1dB sweet spot and eliminates dual-loop tug-of-war! */
-    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, chunk_start_samp, 32u * S2_HDZ_TSYM);
+    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, chunk_start_samp, 32u * S2_OFDM_TSYM);
 
     uint32_t rms_ctl = 0u, pk_ctl = 0u;
     if (fe->ant_mask & 0x04u) {

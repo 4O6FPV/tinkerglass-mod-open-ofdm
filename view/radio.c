@@ -524,15 +524,15 @@ static void *reader(void *arg) {
 int radio_start(int antennas, uint32_t flags) {
     /* IQP_FMT_PH8X2: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
      * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
-    const int hdz20 = (flags & IQP_F_HDZ20) != 0, hdz27 = (flags & (IQP_F_HDZ27_CP | IQP_F_HDZ27_HW)) != 0, hdz30 = (flags & IQP_F_HDZ30) != 0 && !hdz27;
-    const int four = !hdz27 && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
+    const int ofdm20 = (flags & IQP_F_OFDM20) != 0, ofdm27 = (flags & (IQP_F_OFDM27_CP | IQP_F_OFDM27_HW)) != 0, ofdm30 = (flags & IQP_F_OFDM30) != 0 && !ofdm27;
+    const int four = !ofdm27 && (flags & IQP_F_FOUR) && antennas == RADIO_ALL;
     const int raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
-    R.urb = (four || hdz30) ? RADIO_FRAME_MAX : hdz27 ? RADIO_FRAME_31K : (raw || hdz20) ? RADIO_FRAME_2 : RADIO_FRAME;
+    R.urb = (four || ofdm30) ? RADIO_FRAME_MAX : ofdm27 ? RADIO_FRAME_31K : (raw || ofdm20) ? RADIO_FRAME_2 : RADIO_FRAME;
     R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { CHUNK, (uint32_t)antennas,
         four ? (RADIO_FRAME_MAX - 1024u - hdr) / 8u : raw ? (RADIO_FRAME_2 - hdr - IQP_PH8X2_PRELUDE) / 2u :
-        hdz27 ? (((RADIO_FRAME_31K - hdr) / 3u) * 2u) :
-        hdz30 ? (RADIO_FRAME_MAX - hdr) : (hdz20 ? RADIO_FRAME_2 : RADIO_FRAME) - hdr, flags | IQP_F_KEEP } };
+        ofdm27 ? (((RADIO_FRAME_31K - hdr) / 3u) * 2u) :
+        ofdm30 ? (RADIO_FRAME_MAX - hdr) : (ofdm20 ? RADIO_FRAME_2 : RADIO_FRAME) - hdr, flags | IQP_F_KEEP } };
     __atomic_store_n(&R.stop, 0, __ATOMIC_RELEASE); R.wr = R.rd = 0; R.waiters = 0; R.carry = 0;
     memset(&R.st, 0, sizeof R.st);
     R.good_us = now_us();

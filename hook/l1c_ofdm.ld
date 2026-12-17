@@ -1,17 +1,17 @@
 /*
- * ap_standalone.ld — Standalone Sparrow2 AP (Cortex-M7) firmware linker script.
+ * l1c_ofdm.ld — Standalone Sparrow2 L1C AMT Lite (Cortex-M7) firmware linker script (WIP).
  *
- * Verified Goggles 3 load addresses:
- *   - ITCM entry: 0x00000400 (LK arch_chain_load / `chain 0x400` loads SP=[0x400], PC=[0x404])
- *   - ITCM upper bound before BLFA: 0x00057000 (347 KiB available)
- *   - DTCM: 0x20000000..0x2006e500 (stock stock AP firmware SP = 0x2006e500; 441 KiB)
+ *   - Local ITCM: 0x00000000 (loaded by LK/AP at global bus address 0x71000000)
+ *   - Local DTCM: 0x20000000 (visible from LK/AP at global bus address 0x71200000)
+ *   - First 256 B of DTCM reserved for .mailbox (struct s2_amt_lite_mailbox).
  */
 ENTRY(Reset_Handler)
 
 MEMORY
 {
-    ITCM (rx)  : ORIGIN = 0x00000400, LENGTH = 0x00056c00
-    DTCM (rwx) : ORIGIN = 0x20000000, LENGTH = 0x0006e500
+    ITCM    (rx)  : ORIGIN = 0x00000000, LENGTH = 0x0004c800
+    MAILBOX (rw)  : ORIGIN = 0x20000000, LENGTH = 0x00000100
+    DTCM    (rwx) : ORIGIN = 0x20000100, LENGTH = 0x0006ef00
 }
 
 __stack_top = ORIGIN(DTCM) + LENGTH(DTCM);
@@ -26,6 +26,11 @@ SECTIONS
         *(.rodata .rodata.*)
         . = ALIGN(4);
     } > ITCM
+
+    .mailbox (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.mailbox))
+    } > MAILBOX
 
     .bss (NOLOAD) : ALIGN(4)
     {
@@ -43,7 +48,7 @@ SECTIONS
     {
         *(.data .data.*)
     } > DTCM AT > ITCM
-    ASSERT(SIZEOF(.data) == 0, "ap_hdz must not have non-zero .data; initialize in main()")
+    ASSERT(SIZEOF(.data) == 0, "l1c_ofdm must not have non-zero .data; initialize in main()")
 
     /DISCARD/ :
     {

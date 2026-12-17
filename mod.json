@@ -1,37 +1,37 @@
 {
   "schema": 3,
   "sdk": "^1.0.0",
-  "id": "hdzero",
-  "name": "HDZero FPV",
+  "id": "open_ofdm",
+  "name": "OpenOFDM",
   "version": "0.1.0",
-  "summary": "HDZero 5.8 GHz digital FPV receiver using the goggles' own Sparrow2 radio.",
-  "description": "Receives and decodes HDZero 5.8 GHz OFDM digital FPV video directly on DJI Goggles 3 using the onboard Sparrow2 O4 radio (no external receiver module). The Cortex-M7 receive hook captures 20 MHz RF at 30.72 MS/s and streams 3:2 decimated 20.48 MS/s IQ44 samples over USB, fitting inside the radio's 25 MB/s USB link and capturing 100% of HDZero Narrowband (540p60, 17 MS/s) with pilot OSD decoding. Based on fpvDROID/kepyur's HDZero decoder and OpenDJI/tinkerglass's Sparrow2 receive hook. Alpha: Goggles 3 with firmware 01.00.1600 only.",
+  "summary": "OpenOFDM 5.8 GHz digital FPV receiver using the goggles' own Sparrow2 radio.",
+  "description": "Receives and decodes 5.8 GHz OFDM digital FPV video directly on DJI Goggles 3 using the onboard Sparrow2 O4 radio (no external receiver module), with on-chip Sparrow2 Phase C demodulation (AP + CEVA-XC DSP) and a legacy raw-IQ hook fallback. Based on fpvDROID/kepyur's OFDM decoder and OpenDJI/tinkerglass's Sparrow2 receive hook. Alpha: Goggles 3 with firmware 01.00.1600 only.",
   "authors": [{ "name": "0x796935" }],
   "license": "AGPL-3.0-or-later",
   "links": {
-    "source": "https://github.com/0x796935/tinkerglass-mod-hdzero",
-    "issues": "https://github.com/0x796935/tinkerglass-mod-hdzero/issues"
+    "source": "https://github.com/earlynerd/tinkerglass-mod-open-ofdm",
+    "issues": "https://github.com/earlynerd/tinkerglass-mod-open-ofdm/issues"
   },
   "platforms": { "zv902": "1.0.1600" },
   "default": false,
   "maturity": "alpha",
   "capabilities": [
-    "restarts the goggles' O4 radio with a receive-only Cortex-M7 hook in RAM while HDZero is active, and restores DJI's stock firmware on exit",
-    "streams 27.00 MS/s IQ66 (Sparrow2 CP offload) or 20.48 MS/s IQ44 samples over USB and decodes HDZero OFDM video in real time on the goggles' CPU",
+    "restarts the goggles' O4 radio with a receive-only Cortex-M7 hook in RAM while OpenOFDM is active, and restores DJI's stock firmware on exit",
+    "streams demodulated OFDM symbol packets (Phase C on-chip AP + CEVA-XC DSP) or 27.00 MS/s IQ66 / 20.48 MS/s IQ44 samples over USB and decodes OFDM digital FPV video in real time",
     "supports quad-antenna OFDM switched diversity (monitors all 4 receivers on Sparrow2 with hysteresis)",
-    "decodes HDZero 720p60, 540p60, 540p90, and 1080p30 video with live MSP DisplayPort OSD",
+    "decodes OpenOFDM 720p60, 540p60, 540p90, and 1080p30 video with live MSP DisplayPort OSD",
     "shows a configurable reception HUD (top-center strip by default) of active antenna, channel, signal level, mode, link bars, and goggles battery via core.display's overlay card",
-    "hides O4 link clutter and connection messages, keeps the goggles awake, and caches O4 background-clip polls while HDZero runs",
+    "hides O4 link clutter and connection messages, keeps the goggles awake, and caches O4 background-clip polls while OpenOFDM runs",
     "renders decoded NV12 video frames directly to the goggles' VIDEO0 display plane",
-    "adds an HDZERO row to the stock Select Aircraft menu, which opens the channel list",
-    "adds an HDZero FPV channel selector to the tinkerglass console's Apps and a status row on Home"
+    "adds an OPENOFDM row to the stock Select Aircraft menu, which opens the channel list",
+    "adds an OpenOFDM channel selector to the tinkerglass console's Apps and a status row on Home"
   ],
   "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin"],
   "build": {
     "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c"] },
     "bins": {
       "channels": { "src": ["channels.c"], "use": ["ui"] },
-      "hdzero_view": {
+      "open_ofdm_view": {
         "src": ["view/*.c"],
         "libs": ["dl", "m"],
         "cflags": ["-O3", "-ffast-math", "-mcpu=cortex-a55"]
@@ -40,9 +40,9 @@
     "images": {
       "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 },
       "cp_hook.bin": { "src": "hook/cp_hook.c", "ld": "hook/cp_hook.ld", "max": 6912 },
-      "ap_hdz.bin": { "src": "hook/ap_hdz.c", "ld": "hook/ap_hdz.ld", "max": 163840 },
-      "cp_hdz.bin": { "src": "hook/cp_hdz.c", "ld": "hook/cp_hdz.ld", "max": 32768 },
-      "l1c_hdz.bin": { "src": "hook/l1c_hdz.c", "ld": "hook/l1c_hdz.ld", "max": 65536 }
+      "ap_ofdm.bin": { "src": "hook/ap_ofdm.c", "ld": "hook/ap_ofdm.ld", "max": 163840 },
+      "cp_ofdm.bin": { "src": "hook/cp_ofdm.c", "ld": "hook/cp_ofdm.ld", "max": 32768 },
+      "l1c_ofdm.bin": { "src": "hook/l1c_ofdm.c", "ld": "hook/l1c_ofdm.ld", "max": 65536 }
     }
   },
   "config": {
@@ -56,10 +56,10 @@
     },
     "osd": {
       "type": "bool",
-      "label": "HDZero OSD",
+      "label": "OpenOFDM OSD",
       "default": true,
       "live": true,
-      "help": "Decode and display the flight controller's MSP DisplayPort OSD from the HDZero data link."
+      "help": "Decode and display the flight controller's MSP DisplayPort OSD from the OpenOFDM data link."
     },
     "gain": {
       "type": "int",
@@ -107,8 +107,8 @@
   },
   "menu": [
     {
-      "label": "HDZero FPV",
-      "subtitle": "Watch HDZero 5.8 GHz channels",
+      "label": "OpenOFDM",
+      "subtitle": "Watch OpenOFDM 5.8 GHz channels",
       "run": "channels",
       "in_settings": "Channels",
       "priority": 210,
@@ -119,10 +119,10 @@
     "order": 26,
     "glyph": "signal",
     "idle": "Off",
-    "hint": "Open HDZero FPV in Apps to pick a channel",
+    "hint": "Open OpenOFDM in Apps to pick a channel",
     "card": true,
-    "footer": "HDZero",
+    "footer": "OpenOFDM",
     "pills": ["signal"],
-    "logs": [{ "label": "HDZero", "file": "hdzero.log" }]
+    "logs": [{ "label": "OpenOFDM", "file": "open_ofdm.log" }]
   }
 }

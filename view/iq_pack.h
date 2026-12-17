@@ -35,11 +35,11 @@
 #define IQP_FMT_IQ44     2u
 #define IQP_FMT_PH8X2    3u   /* two antennas: a 4-byte prelude, then [phase a, phase b] a sample (a: the lower antenna) */
 #define IQP_FMT_IQ8X4    4u   /* four antennas: [I0 Q0 I1 Q1 I2 Q2 I3 Q3] int8 a sample, as the dump engine writes them */
-#define IQP_FMT_IQ44_20M 5u   /* HDZero narrowband: bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s 4+4-bit I/Q */
-#define IQP_FMT_IQ44_30M 6u   /* HDZero wideband: bw=5 tap=1 direct (30.72 MS/s) 4+4-bit I/Q */
-#define IQP_FMT_IQ44_27M 7u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
-#define IQP_FMT_IQ88_27M 8u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 8+8-bit I/Q */
-#define IQP_FMT_IQ66_27M 9u   /* HDZero wideband: 27.00 MS/s (native RXDFE or CP-resampled) 6+6-bit packed I/Q */
+#define IQP_FMT_IQ44_20M 5u   /* OpenOFDM narrowband: bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s 4+4-bit I/Q */
+#define IQP_FMT_IQ44_30M 6u   /* OpenOFDM wideband: bw=5 tap=1 direct (30.72 MS/s) 4+4-bit I/Q */
+#define IQP_FMT_IQ44_27M 7u   /* OpenOFDM wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
+#define IQP_FMT_IQ88_27M 8u   /* OpenOFDM wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 8+8-bit I/Q */
+#define IQP_FMT_IQ66_27M 9u   /* OpenOFDM wideband: 27.00 MS/s (native RXDFE or CP-resampled) 6+6-bit packed I/Q */
 #define IQP_FMT_MASK     0x0fu
 #define IQP_FMT_ANT(f)   (((f) >> 4) & 3u)   /* in a frame header's fmt: which antenna, with ant mask 0x0f */
 #define IQP_FMT_PAUSE    0x80u   /* in a frame header's fmt: `lost` holds a receiver pause */
@@ -99,13 +99,13 @@ struct iqp_frame_hdr {
 #define IQP_F_STRIDE(words) (((uint32_t)(words) & 15u) << 12)  /* ring words per sample (0 = 2, as at bw=4) */
 #define IQP_F_RING_MS(ms)   (((uint32_t)(ms) & 15u) << 16)     /* ring length in 1 ms subframes of 122880 bytes
                                                                   (0 = 6; at most 6) */
-#define IQP_F_HDZ20         0x00100000u   /* HDZero 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
-#define IQP_F_HDZ30         0x00200000u   /* HDZero 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
-#define IQP_F_HDZ27_CP      0x00400000u   /* HDZero 27.00 MS/s CP-offloaded polyphase IQ66 at bw=5 */
+#define IQP_F_OFDM20         0x00100000u   /* OpenOFDM 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
+#define IQP_F_OFDM30         0x00200000u   /* OpenOFDM 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
+#define IQP_F_OFDM27_CP      0x00400000u   /* OpenOFDM 27.00 MS/s CP-offloaded polyphase IQ66 at bw=5 */
 #define IQP_F_ANT_SLOW      0x00800000u   /* OFDM 4-antenna switched diversity: long dwell + 3 dB hysteresis */
 #define IQP_F_WIDE_RF       0x10000000u   /* RX-only wideband unlock at bw=5 (RFIC LPF 33 MHz + RXDFE ChFIR bypass) */
-#define IQP_F_NCO_500K      0x20000000u   /* Hardware RXDFE +500 kHz NCO (centers X.5 MHz LO grid on integer-MHz HDZero) */
-#define IQP_F_HDZ27_HW      0x40000000u   /* Native RXDFE hardware 27.000 MS/s fractional resampler at bw=5 (0% CP load) */
+#define IQP_F_NCO_500K      0x20000000u   /* Hardware RXDFE +500 kHz NCO (centers X.5 MHz LO grid on integer-MHz OpenOFDM) */
+#define IQP_F_OFDM27_HW      0x40000000u   /* Native RXDFE hardware 27.000 MS/s fractional resampler at bw=5 (0% CP load) */
 
 #define IQP_STATUS(n, fmt, resumed) ((uint32_t)(n) | ((uint32_t)(fmt) << 16) | ((uint32_t)(resumed) << 24))
 #define IQP_STATUS_HW27_BIT     (1u << 25)

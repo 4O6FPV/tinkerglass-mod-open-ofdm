@@ -42,11 +42,11 @@
 #define S2_DSP_OP_VSHL3_16      17u /* a0=src, a1=dst, a2=N(16x) -> packed int16 << 3 (3x vadd16) */
 #define S2_DSP_OP_DEINT_2ANT      18u /* a0=src_8b, a1=dst_a2, a2=N(4x), a3=dst_a3 -> dual-ant deint */
 #define S2_DSP_OP_VADD16          19u /* a0=A(in/out), a1=B(in), a2=N(16x) -> packed int16 A += B */
-#define S2_DSP_OP_HDZ_GATHER      20u /* a0=src_fft, a1=dst, a2=N(4x), a3=idx_bytes_tbl -> gather */
-#define S2_DSP_OP_HDZ_MRC_COMBINE 21u /* a0=params_dmem({y0,w0,y1,w1,z,n_bins}) -> fused 2-ant MRC */
-#define S2_DSP_OP_HDZ_ROT_SLICE   22u /* a0=params_dmem({z,nib,scr,rhi,rlo,thr,base_f,0}) -> 448B nib */
+#define S2_DSP_OP_OFDM_GATHER      20u /* a0=src_fft, a1=dst, a2=N(4x), a3=idx_bytes_tbl -> gather */
+#define S2_DSP_OP_OFDM_MRC_COMBINE 21u /* a0=params_dmem({y0,w0,y1,w1,z,n_bins}) -> fused 2-ant MRC */
+#define S2_DSP_OP_OFDM_ROT_SLICE   22u /* a0=params_dmem({z,nib,scr,rhi,rlo,thr,base_f,0}) -> 448B nib */
 #define S2_DSP_OP_EXEC_BATCH       23u /* a0=list_dmem, a1=cnt, a2=opt_ext_sram, a3=opt_ext_bytes */
-#define S2_DSP_OP_HDZ_FFT1024_2ANT 24u /* a0=raw_2ant(8K), a1=y0(4K), a2=y1(4K), a3=scr(16K) -> /64 */
+#define S2_DSP_OP_OFDM_FFT1024_2ANT 24u /* a0=raw_2ant(8K), a1=y0(4K), a2=y1(4K), a3=scr(16K) -> /64 */
 
 struct s2_dsp_batch_cmd {
     uint32_t op;

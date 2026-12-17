@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* HDZero data link (Viterbi + CRC8 + MSP DisplayPort OSD, ported from fpvDROID native/dsp/hdz/datalink.cpp). */
-#include "hdz_datalink.h"
-#include "hdz_tables.h"
+/* OpenOFDM data link (Viterbi + CRC8 + MSP DisplayPort OSD, ported from fpvDROID native/dsp/hdz/datalink.cpp). */
+#include "ofdm_datalink.h"
+#include "ofdm_tables.h"
 #include <string.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -30,13 +30,13 @@ static void code_init(void) {
     g_code_ready = 1;
 }
 
-void hdz_datalink_init(hdz_datalink_t *dl) {
+void ofdm_datalink_init(ofdm_datalink_t *dl) {
     code_init();
     memset(dl, 0, sizeof *dl);
-    hdz_datalink_reset(dl);
+    ofdm_datalink_reset(dl);
 }
 
-void hdz_datalink_reset(hdz_datalink_t *dl) {
+void ofdm_datalink_reset(ofdm_datalink_t *dl) {
     memset(dl->pm, 0, sizeof dl->pm);
     dl->n = 0;
     dl->synced = 0;
@@ -47,7 +47,7 @@ void hdz_datalink_reset(hdz_datalink_t *dl) {
     dl->osd.status_repeats = 0;
 }
 
-static void dl_packet(hdz_datalink_t *dl, uint8_t type, const uint8_t *d, int n) {
+static void dl_packet(ofdm_datalink_t *dl, uint8_t type, const uint8_t *d, int n) {
     if (type == 0xFF) {
         if (n == 15) {
             if (dl->osd.have_status && dl->osd.status[0] == d[0]) {
@@ -72,7 +72,7 @@ static void dl_packet(hdz_datalink_t *dl, uint8_t type, const uint8_t *d, int n)
     for (int c = 0; c < in_cols; c++) on += (d[c >> 3] >> (c & 7)) & 1;
     if (text + on > n) return;
     uint32_t loc = res == 0 ? ((uint32_t)d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24)) : 0u;
-    uint16_t line[HDZ_OSD_COLS];
+    uint16_t line[OFDM_OSD_COLS];
     memset(line, 0, sizeof line);
     for (int c = 0, k = 0, w = 0; c < in_cols; c++) {
         uint16_t ch = 0;
@@ -102,12 +102,12 @@ static void dl_packet(hdz_datalink_t *dl, uint8_t type, const uint8_t *d, int n)
     }
 }
 
-static void dl_drop(hdz_datalink_t *dl, int k) {
+static void dl_drop(ofdm_datalink_t *dl, int k) {
     dl->nbuf -= k;
     if (dl->nbuf > 0) memmove(dl->buf, dl->buf + k, (size_t)dl->nbuf);
 }
 
-static void dl_byte(hdz_datalink_t *dl, uint8_t v) {
+static void dl_byte(ofdm_datalink_t *dl, uint8_t v) {
     if (dl->nbuf >= (int)sizeof(dl->buf)) dl_drop(dl, 1);
     dl->buf[dl->nbuf++] = v;
     for (;;) {
@@ -133,7 +133,7 @@ static void dl_byte(hdz_datalink_t *dl, uint8_t v) {
     }
 }
 
-static void dl_block(hdz_datalink_t *dl) {
+static void dl_block(ofdm_datalink_t *dl) {
     int place = dl->place;
     dl->place = (place + 1) % 8;
     for (int i = 0; i < 6; i++) {
@@ -144,18 +144,18 @@ static void dl_block(hdz_datalink_t *dl) {
     }
     dl->bad_sync = 0;
     if (!(dl->blk[0] && dl->blk[1])) return; /* idle */
-    const uint8_t *idle = HDZ_DL_IDLE[place];
+    const uint8_t *idle = OFDM_DL_IDLE[place];
     uint8_t pay[120];
     for (int i = 0; i < 120; i++)
         pay[i] = dl->blk[8 + i] ^ ((idle[1 + i / 8] >> (7 - i % 8)) & 1);
     for (int d = 0; d < 15; d++) {
         int v = 0;
-        for (int i = 0; i < 8; i++) v = (v << 1) | pay[HDZ_DL_PERM[8 * d + i]];
+        for (int i = 0; i < 8; i++) v = (v << 1) | pay[OFDM_DL_PERM[8 * d + i]];
         dl_byte(dl, (uint8_t)v);
     }
 }
 
-static void dl_bit(hdz_datalink_t *dl, uint8_t b) {
+static void dl_bit(ofdm_datalink_t *dl, uint8_t b) {
     if (dl->synced) {
         dl->blk[dl->fill++] = b ^ (uint8_t)dl->pol;
         if (dl->fill == 128) { dl_block(dl); dl->fill = 0; }
@@ -187,7 +187,7 @@ static void dl_bit(hdz_datalink_t *dl, uint8_t b) {
     dl->place = (8 - odd) % 8;
 }
 
-static void dl_cell(hdz_datalink_t *dl, float su, float sv) {
+static void dl_cell(ofdm_datalink_t *dl, float su, float sv) {
     float nm[64];
     uint64_t dec = 0;
 #if defined(__aarch64__)
@@ -216,25 +216,25 @@ static void dl_cell(hdz_datalink_t *dl, float su, float sv) {
     }
 #endif
     memcpy(dl->pm, nm, sizeof nm);
-    dl->hist[dl->n % HDZ_DL_HIST] = dec;
+    dl->hist[dl->n % OFDM_DL_HIST] = dec;
     dl->n++;
-    if (dl->n < 128 + HDZ_DL_LAG || (dl->n - HDZ_DL_LAG) % 128 != 0) return;
+    if (dl->n < 128 + OFDM_DL_LAG || (dl->n - OFDM_DL_LAG) % 128 != 0) return;
 
     int best = 0;
     for (int s = 1; s < 64; s++) if (dl->pm[s] > dl->pm[best]) best = s;
     float top = dl->pm[best];
     for (int s = 0; s < 64; s++) dl->pm[s] -= top;
 
-    uint8_t out[128 + HDZ_DL_LAG];
+    uint8_t out[128 + OFDM_DL_LAG];
     int s = best;
-    for (int i = 0; i < 128 + HDZ_DL_LAG; i++) {
-        out[128 + HDZ_DL_LAG - 1 - i] = (uint8_t)(s & 1);
-        uint64_t h = dl->hist[(dl->n - 1 - (uint64_t)i) % HDZ_DL_HIST];
+    for (int i = 0; i < 128 + OFDM_DL_LAG; i++) {
+        out[128 + OFDM_DL_LAG - 1 - i] = (uint8_t)(s & 1);
+        uint64_t h = dl->hist[(dl->n - 1 - (uint64_t)i) % OFDM_DL_HIST];
         s = (s >> 1) | (((h >> s) & 1ULL) ? 32 : 0);
     }
     for (int i = 0; i < 128; i++) dl_bit(dl, out[i]);
 }
 
-void hdz_datalink_push(hdz_datalink_t *dl, const hdz_cf_t c[3]) {
+void ofdm_datalink_push(ofdm_datalink_t *dl, const ofdm_cf_t c[3]) {
     for (int i = 0; i < 3; i++) dl_cell(dl, c[i].im, c[i].re);
 }

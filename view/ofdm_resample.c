@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Rational polyphase resampler + DC canceller + mixer (ported from fpvDROID native/dsp/hdz/resample.cpp). */
-#include "hdz_resample.h"
-#include "hdz_vec.h"
+#include "ofdm_resample.h"
+#include "ofdm_vec.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +28,7 @@ static double bessel_i0(double x) {
     return s;
 }
 
-void hdz_ramp(float *restrict cr, float *restrict ci, int n, double a, double b) {
+void ofdm_ramp(float *restrict cr, float *restrict ci, int n, double a, double b) {
     double wr = cos(b), wi = sin(b);
     double w2r = wr * wr - wi * wi, w2i = 2.0 * wr * wi;
     double w4r = w2r * w2r - w2i * w2i, w4i = 2.0 * w2r * w2i;
@@ -95,18 +95,18 @@ static void mix_block(const int16_t *restrict iq, const float *restrict cr, cons
     *sq += sb;
 }
 
-int hdz_resampler_init(hdz_resampler_t *rs, uint32_t in_hz, double offset_hz, hdz_band_t band) {
+int ofdm_resampler_init(ofdm_resampler_t *rs, uint32_t in_hz, double offset_hz, ofdm_band_t band) {
     memset(rs, 0, sizeof *rs);
-    uint32_t out_hz = (uint32_t)hdz_band_msps(band) * 1000000u;
+    uint32_t out_hz = (uint32_t)ofdm_band_msps(band) * 1000000u;
     uint32_t g = gcd_u32(out_hz, in_hz);
     rs->up   = (int)(out_hz / g);
     rs->down = (int)(in_hz / g);
     rs->in_hz = (double)in_hz;
     rs->cycles_per_sample = -offset_hz / rs->in_hz;
-    rs->fill = HDZ_RS_TAPS - 1;
-    rs->t    = (int64_t)rs->up * (HDZ_RS_TAPS - 1);
+    rs->fill = OFDM_RS_TAPS - 1;
+    rs->t    = (int64_t)rs->up * (OFDM_RS_TAPS - 1);
 
-    size_t len = (size_t)rs->up * HDZ_RS_TAPS;
+    size_t len = (size_t)rs->up * OFDM_RS_TAPS;
     rs->h = (float *)malloc(len * sizeof(float));
     double *p = (double *)malloc(len * sizeof(double));
     if (!rs->h || !p) {
@@ -115,7 +115,7 @@ int hdz_resampler_init(hdz_resampler_t *rs, uint32_t in_hz, double offset_hz, hd
     }
 
     double fs = rs->in_hz * (double)rs->up;
-    double fc_hz = (band == HDZ_BAND_NARROW) ? 8.12e6 : 12.9e6;
+    double fc_hz = (band == OFDM_BAND_NARROW) ? 8.12e6 : 12.9e6;
     if (fc_hz > 0.48 * rs->in_hz) fc_hz = 0.48 * rs->in_hz;
     double fc = fc_hz / fs;
     double beta = 2.5;
@@ -132,8 +132,8 @@ int hdz_resampler_init(hdz_resampler_t *rs, uint32_t in_hz, double offset_hz, hd
     }
     double scale = (double)rs->up / sum / 32768.0;
     for (int ph = 0; ph < rs->up; ph++) {
-        for (int k = 0; k < HDZ_RS_TAPS; k++) {
-            rs->h[(size_t)ph * HDZ_RS_TAPS + (HDZ_RS_TAPS - 1 - k)] = (float)(p[ph + rs->up * k] * scale);
+        for (int k = 0; k < OFDM_RS_TAPS; k++) {
+            rs->h[(size_t)ph * OFDM_RS_TAPS + (OFDM_RS_TAPS - 1 - k)] = (float)(p[ph + rs->up * k] * scale);
         }
     }
     free(p);
@@ -141,24 +141,24 @@ int hdz_resampler_init(hdz_resampler_t *rs, uint32_t in_hz, double offset_hz, hd
     rs->s_ph  = (uint16_t *)malloc((size_t)rs->up * sizeof(uint16_t));
     rs->s_off = (uint16_t *)malloc((size_t)(rs->up + 3) * sizeof(uint16_t));
     rs->jof   = (uint16_t *)malloc((size_t)rs->up * sizeof(uint16_t));
-    rs->hs    = (float *)malloc((size_t)(rs->up + 3) * HDZ_RS_TAPS * sizeof(float));
-    if (!rs->s_ph || !rs->s_off || !rs->jof || !rs->hs) { hdz_resampler_free(rs); return -1; }
+    rs->hs    = (float *)malloc((size_t)(rs->up + 3) * OFDM_RS_TAPS * sizeof(float));
+    if (!rs->s_ph || !rs->s_off || !rs->jof || !rs->hs) { ofdm_resampler_free(rs); return -1; }
     for (int j = 0; j < rs->up + 3; j++) {
         const int64_t t = (int64_t)j * rs->down;
         const int ph = (int)(t % rs->up);
         rs->s_off[j] = (uint16_t)(t / rs->up);
-        memcpy(&rs->hs[(size_t)j * HDZ_RS_TAPS], &rs->h[(size_t)ph * HDZ_RS_TAPS], HDZ_RS_TAPS * sizeof(float));
+        memcpy(&rs->hs[(size_t)j * OFDM_RS_TAPS], &rs->h[(size_t)ph * OFDM_RS_TAPS], OFDM_RS_TAPS * sizeof(float));
         if (j < rs->up) { rs->s_ph[j] = (uint16_t)ph; rs->jof[ph] = (uint16_t)j; }   /* up, down coprime: each phase once */
     }
     return 0;
 }
 
-void hdz_resampler_free(hdz_resampler_t *rs) {
+void ofdm_resampler_free(ofdm_resampler_t *rs) {
     free(rs->h); free(rs->s_ph); free(rs->s_off); free(rs->jof); free(rs->hs);
     rs->h = rs->hs = NULL; rs->s_ph = rs->s_off = rs->jof = NULL;
 }
 
-void hdz_resampler_reset_dc(hdz_resampler_t *rs) {
+void ofdm_resampler_reset_dc(ofdm_resampler_t *rs) {
     if (!rs) return;
     rs->sum_i = 0;
     rs->sum_q = 0;
@@ -167,29 +167,29 @@ void hdz_resampler_reset_dc(hdz_resampler_t *rs) {
     rs->mean_q = 0.0;
 }
 
-size_t hdz_resampler_capacity(const hdz_resampler_t *rs, size_t pairs) {
+size_t ofdm_resampler_capacity(const ofdm_resampler_t *rs, size_t pairs) {
     return (size_t)(((uint64_t)pairs * (uint64_t)rs->up) / (uint64_t)rs->down) + 4u;
 }
 
-size_t hdz_resampler_process(hdz_resampler_t *rs, const int16_t *iq, size_t pairs, hdz_cf_t *out) {
+size_t ofdm_resampler_process(ofdm_resampler_t *rs, const int16_t *iq, size_t pairs, ofdm_cf_t *out) {
     const int up = rs->up, down = rs->down;
     size_t n_out = 0;
     while (pairs > 0) {
-        size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        size_t at = (size_t)(rs->n % OFDM_RS_BLOCK);
         size_t m = pairs;
-        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
-        size_t room = (size_t)(HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK - rs->fill);
+        if (OFDM_RS_BLOCK - at < m) m = OFDM_RS_BLOCK - at;
+        size_t room = (size_t)(OFDM_RS_TAPS - 1 + OFDM_RS_BLOCK - rs->fill);
         if (room < m) m = room;
 
         if (at == 0) {
             if (rs->cycles_per_sample != 0.0) {
                 double ph0 = 2.0 * M_PI * fmod(rs->cycles_per_sample * (double)rs->n, 1.0);
-                hdz_ramp(rs->osc_r, rs->osc_i, HDZ_RS_BLOCK, ph0, 2.0 * M_PI * rs->cycles_per_sample);
+                ofdm_ramp(rs->osc_r, rs->osc_i, OFDM_RS_BLOCK, ph0, 2.0 * M_PI * rs->cycles_per_sample);
             }
             if (rs->n > 0) {
                 int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
-                rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / k;
-                rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / k;
+                rs->mean_i += ((double)rs->sum_i / OFDM_RS_BLOCK - rs->mean_i) / k;
+                rs->mean_q += ((double)rs->sum_q / OFDM_RS_BLOCK - rs->mean_q) / k;
                 rs->sum_i = 0; rs->sum_q = 0;
                 rs->dc_blocks = k;
             }
@@ -211,12 +211,12 @@ size_t hdz_resampler_process(hdz_resampler_t *rs, const int16_t *iq, size_t pair
         const int d_step = down / up;
         const int d_rem  = down % up;
         while (b < rs->fill) {
-            const float *h  = &rs->h[(size_t)ph * HDZ_RS_TAPS];
-            const float *xr = &rs->re[b - (HDZ_RS_TAPS - 1)];
-            const float *xi = &rs->im[b - (HDZ_RS_TAPS - 1)];
-            hdz_f4 hk = hdz_load4(h);
-            out[n_out].re = hdz_sum4(hk * hdz_load4(xr));
-            out[n_out].im = hdz_sum4(hk * hdz_load4(xi));
+            const float *h  = &rs->h[(size_t)ph * OFDM_RS_TAPS];
+            const float *xr = &rs->re[b - (OFDM_RS_TAPS - 1)];
+            const float *xi = &rs->im[b - (OFDM_RS_TAPS - 1)];
+            ofdm_f4 hk = ofdm_load4(h);
+            out[n_out].re = ofdm_sum4(hk * ofdm_load4(xr));
+            out[n_out].im = ofdm_sum4(hk * ofdm_load4(xi));
             n_out++;
             b += d_step;
             ph += d_rem;
@@ -224,11 +224,11 @@ size_t hdz_resampler_process(hdz_resampler_t *rs, const int16_t *iq, size_t pair
         }
         rs->t = (int64_t)b * up + ph;
 
-        if (rs->fill == HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK) {
-            memmove(rs->re, rs->re + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
-            memmove(rs->im, rs->im + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
-            rs->t -= (int64_t)up * HDZ_RS_BLOCK;
-            rs->fill = HDZ_RS_TAPS - 1;
+        if (rs->fill == OFDM_RS_TAPS - 1 + OFDM_RS_BLOCK) {
+            memmove(rs->re, rs->re + OFDM_RS_BLOCK, (OFDM_RS_TAPS - 1) * sizeof(float));
+            memmove(rs->im, rs->im + OFDM_RS_BLOCK, (OFDM_RS_TAPS - 1) * sizeof(float));
+            rs->t -= (int64_t)up * OFDM_RS_BLOCK;
+            rs->fill = OFDM_RS_TAPS - 1;
         }
     }
     return n_out;
@@ -238,35 +238,35 @@ size_t hdz_resampler_process(hdz_resampler_t *rs, const int16_t *iq, size_t pair
  * (in-order) the table loads and per-output index arithmetic of a plain loop took a whole core at 17 MS/s out
  * (2026-12-12, samples dropped before the decoder): with NEON the nibbles unpack 16 at a time and four outputs share
  * one pass of loads, multiplies and pairwise adds. */
-static inline void rs_dot(const float *h, const float *xr, const float *xi, hdz_cf_t *o) {
+static inline void rs_dot(const float *h, const float *xr, const float *xi, ofdm_cf_t *o) {
 #if defined(__aarch64__)
     const float32x4_t hk = vld1q_f32(h);
     const float32x4_t s = vpaddq_f32(vmulq_f32(hk, vld1q_f32(xr)), vmulq_f32(hk, vld1q_f32(xi)));
     vst1_f32(&o->re, vpadd_f32(vget_low_f32(s), vget_high_f32(s)));
 #else
-    hdz_f4 hk = hdz_load4(h);
-    o->re = hdz_sum4(hk * hdz_load4(xr));
-    o->im = hdz_sum4(hk * hdz_load4(xi));
+    ofdm_f4 hk = ofdm_load4(h);
+    o->re = ofdm_sum4(hk * ofdm_load4(xr));
+    o->im = ofdm_sum4(hk * ofdm_load4(xi));
 #endif
 }
 
-static inline void rs_update_dc(hdz_resampler_t *rs, size_t at) {
+static inline void rs_update_dc(ofdm_resampler_t *rs, size_t at) {
     if (at == 0 && rs->n > 0) {
         const int k = rs->dc_blocks < 64 ? rs->dc_blocks + 1 : 64;
-        rs->mean_i += ((double)rs->sum_i / HDZ_RS_BLOCK - rs->mean_i) / k;
-        rs->mean_q += ((double)rs->sum_q / HDZ_RS_BLOCK - rs->mean_q) / k;
+        rs->mean_i += ((double)rs->sum_i / OFDM_RS_BLOCK - rs->mean_i) / k;
+        rs->mean_q += ((double)rs->sum_q / OFDM_RS_BLOCK - rs->mean_q) / k;
         rs->sum_i = rs->sum_q = 0;
         rs->dc_blocks = k;
     }
 }
 
-static size_t rs_polyphase_flush(hdz_resampler_t *rs, hdz_cf_t *out, size_t n_out) {
+static size_t rs_polyphase_flush(ofdm_resampler_t *rs, ofdm_cf_t *out, size_t n_out) {
     const int up = rs->up, down = rs->down;
     const float *restrict HS = rs->hs;
-    const float *restrict XR = rs->re - (HDZ_RS_TAPS - 1), *restrict XI = rs->im - (HDZ_RS_TAPS - 1);
+    const float *restrict XR = rs->re - (OFDM_RS_TAPS - 1), *restrict XI = rs->im - (OFDM_RS_TAPS - 1);
     const uint16_t *restrict SOFF = rs->s_off;
     const int fill = rs->fill;
-    hdz_cf_t *restrict o = out + n_out;
+    ofdm_cf_t *restrict o = out + n_out;
     int j = rs->jof[(int)(rs->t % up)];
     int b0 = (int)(rs->t / up) - SOFF[j];
 #if defined(__aarch64__)
@@ -274,7 +274,7 @@ static size_t rs_polyphase_flush(hdz_resampler_t *rs, hdz_cf_t *out, size_t n_ou
         const int o3 = b0 + SOFF[j + 3];
         if (o3 >= fill) break;
         const int o0 = b0 + SOFF[j], o1 = b0 + SOFF[j + 1], o2 = b0 + SOFF[j + 2];
-        const float32x4x4_t h = vld1q_f32_x4(&HS[(size_t)j * HDZ_RS_TAPS]);
+        const float32x4x4_t h = vld1q_f32_x4(&HS[(size_t)j * OFDM_RS_TAPS]);
         const float32x4_t p0 = vpaddq_f32(vmulq_f32(h.val[0], vld1q_f32(XR + o0)), vmulq_f32(h.val[0], vld1q_f32(XI + o0)));
         const float32x4_t p1 = vpaddq_f32(vmulq_f32(h.val[1], vld1q_f32(XR + o1)), vmulq_f32(h.val[1], vld1q_f32(XI + o1)));
         const float32x4_t p2 = vpaddq_f32(vmulq_f32(h.val[2], vld1q_f32(XR + o2)), vmulq_f32(h.val[2], vld1q_f32(XI + o2)));
@@ -289,23 +289,23 @@ static size_t rs_polyphase_flush(hdz_resampler_t *rs, hdz_cf_t *out, size_t n_ou
     for (;;) {
         const int b = b0 + SOFF[j];
         if (b >= fill) break;
-        rs_dot(&HS[(size_t)j * HDZ_RS_TAPS], &XR[b], &XI[b], o++);
+        rs_dot(&HS[(size_t)j * OFDM_RS_TAPS], &XR[b], &XI[b], o++);
         if (++j == up) { j = 0; b0 += down; }
     }
     n_out = (size_t)(o - out);
     rs->t = (int64_t)(b0 + SOFF[j]) * up + rs->s_ph[j];
 
-    if (rs->fill == HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK) {
-        memmove(rs->re, rs->re + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
-        memmove(rs->im, rs->im + HDZ_RS_BLOCK, (HDZ_RS_TAPS - 1) * sizeof(float));
-        rs->t -= (int64_t)up * HDZ_RS_BLOCK;
-        rs->fill = HDZ_RS_TAPS - 1;
+    if (rs->fill == OFDM_RS_TAPS - 1 + OFDM_RS_BLOCK) {
+        memmove(rs->re, rs->re + OFDM_RS_BLOCK, (OFDM_RS_TAPS - 1) * sizeof(float));
+        memmove(rs->im, rs->im + OFDM_RS_BLOCK, (OFDM_RS_TAPS - 1) * sizeof(float));
+        rs->t -= (int64_t)up * OFDM_RS_BLOCK;
+        rs->fill = OFDM_RS_TAPS - 1;
     }
     return n_out;
 }
 
 #if defined(__aarch64__)
-#define HDZ_RS_FP16 __attribute__((target("fullfp16")))
+#define OFDM_RS_FP16 __attribute__((target("fullfp16")))
 static inline void iq_unpack16_s8(const uint8_t *src, size_t i, int mode, int8x16_t *vi, int8x16_t *vq) {
     if (mode == 2) {
         const int8x16x2_t v = vld2q_s8((const int8_t *)(src + 2u * i));
@@ -326,7 +326,7 @@ static inline void iq_unpack16_s8(const uint8_t *src, size_t i, int mode, int8x1
     }
 }
 
-HDZ_RS_FP16 static inline void iq_store16_interleaved_f16(hdz_cf16_t *restrict o, int8x16_t vi, int8x16_t vq,
+OFDM_RS_FP16 static inline void iq_store16_interleaved_f16(ofdm_cf16_t *restrict o, int8x16_t vi, int8x16_t vq,
                                                           float16x8_t oi, float16x8_t oq, float16_t k) {
     float16x8x2_t v0, v1;
     v0.val[0] = vfmaq_n_f16(oi, vcvtq_f16_s16(vmovl_s8(vget_low_s8(vi))), k);
@@ -346,7 +346,7 @@ static inline void iq_store16_f32(float *d, int8x16_t v, float32x4_t off, float 
     vst1q_f32(d + 12, vfmaq_n_f32(off, vcvtq_f32_s32(vmovl_high_s16(hi)), k));
 }
 
-static inline void iq_store16_interleaved_f32(hdz_cf_t *restrict o, int8x16_t vi, int8x16_t vq,
+static inline void iq_store16_interleaved_f32(ofdm_cf_t *restrict o, int8x16_t vi, int8x16_t vq,
                                               float32x4_t oi, float32x4_t oq, float k) {
     const int16x8_t ilo = vmovl_s8(vget_low_s8(vi)), ihi = vmovl_high_s8(vi);
     const int16x8_t qlo = vmovl_s8(vget_low_s8(vq)), qhi = vmovl_high_s8(vq);
@@ -366,8 +366,8 @@ static inline void iq_store16_interleaved_f32(hdz_cf_t *restrict o, int8x16_t vi
 }
 #endif
 
-static size_t rs_process_packed(hdz_resampler_t *rs, const uint8_t *src, size_t pairs,
-                                unsigned shift, unsigned max_shift, int mode, hdz_cf_t *out) {
+static size_t rs_process_packed(ofdm_resampler_t *rs, const uint8_t *src, size_t pairs,
+                                unsigned shift, unsigned max_shift, int mode, ofdm_cf_t *out) {
     /* a signed value v at `shift` stands for int16 sample (v + 0.5) << shift. mode: 1=IQ44, 2=IQ88, 3=IQ66 */
     if (shift > max_shift) shift = max_shift;
     const float h = ldexpf(1.0f, (int)shift - 1);   /* half a step */
@@ -377,11 +377,11 @@ static size_t rs_process_packed(hdz_resampler_t *rs, const uint8_t *src, size_t 
     size_t n_out = 0;
 
     while (pairs > 0) {
-        const size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        const size_t at = (size_t)(rs->n % OFDM_RS_BLOCK);
         size_t m = pairs;
-        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+        if (OFDM_RS_BLOCK - at < m) m = OFDM_RS_BLOCK - at;
         if (!direct) {
-            const size_t room = (size_t)(HDZ_RS_TAPS - 1 + HDZ_RS_BLOCK - rs->fill);
+            const size_t room = (size_t)(OFDM_RS_TAPS - 1 + OFDM_RS_BLOCK - rs->fill);
             if (room < m) m = room;
         }
         if (mode == 3 && m < pairs && (m & 1u)) m &= ~1u;
@@ -392,7 +392,7 @@ static size_t rs_process_packed(hdz_resampler_t *rs, const uint8_t *src, size_t 
         size_t i = 0;
 
         if (direct) {
-            hdz_cf_t *restrict o = out + n_out;
+            ofdm_cf_t *restrict o = out + n_out;
 #if defined(__aarch64__)
             {
                 const float32x4_t oi = vdupq_n_f32((h - mi) * inv), oq = vdupq_n_f32((h - mq) * inv);
@@ -483,25 +483,25 @@ static size_t rs_process_packed(hdz_resampler_t *rs, const uint8_t *src, size_t 
     return n_out;
 }
 
-size_t hdz_resampler_process_iq44(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf_t *out) {
+size_t ofdm_resampler_process_iq44(ofdm_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, ofdm_cf_t *out) {
     return rs_process_packed(rs, iq44, pairs, shift, 12u, 1, out);
 }
 
-size_t hdz_resampler_process_iq66(hdz_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, hdz_cf_t *out) {
+size_t ofdm_resampler_process_iq66(ofdm_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, ofdm_cf_t *out) {
     return rs_process_packed(rs, iq66, pairs, shift, 10u, 3, out);
 }
 
-size_t hdz_resampler_process_iq88(hdz_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, hdz_cf_t *out) {
+size_t ofdm_resampler_process_iq88(ofdm_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, ofdm_cf_t *out) {
     return rs_process_packed(rs, iq88, pairs, shift, 8u, 2, out);
 }
 
 #if defined(__aarch64__)
-HDZ_RS_FP16 static size_t rs_process_packed_f16(hdz_resampler_t *rs, const uint8_t *src, size_t pairs,
-                                                unsigned shift, unsigned max_shift, int mode, hdz_cf16_t *out) {
+OFDM_RS_FP16 static size_t rs_process_packed_f16(ofdm_resampler_t *rs, const uint8_t *src, size_t pairs,
+                                                unsigned shift, unsigned max_shift, int mode, ofdm_cf16_t *out) {
     if (!(rs->up == 1 && rs->down == 1 && rs->cycles_per_sample == 0.0)) {
         size_t n_out = 0;
-        hdz_cf_t tmp[512];
-        const float32x4_t sc = vdupq_n_f32(HDZ_RING_F16_SCALE);
+        ofdm_cf_t tmp[512];
+        const float32x4_t sc = vdupq_n_f32(OFDM_RING_F16_SCALE);
         while (pairs > 0) {
             size_t n = pairs < 512u ? pairs : 512u;
             if (mode == 3 && n < pairs && (n & 1u)) n &= ~1u;
@@ -511,8 +511,8 @@ HDZ_RS_FP16 static size_t rs_process_packed_f16(hdz_resampler_t *rs, const uint8
                 vst1q_f16((float16_t *)(out + n_out + k), vcombine_f16(vcvt_f16_f32(vmulq_f32(vld1q_f32(&tmp[k].re), sc)),
                                                                         vcvt_f16_f32(vmulq_f32(vld1q_f32(&tmp[k + 2].re), sc))));
             for (; k < got; k++) {
-                out[n_out + k].re = (float16_t)(tmp[k].re * HDZ_RING_F16_SCALE);
-                out[n_out + k].im = (float16_t)(tmp[k].im * HDZ_RING_F16_SCALE);
+                out[n_out + k].re = (float16_t)(tmp[k].re * OFDM_RING_F16_SCALE);
+                out[n_out + k].im = (float16_t)(tmp[k].im * OFDM_RING_F16_SCALE);
             }
             n_out += got;
             src += (mode == 3) ? ((n >> 1) * 3u) : (n * (size_t)mode);
@@ -523,21 +523,21 @@ HDZ_RS_FP16 static size_t rs_process_packed_f16(hdz_resampler_t *rs, const uint8
 
     if (shift > max_shift) shift = max_shift;
     const float h = ldexpf(1.0f, (int)shift - 1);
-    const float inv = HDZ_RING_F16_SCALE / 32768.0f;
+    const float inv = OFDM_RING_F16_SCALE / 32768.0f;
     const float16_t k_h = (float16_t)(2.0f * h * inv);
     size_t n_out = 0;
 
     while (pairs > 0) {
-        const size_t at = (size_t)(rs->n % HDZ_RS_BLOCK);
+        const size_t at = (size_t)(rs->n % OFDM_RS_BLOCK);
         size_t m = pairs;
-        if (HDZ_RS_BLOCK - at < m) m = HDZ_RS_BLOCK - at;
+        if (OFDM_RS_BLOCK - at < m) m = OFDM_RS_BLOCK - at;
         if (mode == 3 && m < pairs && (m & 1u)) m &= ~1u;
         if (m == 0) m = pairs;
         rs_update_dc(rs, at);
         const float mi = (float)rs->mean_i, mq = (float)rs->mean_q;
         int32_t si = 0, sq = 0;
         size_t i = 0;
-        hdz_cf16_t *restrict o = out + n_out;
+        ofdm_cf16_t *restrict o = out + n_out;
         const float16x8_t oi = vdupq_n_f16((float16_t)((h - mi) * inv));
         const float16x8_t oq = vdupq_n_f16((float16_t)((h - mq) * inv));
         int32x4_t ai = vdupq_n_s32(0), aq = vdupq_n_s32(0);
@@ -580,15 +580,15 @@ HDZ_RS_FP16 static size_t rs_process_packed_f16(hdz_resampler_t *rs, const uint8
     return n_out;
 }
 
-size_t hdz_resampler_process_iq44_f16(hdz_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, hdz_cf16_t *out) {
+size_t ofdm_resampler_process_iq44_f16(ofdm_resampler_t *rs, const uint8_t *iq44, size_t pairs, unsigned shift, ofdm_cf16_t *out) {
     return rs_process_packed_f16(rs, iq44, pairs, shift, 12u, 1, out);
 }
 
-size_t hdz_resampler_process_iq66_f16(hdz_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, hdz_cf16_t *out) {
+size_t ofdm_resampler_process_iq66_f16(ofdm_resampler_t *rs, const uint8_t *iq66, size_t pairs, unsigned shift, ofdm_cf16_t *out) {
     return rs_process_packed_f16(rs, iq66, pairs, shift, 10u, 3, out);
 }
 
-size_t hdz_resampler_process_iq88_f16(hdz_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, hdz_cf16_t *out) {
+size_t ofdm_resampler_process_iq88_f16(ofdm_resampler_t *rs, const uint8_t *iq88, size_t pairs, unsigned shift, ofdm_cf16_t *out) {
     return rs_process_packed_f16(rs, iq88, pairs, shift, 8u, 2, out);
 }
 #endif

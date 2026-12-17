@@ -1,6 +1,6 @@
 // aircraft.c with a pretended menu library: a stock list of three aircraft, optionally with one more row below (the
 // Analog mod's), the vtable and the GOT slot in pages of their own.
-#define HDZ_AIRCRAFT_TEST 1
+#define OFDM_AIRCRAFT_TEST 1
 #include <dirent.h>
 #include "../aircraft.c"
 
@@ -41,7 +41,7 @@ static void fresh(void) {
     memset(g_tiles, 0, sizeof g_tiles);
     for (int i = 0; i <= STOCK; i++) *(int32_t *)(g_tiles[i] + TILE_TYPE) = TILE_TYPE_UAV_SWITCH;
     g_below = 0; g_set_called = g_posted = 0;
-    hdz_aircraft_reset();
+    ofdm_aircraft_reset();
 }
 static int (*size_fn(void))(void *) { return (int (*)(void *))g_vmt[SLOT_SIZE]; }
 static void *(*at_fn(void))(void *, int) { return (void *(*)(void *, int))g_vmt[SLOT_AT]; }
@@ -69,29 +69,29 @@ static int requests(char *text, size_t n) {
 static void adds_a_row_and_opens_the_list(void) {
     char text[64] = "";
     fresh();
-    CHECK(hdz_aircraft_install(&(ew_syms_t){0}) == 0);                 /* missing symbols: nothing patched */
+    CHECK(ofdm_aircraft_install(&(ew_syms_t){0}) == 0);                 /* missing symbols: nothing patched */
     ew_syms_t s = syms();
-    CHECK(hdz_aircraft_install(&s) == 1);
+    CHECK(ofdm_aircraft_install(&s) == 1);
     CHECK(size_fn()(NULL) == STOCK + 1);
     CHECK(at_fn()(NULL, 1) == (void *)g_tiles[1]);                     /* the stock rows as they were */
     char *tile = at_fn()(NULL, STOCK);
-    CHECK(tile && !strcmp(*(char **)(tile + TILE_TITLE), "HDZERO") && *(int32_t *)(tile + TILE_TYPE) == TILE_TYPE_UAV_SWITCH);
+    CHECK(tile && !strcmp(*(char **)(tile + TILE_TITLE), "OPENOFDM") && *(int32_t *)(tile + TILE_TYPE) == TILE_TYPE_UAV_SWITCH);
     set_fn()(NULL, 1);                                                 /* another aircraft: what was there */
     CHECK(g_set_called == 1 && g_set_index == 1 && !g_posted && requests(text, sizeof text) == 0);
     set_fn()(NULL, STOCK);
     CHECK(g_set_called == 1 && g_posted == 1);
-    CHECK(requests(text, sizeof text) == 1 && !strcmp(text, "hdzero\n"));
+    CHECK(requests(text, sizeof text) == 1 && !strcmp(text, "open_ofdm\n"));
 }
 static void sits_above_another_mods_row(void) {
     char text[64] = "";
     fresh();
     g_below = 1;                                                       /* ANALOG is there already */
     ew_syms_t s = syms();
-    CHECK(hdz_aircraft_install(&s) == 1);
+    CHECK(ofdm_aircraft_install(&s) == 1);
     CHECK(size_fn()(NULL) == STOCK + 2);
     CHECK(at_fn()(NULL, STOCK) == (void *)g_tiles[STOCK]);             /* its row, as it was */
     char *tile = at_fn()(NULL, STOCK + 1);
-    CHECK(tile && !strcmp(*(char **)(tile + TILE_TITLE), "HDZERO"));
+    CHECK(tile && !strcmp(*(char **)(tile + TILE_TITLE), "OPENOFDM"));
     set_fn()(NULL, STOCK);                                             /* a press on the other mod's row */
     CHECK(g_set_called == 1 && g_set_index == STOCK && !g_posted && requests(text, sizeof text) == 0);
     set_fn()(NULL, STOCK + 1);
@@ -101,7 +101,7 @@ static void leaves_the_menu_alone_without_a_tile_to_copy(void) {
     fresh();
     for (int i = 0; i <= STOCK; i++) *(int32_t *)(g_tiles[i] + TILE_TYPE) = 0;
     ew_syms_t s = syms();
-    CHECK(hdz_aircraft_install(&s) == 1);
+    CHECK(ofdm_aircraft_install(&s) == 1);
     CHECK(at_fn()(NULL, STOCK) == NULL);                               /* the radio group skips NULL */
     char text[64];
     set_fn()(NULL, STOCK);                                             /* no row was handed out: stock */
@@ -111,7 +111,7 @@ static void opens_nothing_while_analog_has_the_radio(void) {
     char text[64];
     fresh();
     ew_syms_t s = syms();
-    CHECK(hdz_aircraft_install(&s) == 1);
+    CHECK(ofdm_aircraft_install(&s) == 1);
     at_fn()(NULL, STOCK);
     char lock[100];
     snprintf(lock, sizeof lock, "%s/.analog.lock", g_dir);      /* a dot name: not a request */
@@ -119,7 +119,7 @@ static void opens_nothing_while_analog_has_the_radio(void) {
     CHECK(fd >= 0 && flock(fd, LOCK_EX) == 0);
     char prefix[100];
     snprintf(prefix, sizeof prefix, "%s/launch-", g_dir);
-    hdz_aircraft_paths(prefix, lock);
+    ofdm_aircraft_paths(prefix, lock);
     set_fn()(NULL, STOCK);
     CHECK(g_posted == 1 && requests(text, sizeof text) == 0 && g_set_called == 0);   /* the menus close, nothing opens */
     close(fd);
@@ -127,13 +127,13 @@ static void opens_nothing_while_analog_has_the_radio(void) {
 
 int main(void) {
     char c[100], prefix[100];
-    snprintf(g_dir, sizeof g_dir, "/tmp/tg-hdz-aircraft-XXXXXX");
+    snprintf(g_dir, sizeof g_dir, "/tmp/tg-ofdm-aircraft-XXXXXX");
     if (!mkdtemp(g_dir)) return 1;
     snprintf(prefix, sizeof prefix, "%s/launch-", g_dir);
     snprintf(c, sizeof c, "%s/none.lock", g_dir);
-    hdz_aircraft_paths(prefix, c);
+    ofdm_aircraft_paths(prefix, c);
     adds_a_row_and_opens_the_list();
-    hdz_aircraft_paths(prefix, c);
+    ofdm_aircraft_paths(prefix, c);
     sits_above_another_mods_row();
     leaves_the_menu_alone_without_a_tile_to_copy();
     opens_nothing_while_analog_has_the_radio();

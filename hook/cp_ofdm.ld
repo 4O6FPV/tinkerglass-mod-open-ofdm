@@ -50,7 +50,7 @@ SECTIONS
     {
         *(.data .data.*)
     } > DTCM AT > ITCM
-    ASSERT(SIZEOF(.data) == 0, "cp_hdz must not have non-zero .data; initialize in main()")
+    ASSERT(SIZEOF(.data) == 0, "cp_ofdm must not have non-zero .data; initialize in main()")
 
     /DISCARD/ :
     {

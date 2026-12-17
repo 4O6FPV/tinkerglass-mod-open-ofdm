@@ -21,10 +21,10 @@ Copyright (c) 2026 grom-labs
 Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 -------------------------------------------------------------------------------
 
-Additional upstream components used by tinkerglass-mod-hdzero:
+Additional upstream components used by tinkerglass-mod-open-ofdm:
 
 -------------------------------------------------------------------------------
-fpvDROID & kepyur — HDZero OFDM / DataLink / Block decoder & synthetic TX
+fpvDROID & kepyur — 5.8 GHz OFDM / DataLink / Block decoder & synthetic TX
 https://github.com/Auburn/fpvDROID
 https://github.com/gilankpam/kepyur
 
@@ -39,5 +39,5 @@ Licensed under the MIT License.
 
 Licensed under the GNU Affero General Public License v3.0 or later. See LICENSE.
 
-Not affiliated with, authorized, or endorsed by DJI or HDZero / Divimath.
+Not affiliated with, authorized, or endorsed by DJI or any commercial FPV video system manufacturer.
 DJI, Goggles 3, and related product names are trademarks of SZ DJI Technology Co., Ltd.

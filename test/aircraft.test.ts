@@ -1,5 +1,5 @@
-// The HDZERO row in Select Aircraft, with a pretended menu library: where it sits, what a press does.
-// Run: from a tinkerglass checkout with this mod in mods-external/hdzero: tsx --test mods-external/hdzero/test/aircraft.test.ts
+// The OPENOFDM row in Select Aircraft, with a pretended menu library: where it sits, what a press does.
+// Run: from a tinkerglass checkout with this mod in mods-external/open_ofdm: tsx --test mods-external/open_ofdm/test/aircraft.test.ts
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
@@ -11,7 +11,7 @@ import { linuxC } from "../../../host/testing.ts";
 const { after, before, test } = linuxC;
 
 const DIR = resolve(dirname(fileURLToPath(import.meta.url)));
-const BIN = tmpDir("tg-hdz-aircraft-");
+const BIN = tmpDir("tg-ofdm-aircraft-");
 
 before(() => {
   execFileSync("cc", [
@@ -21,7 +21,7 @@ before(() => {
 });
 after(() => rmSync(BIN, { recursive: true, force: true }));
 
-test("the HDZERO row is added below the stock rows and another mod's, and a press opens the channel list", () => {
+test("the OPENOFDM row is added below the stock rows and another mod's, and a press opens the channel list", () => {
   const r = spawnSync(join(BIN, "aircraft_test"), { encoding: "utf8", timeout: 60_000 });
   assert.equal(r.status, 0, `the C test failed:\n${r.stdout ?? ""}${r.stderr ?? ""}`);
 });

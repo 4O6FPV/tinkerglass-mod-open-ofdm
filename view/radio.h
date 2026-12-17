@@ -9,25 +9,25 @@
 
 #define RADIO_RATE      15360000u
 #define RADIO_FRAME_2   16384u          /* two antennas (IQP_FMT_PH8X2): 8182 samples, 0.53 ms like a phase frame */
-#define RADIO_FRAME_24K 24576u          /* legacy HDZero 27 MS/s IQ66 frame size */
-#define RADIO_FRAME_31K 31744u          /* HDZero 27 MS/s IQ66 CP offload frame: 21152 samples, 0.783 ms (< 32 KiB pool node) */
+#define RADIO_FRAME_24K 24576u          /* legacy OpenOFDM 27 MS/s IQ66 frame size */
+#define RADIO_FRAME_31K 31744u          /* OpenOFDM 27 MS/s IQ66 CP offload frame: 21152 samples, 0.783 ms (< 32 KiB pool node) */
 #define RADIO_FRAME_MAX 32768u          /* four antennas (IQP_FMT_IQ8X4): 3966 samples */
 #define RADIO_FRAME     8192u           /* header + samples, 0.53 ms; with half of it the goggles' cores are too busy to be on time */
 #define RADIO_FLAGS     (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(4))
 /* 20 MHz: the ring has twice the words, every fourth is a sample's (iq_pack.h, hook.c) */
 #define RADIO_FLAGS_20  (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_STRIDE(4))
-/* HDZero narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s IQ44 + HW +500 kHz NCO */
-#define RADIO_RATE_HDZ20  20480000u
-#define RADIO_FLAGS_HDZ20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ20 | IQP_F_NCO_500K)
-/* HDZero wideband (27 MS/s): RX-only wideband RF (33 MHz LPF + ChFIR bypass) + HW +500 kHz NCO.
- * HDZ27_HW uses Sparrow2's native RXDFE 27.000 MS/s fractional resampler (0% CP load, IQ66) on single-antenna
- * streams, falling back to CP polyphase (HDZ27_CP) or 30.72 MS/s direct (HDZ30) automatically; with IQP_F_FOUR
+/* OpenOFDM narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s IQ44 + HW +500 kHz NCO */
+#define RADIO_RATE_OFDM20  20480000u
+#define RADIO_FLAGS_OFDM20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_OFDM20 | IQP_F_NCO_500K)
+/* OpenOFDM wideband (27 MS/s): RX-only wideband RF (33 MHz LPF + ChFIR bypass) + HW +500 kHz NCO.
+ * OFDM27_HW uses Sparrow2's native RXDFE 27.000 MS/s fractional resampler (0% CP load, IQ66) on single-antenna
+ * streams, falling back to CP polyphase (OFDM27_CP) or 30.72 MS/s direct (OFDM30) automatically; with IQP_F_FOUR
  * (quad MRC4) the hook keeps the 30.72 MS/s ring for ap_mrc4 + CP offload. */
-#define RADIO_RATE_HDZ30     30720000u
-#define RADIO_FLAGS_HDZ30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_WIDE_RF | IQP_F_NCO_500K)
-#define RADIO_RATE_HDZ27     27000000u
-#define RADIO_FLAGS_HDZ27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP | IQP_F_WIDE_RF | IQP_F_NCO_500K)
-#define RADIO_FLAGS_HDZ27_HW (RADIO_FLAGS_HDZ27_CP | IQP_F_HDZ27_HW)
+#define RADIO_RATE_OFDM30     30720000u
+#define RADIO_FLAGS_OFDM30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_OFDM30 | IQP_F_WIDE_RF | IQP_F_NCO_500K)
+#define RADIO_RATE_OFDM27     27000000u
+#define RADIO_FLAGS_OFDM27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_OFDM30 | IQP_F_OFDM27_CP | IQP_F_WIDE_RF | IQP_F_NCO_500K)
+#define RADIO_FLAGS_OFDM27_HW (RADIO_FLAGS_OFDM27_CP | IQP_F_OFDM27_HW)
 
 typedef struct {
     uint64_t t_us;                      /* when it had arrived */

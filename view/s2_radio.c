@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * s2_radio.c — Async Linux usbfs USB 3.0 SuperSpeed client for standalone Sparrow2 ap_hdz.
+ * s2_radio.c — Async Linux usbfs USB 3.0 SuperSpeed client for standalone Sparrow2 ap_ofdm.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -47,7 +47,7 @@ typedef struct {
     pthread_cond_t  cv;
 
     s2_radio_stats_t st;
-    struct s2_hdz_telem telem;
+    struct s2_ofdm_telem telem;
     int             have_telem;
 } s2_state_t;
 
@@ -544,7 +544,7 @@ int s2_radio_start(int two_ant, int auto_fe) {
     return 0;
 }
 
-const struct s2_hdz_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count) {
+const struct s2_ofdm_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count) {
     pthread_mutex_lock(&g_s2.mu);
     if (g_s2.tail == g_s2.head && g_s2.streaming && !g_s2.st.failed) {
         struct timespec ts;
@@ -560,8 +560,8 @@ const struct s2_hdz_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count) {
         return NULL;
     }
     uint32_t slot = g_s2.tail & (S2_RING_SLOTS - 1u);
-    const struct s2_hdz_sym_pkt *p =
-        (const struct s2_hdz_sym_pkt *)(g_s2.ring + (size_t)slot * S2_DEMOD_CHUNK_SZ);
+    const struct s2_ofdm_sym_pkt *p =
+        (const struct s2_ofdm_sym_pkt *)(g_s2.ring + (size_t)slot * S2_DEMOD_CHUNK_SZ);
     pthread_mutex_unlock(&g_s2.mu);
     if (out_count) *out_count = S2_DEMOD_CHUNK_SYMS;
     return p;
@@ -580,13 +580,13 @@ void s2_radio_stats(s2_radio_stats_t *out) {
     pthread_mutex_unlock(&g_s2.mu);
 }
 
-int s2_radio_telem(struct s2_hdz_telem *out) {
+int s2_radio_telem(struct s2_ofdm_telem *out) {
     if (!out || g_s2.fd < 0) return -1;
     if (!g_s2.streaming) {
         struct s2_usb_rsp rsp;
-        struct s2_hdz_telem tm;
+        struct s2_ofdm_telem tm;
         if (s2_rpc(g_s2.fd, S2_USB_OP_TELEM, 0u, 0u, 0u, 0u, &rsp, &tm, sizeof tm) == 0 &&
-            rsp.status == 0u && tm.magic == S2_HDZ_TELEM_MAGIC) {
+            rsp.status == 0u && tm.magic == S2_OFDM_TELEM_MAGIC) {
             g_s2.telem = tm;
             g_s2.have_telem = 1;
         }
@@ -616,9 +616,9 @@ void s2_radio_stop(void) {
             g_s2.st.ap_avg_dsp_us  = rsp.v3 & 0xffffu;
             pthread_mutex_unlock(&g_s2.mu);
         }
-        struct s2_hdz_telem tm;
+        struct s2_ofdm_telem tm;
         if (s2_rpc(g_s2.fd, S2_USB_OP_TELEM, 0u, 0u, 0u, 0u, &rsp, &tm, sizeof tm) == 0 &&
-            rsp.status == 0u && tm.magic == S2_HDZ_TELEM_MAGIC) {
+            rsp.status == 0u && tm.magic == S2_OFDM_TELEM_MAGIC) {
             g_s2.telem = tm;
             g_s2.have_telem = 1;
         }

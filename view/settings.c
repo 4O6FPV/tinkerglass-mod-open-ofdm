@@ -18,7 +18,7 @@ static const char *const HUD_SIDE[] = { "Off", "Left", "Right", "Center", NULL }
 static const char *const HUD_VPOS[] = { "Bottom", "Middle", "Top", NULL };
 static const char *const HUD_SIZE[] = { "Small", "Medium", "Large", "Extra large", NULL };
 
-void hdz_settings_read(const char *path, hdz_settings_t *s) {
+void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
     s->osd = 1;
     s->hud_side = 3;    /* Center */
     s->hud_vpos = 2;    /* Top */

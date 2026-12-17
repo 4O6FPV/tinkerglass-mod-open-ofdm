@@ -19,7 +19,7 @@
 #include "cp_offload.h"
 #include "dsp_offload.h"
 #include "ap_mrc4.h"
-#include "cp_hdz27.h"
+#include "cp_ofdm27.h"
 
 typedef int      (*omc_init_fn)(void);
 typedef int      (*kal_task_create_fn)(void **handle, const void *attr);
@@ -165,7 +165,7 @@ COLD static void map_l1c_itcm_mpu_r15(void)
  * 3. Hardware RXDFE +500 kHz NCO:
  *    - stock L1C @ 0x71016862..0x71016869 computes desc[+0x74] (NCO step). Replacing the 8-byte
  *      bl; bl with `movw r0, #lo; movt r0, #hi` shifts Sparrow2's X.5 MHz Band 4 LO grid onto
- *      exact integer-MHz HDZero channels (f_NCO = f_ADC = 247.000 MHz -> +500 kHz = 0x0084a9fa). */
+ *      exact integer-MHz OpenOFDM channels (f_NCO = f_ADC = 247.000 MHz -> +500 kHz = 0x0084a9fa). */
 #define L1C_RFIC_RC_CAL       0x7120109eu  /* uint16_t rc_cal[2] */
 #define L1C_LPF_MULT_ADDR     0x710129c0u
 #define L1C_LPF_MULT_STOCK    0x0002127fu  /* stock bw=5: fc ~ +/-10.1 MHz */
@@ -474,8 +474,8 @@ static struct {
     uint32_t mode[ANTENNAS];/* path modes from the radio's start-up calibration: only antennas of one mode pair as [a b] */
     uint32_t dwell;         /* subframes left before a pair may change again */
     uint32_t miss;          /* receivers whose counter stood still at the last read, a bit each */
-    uint32_t slow_hdz;      /* OFDM 4-antenna switched diversity (IQP_F_ANT_SLOW) */
-    uint32_t hdz_cand, hdz_cand_ms;
+    uint32_t slow_ofdm;      /* OFDM 4-antenna switched diversity (IQP_F_ANT_SLOW) */
+    uint32_t ofdm_cand, ofdm_cand_ms;
 } g_pk_ant;
 #define ANT_FULL 1650u      /* a peak 2 dB under full scale: 2 to 3 ms later it may clip */
 
@@ -575,22 +575,22 @@ COLD static void pk_cal_align(void)
 
 static uint32_t pk_antenna_start(void)
 {
-    if (g_pk_ant.comb || g_pk_ant.slow_hdz) pk_cal_align();
+    if (g_pk_ant.comb || g_pk_ant.slow_ofdm) pk_cal_align();
     g_pk_ant.a.started = 0u; g_pk_ant.a.now = 2u; g_pk_ant.a.stay = 0u; g_pk_ant.a.turns = 0u;
     g_pk_ant.a.hi = g_pk_ant.a.lo = g_pk_ant.full = 0u;
     for (uint32_t i = 0; i < ANTENNAS; i++) g_pk_ant.a.last[i] = g_pk_ant.a.way[i] = g_pk_ant.a.fell[i] = g_pk_ant.a.over[i] = 0u;
     g_pk_ant.pending = 0u;
     g_pk_ant.sub = 99u;
     g_pk_ant.dwell = 0u;
-    g_pk_ant.hdz_cand = 0u;
-    g_pk_ant.hdz_cand_ms = 0u;
+    g_pk_ant.ofdm_cand = 0u;
+    g_pk_ant.ofdm_cand_ms = 0u;
     for (uint32_t i = 0; i < ANTENNAS; i++) {
         g_pk_ant.ticks[i] = REG32(RXDFE_TICKS(i));
         g_pk_ant.mode[i] = (REG32(L1C_CAL_MODE(i)) >> 16) & 0xffu;
     }
     VTASK_DELAY(2);
     g_pk_ant.sent = pk_antenna_best();
-    g_pk_ant.mate = g_pk_ant.slow_hdz ? g_pk_ant.sent : pk_antenna_mate(g_pk_ant.sent, g_pk_ant.sent);
+    g_pk_ant.mate = g_pk_ant.slow_ofdm ? g_pk_ant.sent : pk_antenna_mate(g_pk_ant.sent, g_pk_ant.sent);
     const uint32_t mask = pk_antenna_mask();
     g_pk_ant.smate = g_pk_ant.next;
     return mask;
@@ -604,7 +604,7 @@ static void pk_antenna_watch(uint32_t wr, uint32_t sub, uint32_t len)
     g_pk_ant.sub = k;
     const uint32_t was = g_pk_ant.a.now;
     if (g_pk_ant.pending) return;
-    if (g_pk_ant.slow_hdz) {
+    if (g_pk_ant.slow_ofdm) {
         uint32_t x[ANTENNAS], s[ANTENNAS];
         pk_antenna_read_meters(x);
         uint32_t best = 0u;
@@ -615,21 +615,21 @@ static void pk_antenna_watch(uint32_t wr, uint32_t sub, uint32_t len)
         }
         if (g_pk_ant.dwell) g_pk_ant.dwell--;
         if (g_pk_ant.dwell && x[was]) return;
-        if (!x[best] || best == was) { g_pk_ant.hdz_cand_ms = 0u; return; }
+        if (!x[best] || best == was) { g_pk_ant.ofdm_cand_ms = 0u; return; }
         const uint32_t emergency = !x[was] || (g_pk_ant.a.over[was] && !g_pk_ant.a.over[best]) || (x[best] > x[was] * 4u);
         const uint32_t better = emergency || (s[best] > s[was] * 2u);
         if (better) {
-            if (best == g_pk_ant.hdz_cand) g_pk_ant.hdz_cand_ms++;
-            else { g_pk_ant.hdz_cand = best; g_pk_ant.hdz_cand_ms = 1u; }
+            if (best == g_pk_ant.ofdm_cand) g_pk_ant.ofdm_cand_ms++;
+            else { g_pk_ant.ofdm_cand = best; g_pk_ant.ofdm_cand_ms = 1u; }
         } else {
-            g_pk_ant.hdz_cand_ms = 0u;
+            g_pk_ant.ofdm_cand_ms = 0u;
             return;
         }
-        if (g_pk_ant.hdz_cand_ms < (emergency ? 50u : 180u)) return;
+        if (g_pk_ant.ofdm_cand_ms < (emergency ? 50u : 180u)) return;
         g_pk_ant.a.now = best;
         g_pk_ant.mate = best;
         g_pk_ant.dwell = 300u;
-        g_pk_ant.hdz_cand_ms = 0u;
+        g_pk_ant.ofdm_cand_ms = 0u;
         REG32(L1C_RXDFE_DUMP_CTL) = DUMP_CTL(1u << best);
         __asm__ volatile("dsb sy\n\t" ::: "memory");
         g_pk_ant.pending = 1u;
@@ -826,7 +826,7 @@ PK_SPAN_FN(pk_span44_1, 1, PK_B44)
 PK_SPAN_FN(pk_span44_2, 2, PK_B44)
 PK_SPAN_FN(pk_span44_4, 4, PK_B44)
 
-/* HDZero 20.48 MS/s (3:2 decimation of bw=5 30.72 MS/s, stride 3 words = 12 bytes per output sample):
+/* OpenOFDM 20.48 MS/s (3:2 decimation of bw=5 30.72 MS/s, stride 3 words = 12 bytes per output sample):
  * 3 input samples (s0, s1, s2 at src[0], src[2], src[4]) -> 2 output samples at uniform 1.5-sample spacing:
  *   o0 = (3*s0 + s1)/4 at t=0.25,  o1 = (s1 + 3*s2)/4 at t=1.75
  * Both phases have identical magnitude response (zero periodic image) and use 2 shadd16 instructions each. */
@@ -853,9 +853,9 @@ static uint32_t pk_span44_3(const uint32_t *src, uint32_t rounds, uint32_t shift
     }
     return pk;
 }
-/* HDZero Wideband 30.72 MS/s direct (bw=5 tap=1, stride 2 words = 8 bytes per sample). */
+/* OpenOFDM Wideband 30.72 MS/s direct (bw=5 tap=1, stride 2 words = 8 bytes per sample). */
 __attribute__((noinline))
-static uint32_t pk_span44_2_hdz30(const uint32_t *src, uint32_t rounds, uint32_t shift, uint32_t *dst)
+static uint32_t pk_span44_2_ofdm30(const uint32_t *src, uint32_t rounds, uint32_t shift, uint32_t *dst)
 {
     uint32_t pk = 0u;
     for (const uint32_t *const end = src + rounds * 32u; src != end;) {
@@ -872,9 +872,9 @@ static uint32_t pk_span44_2_hdz30(const uint32_t *src, uint32_t rounds, uint32_t
     return pk;
 }
 
-/* HDZero Wideband native RXDFE 27.000 MS/s direct IQ66 (stride 2 words = 8 bytes/sample, 16 samples -> 24 bytes = 6 words). */
+/* OpenOFDM Wideband native RXDFE 27.000 MS/s direct IQ66 (stride 2 words = 8 bytes/sample, 16 samples -> 24 bytes = 6 words). */
 __attribute__((noinline))
-static uint32_t pk_span66_2_hdz27(const uint32_t *src, uint32_t rounds, uint32_t shift, uint32_t *dst)
+static uint32_t pk_span66_2_ofdm27(const uint32_t *src, uint32_t rounds, uint32_t shift, uint32_t *dst)
 {
     uint32_t pk = 0u;
     for (const uint32_t *const end = src + rounds * 32u; src != end;) {
@@ -896,7 +896,7 @@ static uint32_t pk_span66_2_hdz27(const uint32_t *src, uint32_t rounds, uint32_t
     }
     return pk;
 }
-static uint32_t g_pk_peak2[2];  /* unused in HDZero IQ44 hook */
+static uint32_t g_pk_peak2[2];  /* unused in OpenOFDM IQ44 hook */
 
 /* Four antennas (IQP_FMT_IQ8X4): the ring's 8-byte records as they are at bw=4 (stride 2), two of them averaged byte by
  * byte at bw=5 (stride 4). The dump engine writes 8-bit I/Q for a mask of three or four antennas (2026-12-09). */
@@ -974,7 +974,7 @@ static uint32_t pk_span(const uint32_t *src, uint32_t stride, uint32_t n, uint32
         }
         const uint32_t rounds = (n - k) / 16u;
         if (rounds) {
-            const uint32_t p = pk_span66_2_hdz27(src + k * 2u, rounds, shift, (uint32_t *)(void *)d);
+            const uint32_t p = pk_span66_2_ofdm27(src + k * 2u, rounds, shift, (uint32_t *)(void *)d);
             if (p > pk) pk = p;
             k += rounds * 16u;
             d += rounds * 24u;
@@ -993,7 +993,7 @@ static uint32_t pk_span(const uint32_t *src, uint32_t stride, uint32_t n, uint32
     if (fmt == IQP_FMT_IQ44_30M || fmt == IQP_FMT_IQ44_27M) {
         if (shift > IQP_SHIFT_MAX_IQ44) shift = IQP_SHIFT_MAX_IQ44;
         uint32_t pk = 0u, rounds = ((uintptr_t)dst & 3u) ? 0u : n / 16u;
-        if (rounds) pk = pk_span44_2_hdz30(src, rounds, shift, (uint32_t *)(void *)dst);
+        if (rounds) pk = pk_span44_2_ofdm30(src, rounds, shift, (uint32_t *)(void *)dst);
         for (uint32_t k = rounds * 16u; k < n; k++) {
             const uint32_t w = src[k * 2u];
             if ((k & 15u) == 0u) IQP_PEAK_UPDATE(pk, w);
@@ -1137,7 +1137,7 @@ COLD static uint32_t cp_run_job(uint32_t op, uint32_t active)
     return seq ? cp_wait_job(seq) : 0u;
 }
 
-static inline uint32_t hdz27_in_bytes(uint32_t take)
+static inline uint32_t ofdm27_in_bytes(uint32_t take)
 {
     return (take + (224u + 31u * take) / 225u + 4u) * 8u;
 }
@@ -1153,9 +1153,9 @@ COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32
     /* Quad MRC4 (IQP_F_FOUR + 0x0f) uses 30.72 MS/s ring + ap_mrc4 + CP polyphase; single-antenna
      * (or AP-only fallback when CP is absent) uses Sparrow2's native RXDFE 27.000 MS/s resampler. */
     const uint32_t want_mrc4 = ((flags & IQP_F_FOUR) && *ant_mask == 0x0fu &&
-                                (flags & IQP_F_HDZ27_CP) && cp_is_ready()) ? 1u : 0u;
-    *hw27  = (bw == 5u && !want_mrc4 && (flags & IQP_F_HDZ27_HW) && l1c_resamp_27m_supported()) ? 1u : 0u;
-    *cp_on = (!*hw27 && (flags & IQP_F_HDZ27_CP) && cp_is_ready()) ? 1u : 0u;
+                                (flags & IQP_F_OFDM27_CP) && cp_is_ready()) ? 1u : 0u;
+    *hw27  = (bw == 5u && !want_mrc4 && (flags & IQP_F_OFDM27_HW) && l1c_resamp_27m_supported()) ? 1u : 0u;
+    *cp_on = (!*hw27 && (flags & IQP_F_OFDM27_CP) && cp_is_ready()) ? 1u : 0u;
     if (*hw27 || *cp_on) {
         *fmt = IQP_FMT_IQ66_27M;
         uint32_t max_n = (((CP_OUT_SLOT_MAX - (uint32_t)sizeof(struct iqp_frame_hdr)) / 3u) * 2u) & ~1u;
@@ -1163,8 +1163,8 @@ COLD static void pk_args(uint32_t *ant_mask, uint32_t *n, uint32_t flags, uint32
         *n &= ~1u;
         if (*n < 2u) *n = 2u;
     } else {
-        *fmt = (flags & IQP_F_HDZ30) ? IQP_FMT_IQ44_30M :
-               (flags & IQP_F_HDZ20) ? IQP_FMT_IQ44_20M :
+        *fmt = (flags & IQP_F_OFDM30) ? IQP_FMT_IQ44_30M :
+               (flags & IQP_F_OFDM20) ? IQP_FMT_IQ44_20M :
                (flags & IQP_F_IQ44) ? IQP_FMT_IQ44 :
                ((flags & IQP_F_FOUR) && *ant_mask == 0x0fu) ? IQP_FMT_IQ8X4 :
                ((flags & IQP_F_COMBINE) && *ant_mask == 0x0fu) ? IQP_FMT_PH8X2 : IQP_FMT_PHASE8;
@@ -1326,9 +1326,9 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
     const uint32_t mrc4 = (cp_on && (flags & IQP_F_FOUR) && ant_mask == 0x0fu) ? 1u : 0u;
     if (cp_on && frame_bytes > CP_OUT_SLOT_MAX) cp_on = 0u;
     uint8_t *const buf_base = cp_on ? (uint8_t *)(uintptr_t)CP_OUT_SLOT0
-                            : (g_pk_fast && (flags & (IQP_F_COMBINE | IQP_F_FOUR | IQP_F_HDZ20 | IQP_F_HDZ30 | IQP_F_HDZ27_HW)) && frame_bytes <= PK_FAST_LEN) ? g_pk_fast : buf0;
+                            : (g_pk_fast && (flags & (IQP_F_COMBINE | IQP_F_FOUR | IQP_F_OFDM20 | IQP_F_OFDM30 | IQP_F_OFDM27_HW)) && frame_bytes <= PK_FAST_LEN) ? g_pk_fast : buf0;
     const uint32_t buf_cached = (!cp_on && cached && buf_base == buf0 && !(flags & IQP_F_SLOWBUF)) ? 1u : 0u;
-    const uint32_t rf_cfg = (flags & (IQP_F_WIDE_RF | IQP_F_NCO_500K)) | (hw27 ? IQP_F_HDZ27_HW : 0u);
+    const uint32_t rf_cfg = (flags & (IQP_F_WIDE_RF | IQP_F_NCO_500K)) | (hw27 ? IQP_F_OFDM27_HW : 0u);
 
     const uint32_t resumed = ((flags & IQP_F_CONTINUE) && g_pk_len == pk_ring_len(flags, hw27) &&
                               pk_ring_is_ours(base) && g_pk_stride == stride && g_pk_rf_cfg == rf_cfg) ? 1u : 0u;
@@ -1350,7 +1350,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         g_pk_len = pk_ring_len(flags, hw27);
         g_pk_rf_cfg = rf_cfg;
         g_pk_ant.on = (!mrc4 && ant_mask == 0x0fu && fmt != IQP_FMT_IQ8X4) ? 1u : 0u;
-        g_pk_ant.slow_hdz = (g_pk_ant.on && (flags & IQP_F_ANT_SLOW)) ? 1u : 0u;
+        g_pk_ant.slow_ofdm = (g_pk_ant.on && (flags & IQP_F_ANT_SLOW)) ? 1u : 0u;
         if (fmt == IQP_FMT_IQ8X4 || mrc4) pk_cal_align(); /* all four in one mode: the records clean */
         if (cp_on) cp_run_job(CP_OP_RESET, 1u);
         if (mrc4) {
@@ -1450,7 +1450,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
                 }
             } else {
                 const uint32_t mrc_adv_p = mrc4 ? (take + (g_mrc_ph + 31u * take) / 225u) : 0u;
-                const uint32_t need_d = mrc4 ? ((mrc_adv_p + 4u) * 8u) : cp_on ? hdz27_in_bytes(take) : n * 4u * stride;
+                const uint32_t need_d = mrc4 ? ((mrc_adv_p + 4u) * 8u) : cp_on ? ofdm27_in_bytes(take) : n * 4u * stride;
                 if (d < need_d) {
                     if (mrc4) {
                         const uint32_t rec = d / 8u;
@@ -1494,7 +1494,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         if (cp_on || fmt == IQP_FMT_IQ66_27M) take &= ~1u;
         if (stride == 3u) take &= ~1u;
         const uint32_t mrc_adv = mrc4 ? (take + (g_mrc_ph + 31u * take) / 225u) : 0u;
-        const uint32_t need_take = mrc4 ? ((mrc_adv + 4u) * 8u) : cp_on ? hdz27_in_bytes(take) : (take * 4u * stride);
+        const uint32_t need_take = mrc4 ? ((mrc_adv + 4u) * 8u) : cp_on ? ofdm27_in_bytes(take) : (take * 4u * stride);
         if (cp_prev && (busy > 16u || hold || avail < need_take)) {
             const uint32_t u0 = REG32(DWT_CYCCNT);
             const int sent = usb_send_all(dev, cp_prev, frame_bytes);
@@ -1566,12 +1566,12 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
             cp->mrc_w[3] = g_mrc4.wi23;
             cp->mrc_w[4] = g_mrc4.nwi01;
             cp->mrc_w[5] = g_mrc4.nwi23;
-            const uint32_t seq = cp_start_job(CP_OP_HDZ27_MRC4_IQ66, 0u, PK_RING_BASE, PK_RING_LEN, rd_cp,
+            const uint32_t seq = cp_start_job(CP_OP_OFDM27_MRC4_IQ66, 0u, PK_RING_BASE, PK_RING_LEN, rd_cp,
                                               cp_dst, n_cp, shift + 4u, 1u);
             if (!seq) { ok = 0; break; }
 
             uint32_t peak = n_ap
-                          ? cp_hdz27_mrc4_iq66_tiled(&g_mrc4.wr01, (const uint32_t *)(uintptr_t)PK_RING_BASE,
+                          ? cp_ofdm27_mrc4_iq66_tiled(&g_mrc4.wr01, (const uint32_t *)(uintptr_t)PK_RING_BASE,
                                                      PK_RING_LEN, rd, g_mrc_ph, n_ap, shift + 4u,
                                                      buf + sizeof(*fh), mrc_tile, mrc_out_tile)
                           : g_mrc4.rf_peak;
@@ -1631,7 +1631,7 @@ COLD static void run_iq_stream_packed(void *dev, uint32_t frames, uint32_t ant_m
         if (ph2) { g_pk_peak2[0] = g_pk_peak2[1] = 0u; if (shiftb > IQP_SHIFT_MAX_IQ44) shiftb = shift; }
         uint32_t peak;
         if (cp_on) {
-            const uint32_t seq = cp_start_job(CP_OP_HDZ27_IQ66, 0u, PK_RING_BASE, PK_RING_LEN, rd,
+            const uint32_t seq = cp_start_job(CP_OP_OFDM27_IQ66, 0u, PK_RING_BASE, PK_RING_LEN, rd,
                                               (uint32_t)(uintptr_t)(buf + sizeof(*fh)), take, shift, 1u);
             if (!seq) { ok = 0; break; }
             int sent = 0;

@@ -109,7 +109,7 @@ void hud_battery_look(hud_battery_t *b, const char *path) {
 static int g_battery;
 int hud_battery_known(void) { return __atomic_load_n(&g_battery, __ATOMIC_RELAXED); }
 
-void hud_params(const hud_in_t *in, const hdz_settings_t *set, hud_shown_t *shown, g3h_params_t *out) {
+void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *shown, g3h_params_t *out) {
     static const int ROW[4] = { G3H_R0, G3H_R1, G3H_A2, G3H_A3 };
     memset(out, 0, sizeof *out);
     out->side = set->hud_side;
@@ -125,7 +125,7 @@ void hud_params(const hud_in_t *in, const hdz_settings_t *set, hud_shown_t *show
         ? ((1u << G3H_A2) | (1u << G3H_A3) | (1u << G3H_R0) | (1u << G3H_R1))
         : (out->used ? out->used : (1u << G3H_A2));
     snprintf(out->channel, sizeof out->channel, "%.2s", in->channel[0] ? in->channel : "--");
-    snprintf(out->tag, sizeof out->tag, "%.4s", in->mode_tag[0] ? in->mode_tag : "HDZ");
+    snprintf(out->tag, sizeof out->tag, "%.4s", in->mode_tag[0] ? in->mode_tag : "OFDM");
     if (!in->locked) {
         out->cvbs_ok = 0;
         out->quality = 1;
@@ -233,12 +233,12 @@ static void *run(void *arg) {
         if (wait_quit()) return NULL;
     }
     unlink(out.path);
-    hdz_settings_t set;
+    ofdm_settings_t set;
     hud_shown_t shown = { 0 };
     hud_battery_t batt = HUD_BATTERY_NONE;
     for (unsigned tick = 0;; tick++) {
         if (tick % 5 == 0) {
-            hdz_settings_read(R.config, &set);
+            ofdm_settings_read(R.config, &set);
             if (R.on_settings) R.on_settings(&set);
         }
         if (tick % 10 == 0) hud_battery_look(&batt, TG_PATH_BLACKBOX_LOG);
