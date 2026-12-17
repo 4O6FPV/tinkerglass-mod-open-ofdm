@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * channels.c — OpenOFDM channel picker for the tinkerglass console: a dark status bar, a grey menu panel with red
- * side rules, a sidebar (Scan Now, Raceband, Lowband) and the band's channel grid (R1-R4 | R5-R8 | E1 F1 F2 F4, or
+ * channels.c — OpenOFDM channel picker for the tinkerglass console: a dark status bar, a dark panel with cyan
+ * accent rules, a sidebar (Scan Now, Raceband, Lowband) and the band's channel grid (R1-R4 | R5-R8 | E1 F1 F2 F4, or
  * L1-L4 | L5-L8) with each channel's status mark and signal bars. Drawn entirely with our own code and primitives.
  */
 #ifndef _GNU_SOURCE
@@ -26,7 +26,7 @@
 /* UI colour palette */
 #define C_BAR    0xff131313u
 #define C_PANEL  0xff202020u
-#define C_RULE   0xffff0000u
+#define C_RULE   0xff7de3ffu
 #define C_WHITE  0xffffffffu
 #define C_GREY   0xff9a9a9au
 #define C_DIM    0xff4a4a4au
@@ -184,7 +184,7 @@ static void draw(tg_ui *ui, const view_t *v, const ch_row_t rows[NUM_CH]) {
     snprintf(s, sizeof s, "Gain: %d dB", v->gain);
     tg_ui_text(ui, TG_FONT_BODY, 1340, ty, s, C_WHITE);
 
-    /* the menu: grey, red rules left and right */
+    /* the menu: dark panel with cyan accent rules left and right */
     tg_ui_rect(ui, PAN_X, BAR_H, PAN_W, TG_UI_H - BAR_H, 0, C_PANEL);
     tg_ui_rect(ui, PAN_X, BAR_H, 2, TG_UI_H - BAR_H, 0, C_RULE);
     tg_ui_rect(ui, PAN_X + PAN_W - 2, BAR_H, 2, TG_UI_H - BAR_H, 0, C_RULE);

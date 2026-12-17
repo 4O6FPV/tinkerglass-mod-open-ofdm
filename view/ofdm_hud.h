@@ -77,7 +77,7 @@ static inline void hud_text_rim(uint8_t *y, int w, int h, int stride, int x0, in
     hud_text(y, w, h, stride, x0, y0, scale, s, luma);
 }
 
-/* BT.601 limited range; the OpenOFDM goggles' palette: greys 0/19/32, white, pure green and red */
+/* BT.601 limited-range UI palette (dark greys, white, green, amber, red, and cyan accent #7de3ff) */
 typedef struct { uint8_t y, u, v; } hud_color_t;
 #define HUD_BG     ((hud_color_t){  16, 128, 128 })
 #define HUD_BAR    ((hud_color_t){  32, 128, 128 })
@@ -89,6 +89,7 @@ typedef struct { uint8_t y, u, v; } hud_color_t;
 #define HUD_DGREEN ((hud_color_t){  81,  91,  81 })
 #define HUD_AMBER  ((hud_color_t){ 170,  39, 175 })
 #define HUD_RED    ((hud_color_t){  81,  90, 240 })
+#define HUD_CYAN   ((hud_color_t){ 188, 155,  81 })
 
 static inline void hud_fill(uint8_t *y, uint8_t *uv, int w, int h, int stride,
                             int x0, int y0, int rw, int rh, hud_color_t c) {

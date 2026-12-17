@@ -276,14 +276,14 @@ static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_
     hud_fill(Y, UV, W, H, S, 0, 0, W, 40, HUD_BAR);
     hud_text(Y, W, H, S, 14, 10, 3, "OPENOFDM", 235);
     snprintf(t, sizeof t, "RF: OPENOFDM %s", label);
-    hud_text(Y, W, H, S, 170, 13, 2, t, 235);
+    hud_text(Y, W, H, S, 184, 13, 2, t, 235);
     snprintf(t, sizeof t, "%s", ctx->band == OFDM_BAND_NARROW ? "540P60 NARROW" : "WIDE 27M");
     hud_text(Y, W, H, S, W - 14 - hud_text_w(t, 2), 13, 2, t, 235);
 
-    /* panel and its red rules */
+    /* panel and its cyan accent rules */
     hud_fill(Y, UV, W, H, S, px, 40, pw, H - 40, HUD_PANEL);
-    hud_fill(Y, UV, W, H, S, px, 40, 2, H - 40, HUD_RED);
-    hud_fill(Y, UV, W, H, S, px + pw - 2, 40, 2, H - 40, HUD_RED);
+    hud_fill(Y, UV, W, H, S, px, 40, 2, H - 40, HUD_CYAN);
+    hud_fill(Y, UV, W, H, S, px + pw - 2, 40, 2, H - 40, HUD_CYAN);
 
     /* the channel and its frequency */
     hud_text(Y, W, H, S, ix, 66, 8, label, 235);
