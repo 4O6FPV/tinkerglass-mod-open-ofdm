@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""
+ofdm_replay_eval.py — Zero-VTX Silicon Replay & Pixel-QA Regression Gate for DJI Goggles 3.
+
+Feeds a saved 2-antenna 27 MS/s OpenOFDM IQ capture (clean 0.35 s gapless loop window) through
+REAL Sparrow2 AP (Cortex-M7) + CEVA-XC DSP silicon via `open_ofdm_view demod-batch --live-fe`,
+decodes every frame to NV12 pixels via `open_ofdm_view --replay - --qa` (or live to VIDEO0 OLED
+via `--video0`), enforces BOTH RF/PHY AND actual decoded pixel quality criteria (rejecting solid
+color, snow, chroma noise, and frozen/corrupt frames), and optionally pulls the best/worst decoded
+frames as PNGs for visual inspection.
+
+Usage:
+  python3 test/ofdm_replay_eval.py --local-iq path/to/capture.iq
+  python3 test/ofdm_replay_eval.py --quick
+  python3 test/ofdm_replay_eval.py --sec 3.5 --video0
+  python3 test/ofdm_replay_eval.py --l1c-lite
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import re
+import shutil
+import struct
+import subprocess
+import zlib
+from pathlib import Path
+
+
+DEFAULT_VIEW_BIN = "/data/tinkerglass/current/mods/open_ofdm/bin/open_ofdm_view"
+DEFAULT_REMOTE_IQ = "/data/local/tmp/open_ofdm_replay.iq"
+DEFAULT_LOOP_SYMS = 8949  # Exact 3 x 2983 = 21 720p60 frames (0.3500 s)
+DEFAULT_FRAMES_DIR = Path(__file__).resolve().parent / "qa_frames"
+
+
+def ppm_to_png(ppm_path: Path, png_path: Path) -> None:
+    """Convert binary RGB P6 PPM to PNG using Python stdlib only."""
+    raw = ppm_path.read_bytes()
+    if not raw.startswith(b"P6"):
+        raise ValueError(f"Unsupported PPM format in {ppm_path}")
+    i = 2
+    tokens: list[bytes] = []
+    n = len(raw)
+    while len(tokens) < 3 and i < n:
+        while i < n and raw[i] in b" \t\r\n":
+            i += 1
+        if i < n and raw[i] == ord("#"):
+            while i < n and raw[i] != ord("\n"):
+                i += 1
+            continue
+        j = i
+        while j < n and raw[j] not in b" \t\r\n":
+            j += 1
+        tokens.append(raw[i:j])
+        i = j
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    w, h, _maxv = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    rgb = raw[i : i + w * h * 3]
+    stride = w * 3
+    scanlines = bytearray()
+    for y in range(h):
+        scanlines.append(0)  # PNG filter type 0 (None)
+        scanlines.extend(rgb[y * stride : (y + 1) * stride])
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(scanlines), level=4)
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b""))
+
+
+@dataclasses.dataclass
+class Scenario:
+    name: str
+    sec: float
+    cfo_hz: float = 0.0
+    drift_hz_s: float = 0.0
+    cp_off: int = 0
+    # RF/PHY & Compute thresholds
+    max_evm_db: float = -19.5
+    min_fps: float = 55.0
+    max_dl_bad: int = 0
+    require_dl_pkts: bool = True
+    max_dsp32_us: float = 1200.0
+    max_avg32_us: float = 1460.0  # Includes ~320 us/32-sym batch-end flush (live stream is ~1062 us)
+    max_nco_rel_err_hz: float | None = 250.0
+    expect_cp_anchor_sign: int = 0  # +1 expect positive slip, -1 expect negative slip, 0 ignore
+    # Decoded NV12 Pixel Quality thresholds (rejects solid color, snow, chroma blowout, corrupt frames)
+    min_y_std: float = 15.0        # Rejects solid black/green/blank frames
+    min_spat_r: float = 0.75       # Rejects snow/static (snow ~ 0.0..0.25, real video ~ 0.90..0.99)
+    max_uv_jit: float = 10.0       # Rejects colorful snow (snow ~ 30..70, real video ~ 1.5..6.0)
+    max_inter_med: float = 12.0    # Rejects temporally uncorrelated frame-to-frame snow (snow ~ 50..80)
+    max_bad_vis: int = 0           # Individual decoded frames failing visual QA
+
+
+DEFAULT_SUITE = [
+    Scenario(
+        name="baseline_static",
+        sec=0.35,
+        cfo_hz=0.0,
+        drift_hz_s=0.0,
+        cp_off=0,
+        max_evm_db=-20.0,
+        min_fps=55.0,
+        max_dl_bad=0,
+        max_nco_rel_err_hz=None,  # Measures capture's natural end-of-loop drift
+        max_bad_vis=0,
+    ),
+    Scenario(
+        name="thermal_ramp_clean",
+        sec=0.35,  # Zero-seam single pass: +4.5 kHz -> +5.55 kHz @ +3,000 Hz/s (2x hot VTX drift)
+        cfo_hz=+4500.0,
+        drift_hz_s=+3000.0,
+        cp_off=0,
+        max_evm_db=-20.0,
+        min_fps=55.0,
+        max_dl_bad=0,
+        max_nco_rel_err_hz=200.0,
+        max_bad_vis=0,
+    ),
+    Scenario(
+        name="cp_offset_anchor",
+        sec=0.35,
+        cfo_hz=-3000.0,
+        drift_hz_s=0.0,
+        cp_off=-8,
+        max_evm_db=-20.0,
+        min_fps=55.0,
+        max_dl_bad=0,
+        max_nco_rel_err_hz=150.0,
+        expect_cp_anchor_sign=+1,
+        max_bad_vis=0,
+    ),
+    Scenario(
+        name="endurance_loop_ramp",
+        sec=2.10,  # 6x exact 21-frame loops -> +4.5 kHz to +12.9 kHz + 5 seam recoveries
+        cfo_hz=+4500.0,
+        drift_hz_s=+4000.0,
+        cp_off=0,
+        max_evm_db=-16.5,
+        min_fps=50.0,
+        max_dl_bad=20,
+        max_nco_rel_err_hz=300.0,
+        max_bad_vis=10,  # <= 1-2 seam-transition frames per 21-frame wrap
+    ),
+]
+
+
+def adb_run(serial: str | None, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    cmd = ["adb"] + (["-s", serial] if serial else []) + args
+    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+
+def ensure_remote_iq(serial: str | None, remote_iq: str, local_iq: Path | None) -> None:
+    res = adb_run(serial, ["shell", f"test -s {remote_iq} && stat -c %s {remote_iq}"], check=False)
+    if res.returncode == 0 and res.stdout.strip().isdigit() and int(res.stdout.strip()) > 1_000_000:
+        print(f"[replay] using cached device IQ: {remote_iq} ({int(res.stdout.strip()) / 1e6:.2f} MB)")
+        return
+    if local_iq is None or not local_iq.is_file():
+        raise SystemExit(
+            f"[replay] ERROR: {remote_iq} not found on device and --local-iq not provided/found."
+        )
+    print(f"[replay] pushing {local_iq} ({local_iq.stat().st_size / 1e6:.2f} MB) -> {remote_iq} ...")
+    adb_run(serial, ["push", str(local_iq), remote_iq], check=True)
+
+
+def run_scenario(
+    serial: str | None,
+    view_bin: str,
+    remote_iq: str,
+    sc: Scenario,
+    offset_hz: float,
+    loop_syms: int,
+    video0: bool,
+    l1c_lite: bool,
+    base_nco_hz: float | None,
+    frames_dir: Path | None = None,
+) -> tuple[bool, dict[str, object], str]:
+    loop_arg = f"--loop-syms {loop_syms}" if loop_syms > 0 else ""
+    lite_arg = "--l1c-lite" if l1c_lite else ""
+    rem_best = "/data/local/tmp/open_ofdm_qa_best.ppm"
+    rem_worst = "/data/local/tmp/open_ofdm_qa_worst.ppm"
+    qa_save = f"--save-best {rem_best} --save-worst {rem_worst}" if frames_dir is not None else ""
+    batch_cmd = (
+        f"{view_bin} demod-batch {remote_iq} --ant2 --offset {offset_hz:.1f} --live-fe "
+        f"{lite_arg} {loop_arg} --sec {sc.sec:.3f} --cfo-hz {sc.cfo_hz:.1f} "
+        f"--drift-hz-s {sc.drift_hz_s:.1f} --cp-off {sc.cp_off} -o -"
+    )
+    replay_flags = f"--replay - --qa {qa_save}" + (" --video0" if video0 else "")
+    pipe_cmd = f"{batch_cmd} | {view_bin} {replay_flags}"
+
+    res = adb_run(serial, ["shell", pipe_cmd], check=False)
+    out = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    m_batch = re.search(
+        r"\[demod-batch\] DONE: syms=(\d+) \(([0-9.]+)s, loops=(\d+)\) in ([0-9.]+)s \| "
+        r"32-sym avg=([0-9.]+) us \(([0-9.]+)% RT\) \[DSP=([0-9.]+) us\] max=([0-9.]+) us \| "
+        r"slips=([+-]?\d+) relocks=(\d+) \| nco=([+-]?[0-9.]+) Hz cfo=([+-]?[0-9.]+) Hz "
+        r"cp_anchor=([+-]?\d+)\(cnt=(\d+)\)",
+        out,
+    )
+    m_dec_time = re.search(
+        r"open_ofdm replay \(s2sym\): (\d+) syms \(([0-9.]+) s\) in ([0-9.]+) s",
+        out,
+    )
+    m_dec = re.search(
+        r"open_ofdm replay \(s2sym\): frames=(\d+) dropped=(\d+) locked=(\d+) mode=(\S+) "
+        r"evm=([+-]?[0-9.]+)dB osd_pkts=(\d+) osd_bad=(\d+)",
+        out,
+    )
+    m_qa = re.search(
+        r"\[video-qa\] frames=(\d+) splash=(\d+) y_std=([0-9.]+) spat_r=([+-]?[0-9.]+) uv_jit=([0-9.]+) "
+        r"inter_med=([0-9.]+) inter_mean=([0-9.]+) bad_vis=(\d+) frozen=(\d+)",
+        out,
+    )
+    m_best = re.search(
+        r"\[video-qa\] best=frame#(\d+) score=([+-]?[0-9.]+) y_std=([0-9.]+) spat_r=([+-]?[0-9.]+) uv_jit=([0-9.]+)",
+        out,
+    )
+    m_worst = re.search(
+        r"\[video-qa\] worst=frame#(\d+) score=([+-]?[0-9.]+) y_std=([0-9.]+) spat_r=([+-]?[0-9.]+) uv_jit=([0-9.]+)",
+        out,
+    )
+
+    metrics: dict[str, object] = {}
+    reasons: list[str] = []
+
+    if res.returncode != 0 or not m_batch or not m_dec_time or not m_dec or not m_qa:
+        reasons.append(f"command/parse failure (rc={res.returncode})")
+        return False, metrics, "; ".join(reasons) + "\n" + out.strip()
+
+    sim_sec = float(m_dec_time.group(2))
+    frames = int(m_dec.group(1))
+    dropped = int(m_dec.group(2))
+    fps = frames / max(sim_sec, 1e-6)
+    evm_db = float(m_dec.group(5))
+    dl_ok = int(m_dec.group(6))
+    dl_bad = int(m_dec.group(7))
+    loops = int(m_batch.group(3))
+    avg32_us = float(m_batch.group(5))
+    dsp32_us = float(m_batch.group(7))
+    nco_hz = float(m_batch.group(11))
+    cfo_hz = float(m_batch.group(12))
+    cp_tot = int(m_batch.group(13))
+    cp_cnt = int(m_batch.group(14))
+
+    qa_frames = int(m_qa.group(1))
+    y_std = float(m_qa.group(3))
+    spat_r = float(m_qa.group(4))
+    uv_jit = float(m_qa.group(5))
+    inter_med = float(m_qa.group(6))
+    inter_mean = float(m_qa.group(7))
+    bad_vis = int(m_qa.group(8))
+    frozen = int(m_qa.group(9))
+
+    nat_end_hz = base_nco_hz if base_nco_hz is not None else 0.0
+    target_end_hz = nat_end_hz + sc.cfo_hz + sc.drift_hz_s * sim_sec
+    nco_err_hz = nco_hz - target_end_hz
+
+    metrics = {
+        "sim_sec": sim_sec,
+        "loops": loops,
+        "frames": frames,
+        "dropped": dropped,
+        "fps": fps,
+        "evm_db": evm_db,
+        "dl_ok": dl_ok,
+        "dl_bad": dl_bad,
+        "avg32_us": avg32_us,
+        "dsp32_us": dsp32_us,
+        "nco_hz": nco_hz,
+        "target_hz": target_end_hz,
+        "nco_err_hz": nco_err_hz,
+        "cfo_hz": cfo_hz,
+        "cp_tot": cp_tot,
+        "cp_cnt": cp_cnt,
+        "qa_frames": qa_frames,
+        "y_std": y_std,
+        "spat_r": spat_r,
+        "uv_jit": uv_jit,
+        "inter_med": inter_med,
+        "inter_mean": inter_mean,
+        "bad_vis": bad_vis,
+        "frozen": frozen,
+    }
+    if m_best:
+        metrics["best"] = {
+            "scenario": sc.name,
+            "frame": int(m_best.group(1)),
+            "score": float(m_best.group(2)),
+            "y_std": float(m_best.group(3)),
+            "spat_r": float(m_best.group(4)),
+            "uv_jit": float(m_best.group(5)),
+        }
+    if m_worst:
+        metrics["worst"] = {
+            "scenario": sc.name,
+            "frame": int(m_worst.group(1)),
+            "score": float(m_worst.group(2)),
+            "y_std": float(m_worst.group(3)),
+            "spat_r": float(m_worst.group(4)),
+            "uv_jit": float(m_worst.group(5)),
+        }
+    if frames_dir is not None and (m_best or m_worst):
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        for kind, rem in (("best", rem_best), ("worst", rem_worst)):
+            if kind not in metrics:
+                continue
+            tmp_ppm = frames_dir / f"{sc.name}_{kind}.ppm"
+            out_png = frames_dir / f"{sc.name}_{kind}.png"
+            pr = adb_run(serial, ["pull", rem, str(tmp_ppm)], check=False)
+            if pr.returncode == 0 and tmp_ppm.is_file() and tmp_ppm.stat().st_size > 1000:
+                ppm_to_png(tmp_ppm, out_png)
+                tmp_ppm.unlink(missing_ok=True)
+                metrics[kind]["png"] = out_png  # type: ignore[index]
+        adb_run(serial, ["shell", f"rm -f {rem_best} {rem_worst}"], check=False)
+
+    if evm_db > sc.max_evm_db:
+        reasons.append(f"EVM {evm_db:.2f} dB > {sc.max_evm_db:.2f} dB")
+    if fps < sc.min_fps:
+        reasons.append(f"FPS {fps:.1f} < {sc.min_fps:.1f}")
+    if sc.require_dl_pkts and dl_ok == 0:
+        reasons.append("datalink packets=0")
+    if dl_bad > sc.max_dl_bad:
+        reasons.append(f"datalink bad={dl_bad} > {sc.max_dl_bad}")
+    if dsp32_us > sc.max_dsp32_us:
+        reasons.append(f"dsp32 {dsp32_us:.1f} us > {sc.max_dsp32_us:.1f} us")
+    if avg32_us > sc.max_avg32_us:
+        reasons.append(f"avg32 {avg32_us:.1f} us > {sc.max_avg32_us:.1f} us")
+    if sc.max_nco_rel_err_hz is not None and abs(nco_err_hz) > sc.max_nco_rel_err_hz:
+        reasons.append(f"|nco_err| {abs(nco_err_hz):.1f} Hz > {sc.max_nco_rel_err_hz:.1f} Hz")
+    if sc.expect_cp_anchor_sign > 0 and cp_tot <= 0:
+        reasons.append(f"cp_anchor={cp_tot:+d} expected > 0")
+    elif sc.expect_cp_anchor_sign < 0 and cp_tot >= 0:
+        reasons.append(f"cp_anchor={cp_tot:+d} expected < 0")
+    if y_std < sc.min_y_std:
+        reasons.append(f"y_std {y_std:.1f} < {sc.min_y_std:.1f} (solid/blank frame)")
+    if spat_r < sc.min_spat_r:
+        reasons.append(f"spat_r {spat_r:.3f} < {sc.min_spat_r:.2f} (snow/unstructured)")
+    if uv_jit > sc.max_uv_jit:
+        reasons.append(f"uv_jit {uv_jit:.2f} > {sc.max_uv_jit:.1f} (colorful snow)")
+    if qa_frames >= 2 and inter_med > sc.max_inter_med:
+        reasons.append(f"inter_med {inter_med:.2f} > {sc.max_inter_med:.1f} (unstable/noisy frames)")
+    if qa_frames >= 3 and frozen >= qa_frames - 1:
+        reasons.append(f"frozen={frozen}/{qa_frames - 1} (stuck frame)")
+    if bad_vis > sc.max_bad_vis:
+        reasons.append(f"bad_vis={bad_vis} > {sc.max_bad_vis}")
+
+    return (len(reasons) == 0), metrics, "; ".join(reasons)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Zero-VTX Sparrow2 silicon replay + pixel-QA regression gate.")
+    ap.add_argument("--serial", default=None, help="Optional ADB device serial.")
+    ap.add_argument("--view-bin", default=DEFAULT_VIEW_BIN, help=f"Device path to open_ofdm_view (default: {DEFAULT_VIEW_BIN}).")
+    ap.add_argument("--remote-iq", default=DEFAULT_REMOTE_IQ, help="Device path for cached 2-ant IQ capture.")
+    ap.add_argument("--local-iq", type=Path, default=None, help="Host IQ file to push if missing on device.")
+    ap.add_argument("--offset", type=float, default=-487000.0, help="Coarse capture LO offset Hz.")
+    ap.add_argument("--loop-syms", type=int, default=DEFAULT_LOOP_SYMS, help="Exact symbol count per loop wrap (default: 8949 = 21 720p60 frames).")
+    ap.add_argument("--l1c-lite", action="store_true", help="Boot standalone l1c_ofdm.bin if Sparrow2 is not already in 1209:5332 mode.")
+    ap.add_argument("--quick", action="store_true", help="Run only baseline_static + thermal_ramp_clean.")
+    ap.add_argument("--sec", type=float, default=None, help="Override duration (s) for all scenarios.")
+    ap.add_argument("--video0", action="store_true", help="Display decoded NV12 frames live on goggles VIDEO0 OLED.")
+    ap.add_argument("--frames-dir", type=Path, default=DEFAULT_FRAMES_DIR, help="Local directory to save best/worst decoded PNG frames.")
+    ap.add_argument("--no-save-frames", action="store_true", help="Skip pulling best/worst decoded frames from device.")
+    args = ap.parse_args()
+
+    frames_dir = None if args.no_save_frames else args.frames_dir
+    ensure_remote_iq(args.serial, args.remote_iq, args.local_iq)
+
+    suite = list(DEFAULT_SUITE[:2] if args.quick else DEFAULT_SUITE)
+    if args.sec is not None:
+        loop_s = (args.loop_syms * 1056.0 / 27.0e6) if args.loop_syms > 0 else 0.35
+        nloops = max(1, int(args.sec / max(loop_s, 0.1)))
+        suite = [
+            dataclasses.replace(
+                s,
+                sec=args.sec,
+                max_dl_bad=max(s.max_dl_bad, nloops * 4),
+                max_bad_vis=max(s.max_bad_vis, nloops * 2),
+            )
+            for s in suite
+        ]
+
+    print(
+        f"{'SCENARIO':<20} {'RES':<4} {'EVM':>8} {'FPS':>5} {'DL':>7} "
+        f"{'YSTD':>5} {'SPAT':>6} {'UVJ':>5} {'dFRM':>5} {'BVIS':>4} "
+        f"{'NCO_ERR':>8} {'CP':>6}"
+    )
+    print("-" * 102)
+
+    all_ok = True
+    base_nco_hz: float | None = None
+    best_overall: dict[str, object] | None = None
+    worst_overall: dict[str, object] | None = None
+    worst_clean: dict[str, object] | None = None
+    for sc in suite:
+        ok, m, msg = run_scenario(
+            args.serial, args.view_bin, args.remote_iq, sc, args.offset,
+            args.loop_syms, args.video0, args.l1c_lite, base_nco_hz, frames_dir,
+        )
+        if sc.name == "baseline_static" and m:
+            base_nco_hz = float(m["nco_hz"])
+        if not ok:
+            all_ok = False
+        if m:
+            if "best" in m:
+                b = m["best"]
+                assert isinstance(b, dict)
+                if best_overall is None or float(b["score"]) > float(best_overall["score"]):
+                    best_overall = b
+            if "worst" in m:
+                w = m["worst"]
+                assert isinstance(w, dict)
+                if worst_overall is None or float(w["score"]) < float(worst_overall["score"]):
+                    worst_overall = w
+                if int(m.get("loops", 0)) <= 1 and (
+                    worst_clean is None or float(w["score"]) < float(worst_clean["score"])
+                ):
+                    worst_clean = w
+            dl_s = f"{m['dl_ok']}/{m['dl_bad']}"
+            err_s = "base" if sc.max_nco_rel_err_hz is None else f"{m['nco_err_hz']:+.0f}Hz"
+            cp_s = f"{m['cp_tot']:+d}({m['cp_cnt']})"
+            print(
+                f"{sc.name:<20} {'PASS' if ok else 'FAIL':<4} "
+                f"{m['evm_db']:>6.2f}dB {m['fps']:>5.1f} {dl_s:>7} "
+                f"{m['y_std']:>5.1f} {m['spat_r']:>6.3f} {m['uv_jit']:>5.2f} "
+                f"{m['inter_med']:>5.2f} {m['bad_vis']:>4d} "
+                f"{err_s:>8} {cp_s:>6}"
+            )
+            if not ok:
+                print(f"   -> {msg}")
+        else:
+            print(f"{sc.name:<20} FAIL {msg}")
+
+    print("-" * 102)
+    if frames_dir is not None:
+        for label, item, fname in (
+            ("BEST", best_overall, "best.png"),
+            ("WORST", worst_overall, "worst.png"),
+            ("WORST_CLEAN", worst_clean, "worst_clean.png"),
+        ):
+            if item and "png" in item:
+                dst = frames_dir / fname
+                shutil.copy2(Path(item["png"]), dst)
+                print(
+                    f"[frames] {label:<11}: {dst}  "
+                    f"({item['scenario']} frame#{item['frame']} score={item['score']:+.3f} "
+                    f"y_std={item['y_std']:.1f} spat_r={item['spat_r']:.3f} uv_jit={item['uv_jit']:.2f})"
+                )
+    print(f"[ofdm_replay_eval] OVERALL: {'PASS' if all_ok else 'FAIL'}")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

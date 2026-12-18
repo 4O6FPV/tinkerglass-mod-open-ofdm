@@ -26,6 +26,7 @@ extern "C" {
 #include "ofdm_channels.h"
 #include "ofdm_frontend.h"
 #include "ofdm_iq.h"
+#include "ofdm_nv12_qa.h"
 #include "iq_pack.h"
 #include "../hook/ap_mrc4.h"
 #define CP_OFDM27_NEED_S8
@@ -1347,6 +1348,48 @@ int main(int argc, char **argv) {
     /* Sparrow2 Phase C standalone 2-ant MRC demodulator (AP+DSP -> 480 B/sym s2_ofdm_sym_pkt -> thin host) */
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60",      hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0);
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90",      hdz::k540p90, OFDM_BAND_WIDE, 0xEE,  +8200.0);
+
+    /* Verify clean-room NV12 pixel-QA analyzer accepts structured color-bar frames and rejects solid/snow frames */
+    {
+        const uint32_t W = 1280u, H = 720u;
+        std::vector<uint8_t> y_good(W * H), uv_good(W * (H / 2u));
+        std::vector<uint8_t> y_snow(W * H), uv_snow(W * (H / 2u));
+        std::vector<uint8_t> y_solid(W * H, 128u), uv_solid(W * (H / 2u), 128u);
+        std::mt19937 qr(0x51415453u);
+        for (uint32_t r = 0; r < H; r++) {
+            for (uint32_t c = 0; c < W; c++) {
+                y_good[r * W + c] = uint8_t(32u + ((c / 160u) * 28u));
+                y_snow[r * W + c] = uint8_t(qr() & 0xffu);
+            }
+        }
+        for (uint32_t r = 0; r < H / 2u; r++) {
+            for (uint32_t c = 0; c < W; c++) {
+                uv_good[r * W + c] = uint8_t(110u + ((c / 320u) * 12u));
+                uv_snow[r * W + c] = uint8_t(qr() & 0xffu);
+            }
+        }
+        ofdm_nv12_qa_t qa_g, qa_b;
+        ofdm_nv12_qa_init(&qa_g, 1);
+        ofdm_nv12_qa_init(&qa_b, 1);
+        ofdm_nv12_qa_push(&qa_g, y_good.data(), uv_good.data(), W, H, W);
+        /* Slight motion on frame 2 */
+        for (auto &px : y_good) px = uint8_t(px + 2u);
+        ofdm_nv12_qa_push(&qa_g, y_good.data(), uv_good.data(), W, H, W);
+        ofdm_nv12_qa_push(&qa_b, y_solid.data(), uv_solid.data(), W, H, W);
+        ofdm_nv12_qa_push(&qa_b, y_snow.data(), uv_snow.data(), W, H, W);
+        ofdm_nv12_qa_summary_t sg, sb;
+        ofdm_nv12_qa_finish(&qa_g, &sg);
+        ofdm_nv12_qa_finish(&qa_b, &sb);
+        ofdm_nv12_qa_free(&qa_g);
+        ofdm_nv12_qa_free(&qa_b);
+        const bool qa_ok = (sg.frames == 2 && sg.bad_vis == 0 && sg.y_std >= 15.0 && sg.spat_r >= 0.90 &&
+                            sg.uv_jit <= 5.0 && sg.inter_med <= 5.0 && sg.frozen == 0 &&
+                            sb.frames == 2 && sb.bad_vis == 2);
+        std::printf("[NV12 Pixel-QA Analyzer             ] good(y_std=%.1f spat_r=%.3f uv_jit=%.2f bad=%d) bad_rej=%d/2 %s\n",
+                    sg.y_std, sg.spat_r, sg.uv_jit, sg.bad_vis, sb.bad_vis, qa_ok ? "ok" : "FAIL");
+        if (!qa_ok) fail = 1;
+    }
+
     std::printf("RESULT: %s\n", fail ? "FAIL" : "ALL PASS");
     return fail;
 }

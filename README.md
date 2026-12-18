@@ -57,9 +57,9 @@ Passing `--engine hook` (or any explicit `--bw 20|27|27cp|30`) falls back to the
 
 ### 3. Clean-Room CEVA-XC DSP Toolchain (`dsp/`)
 
-`dsp/` contains a 100% clean-room Python CEVA-XC macro-assembler (`ceva_asm.py`), strict-timing scalar+vector simulator (`ceva_sim.py`), and kernel builder (`build_dsp.py`) that reproducibly generates `assets/dsp_boot.bin` (`576 B`) and `assets/dsp_rpc.bin` (`46,816 B`) with zero proprietary firmware inputs:
+`dsp/` contains a 100% clean-room Python CEVA-XC macro-assembler (`ceva_asm.py`), strict-timing scalar+vector simulator (`ceva_sim.py`), and kernel builder (`build_dsp.py`) that reproducibly generates `assets/dsp_boot.bin` (`576 B`) and `assets/dsp_rpc.bin` (`47,104 B`) with zero proprietary firmware inputs:
 
-- **24 persistent DMEM-mailbox RPC opcodes** (`hook/dsp_offload.h`): 16-wide SIMD Radix-4 FFT `64..2048` (`fft1024`: `8.34 µs`, `78.8 dB` tone SFDR, `61.2 dB` OFDM SQNR on Goggles 3 silicon), `IFFT1024`, 128-bit hardware `DDMA_IN`/`DDMA_OUT`, `CMUL_CONJ`, `CP_PROD`, `POWER`, `VAVG`, `CONJ`, `VSHL3_16`, `VADD16`, `DEINT_W0`/`2ANT`, plus Phase C OpenOFDM kernels (`OFDM_GATHER`, `OFDM_MRC_COMBINE`, `OFDM_ROT_SLICE`, `EXEC_BATCH`, `OFDM_FFT1024_2ANT`).
+- **25 persistent DMEM-mailbox RPC opcodes** (`hook/dsp_offload.h`): 16-wide SIMD Radix-4 FFT `64..2048` (`fft1024`: `8.34 µs`, `78.8 dB` tone SFDR, `61.2 dB` OFDM SQNR on Goggles 3 silicon), `IFFT1024`, 128-bit hardware `DDMA_IN`/`DDMA_OUT`, `CMUL_CONJ`, `CP_PROD`, `POWER`, `VAVG`, `CONJ`, `VSHL3_16`, `VADD16`, `DEINT_W0`/`2ANT`, plus Phase C OpenOFDM kernels (`OFDM_GATHER`, `OFDM_MRC_COMBINE`, `OFDM_ROT_SLICE`, `EXEC_BATCH`, `OFDM_FFT1024_2ANT`, and phase-continuous 2-antenna Q15 complex NCO `OFDM_NCO_MIX_2ANT` at `~1.37 µs/sym` with 0° ANT2–ANT3 skew).
 - **L1C-safe quiet SHARERAM staging:** stages bootstrap at `0x73340000` and container at `0x73350000` (inside the quiet window `0x732f0000..0x733bffff`, disjoint from L1C's `0x73200000..0x732effff` RXDMA). Once booted (`~400 µs`), the DSP runs entirely from internal PMEM/DMEM (`0x72000000`) and never reads SHARERAM staging again.
 
 ## Using It
@@ -133,13 +133,29 @@ open_ofdm_view stock
 ### Clean-Room DSP Verification
 
 ```sh
-# Rebuild & verify all 24 DSP kernels in CevaSim (strict-timing) and confirm reproducible assets
+# Rebuild & verify all 25 DSP kernels in CevaSim (strict-timing) and confirm reproducible assets
 python3 dsp/ceva_asm.py selftest
 python3 dsp/ceva_sim.py selftest
+python3 dsp/dsp_ofdm_kernels.py
 python3 dsp/build_dsp.py --check
 
 # Live Goggles 3 silicon check (stages assets/dsp_boot.bin + dsp_rpc.bin, runs OP_NOOP + OP_FFT1024)
 open_ofdm_view dsp-test
+```
+
+### Zero-VTX Silicon Replay & Pixel-QA Regression Gate
+
+Feed a saved 2-antenna 27 MS/s IQ capture through real Sparrow2 AP + CEVA-XC DSP silicon (`demod-batch --live-fe`) and pipe directly into the host decoder + NV12 pixel-QA analyzer (`--replay - --qa`, catching solid color, snow, chroma blowout, and frozen frames without needing a live VTX):
+
+```sh
+# Run the 4-scenario regression gate over ADB (baseline_static, thermal_ramp_clean, cp_offset_anchor, endurance_loop_ramp)
+python3 test/ofdm_replay_eval.py --local-iq path/to/capture.iq
+python3 test/ofdm_replay_eval.py --quick --video0      # also display decoded NV12 frames on VIDEO0 OLED
+python3 test/ofdm_replay_eval.py --l1c-lite            # exercise opt-in standalone l1c_ofdm.bin
+
+# Direct on-device pipe example
+open_ofdm_view demod-batch /data/local/tmp/open_ofdm_replay.iq --ant2 --live-fe --sec 0.35 --cfo-hz 4500 --drift-hz-s 3000 -o - \
+  | open_ofdm_view --replay - --qa
 ```
 
 ### Host End-to-End Test

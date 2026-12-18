@@ -65,7 +65,7 @@
 #define DSP_CTL_RPC             2u
 #define DSP_CTL_HALT            3u
 
-/* Clean-room DSP RPC opcodes (1..24, matching dsp/build_dsp.py) */
+/* Clean-room DSP RPC opcodes (1..25, matching dsp/build_dsp.py) */
 #define DSP_OP_FFT64            1u
 #define DSP_OP_FFT128           2u
 #define DSP_OP_FFT256           3u
@@ -90,6 +90,7 @@
 #define DSP_OP_OFDM_ROT_SLICE    22u
 #define DSP_OP_EXEC_BATCH       23u
 #define DSP_OP_OFDM_FFT1024_2ANT 24u
+#define DSP_OP_OFDM_NCO_MIX_2ANT 25u
 
 typedef struct {
     volatile uint32_t magic;    /* +0x00: DSP writes "S2RP" once ready in poll loop */

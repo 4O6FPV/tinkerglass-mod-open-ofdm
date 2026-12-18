@@ -348,6 +348,7 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
     d->last_w_sc      = 0.0f;
     d->sym_t_acc      = 0.0f;
     d->drift          = 0.0f;
+    d->cfo_hz         = 0.0f;
     d->noise[0]       = -1.0f;
     d->noise[1]       = -1.0f;
     for (int o = 0; o < 4; o++) d->ph_votes[o] = 0.0f;
@@ -356,6 +357,65 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
         d->h2_re[1][n] = 0.0f; d->h2_im[1][n] = 0.0f;
         d->h2_cnt[n]   = 0u;
     }
+}
+
+/*
+ * Coherently shift the demodulator's timing reference by `delta_samps` (+2 or -2) when
+ * `rd_samp` is stepped toward the center of the 32-sample CP by `s2_auto_fe`:
+ *   - Y_new[k] = Y_old[k] * exp(+j * omega * k),  omega = delta_samps * (2*pi / 1024).
+ *   - Rotate continual pilot refs `pref` by exp(+j * omega * k_i) so `g` stays near 0.
+ *   - Rotate scattered comb squares `sq` by exp(+j * 2*omega * k) so the 32-sym ring stays coherent.
+ *   - Decrement `g_baked -= omega` so in-flight old MRC weights stay aligned via `dg = g - g_used`
+ *     until the 21-step background weight rebuild finishes (~3.2 ms, zero EVM hit!).
+ */
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_shift_ref(struct s2_ofdm_demod *d, int delta_samps)
+{
+    if (!d->have_ref || delta_samps == 0) return;
+    const float omega = (float)delta_samps * (6.283185307f / 1024.0f);
+    const int   two   = (d->ants == 2);
+
+    for (int i = 0; i < 24; i++) {
+        float sn, cs;
+        s2_sincosf_fast(omega * (float)k_s2_ofdm_pilots[i], &sn, &cs);
+        float pr = d->pref_re[0][i], pi = d->pref_im[0][i];
+        d->pref_re[0][i] = pr * cs - pi * sn;
+        d->pref_im[0][i] = pr * sn + pi * cs;
+        if (two) {
+            float qr = d->pref_re[1][i], qi = d->pref_im[1][i];
+            d->pref_re[1][i] = qr * cs - qi * sn;
+            d->pref_im[1][i] = qr * sn + qi * cs;
+        }
+    }
+
+    float c2[112], s2[112];
+    float sn, cs, dsn, dcs;
+    s2_sincosf_fast(2.0f * omega * (-444.0f), &sn, &cs);
+    s2_sincosf_fast(2.0f * omega * 8.0f, &dsn, &dcs);
+    for (int n = 0; n < 112; n++) {
+        c2[n] = cs;
+        s2[n] = sn;
+        float ncs = cs * dcs - sn * dsn;
+        sn = cs * dsn + sn * dcs;
+        cs = ncs;
+    }
+
+    uint32_t n_slots = (d->sym_in < S2_DEMOD_AVG) ? d->sym_in : S2_DEMOD_AVG;
+    for (uint32_t s = 0u; s < n_slots; s++) {
+        int ph_s = (int)d->win_ph[s];
+        for (int idx = 0; idx < 28; idx++) {
+            int n = ph_s + (idx << 2);
+            float cr = c2[n], ci = s2[n];
+            float r0 = d->sq_re[0][s][idx], i0 = d->sq_im[0][s][idx];
+            d->sq_re[0][s][idx] = r0 * cr - i0 * ci;
+            d->sq_im[0][s][idx] = r0 * ci + i0 * cr;
+            if (two) {
+                float r1 = d->sq_re[1][s][idx], i1 = d->sq_im[1][s][idx];
+                d->sq_re[1][s][idx] = r1 * cr - i1 * ci;
+                d->sq_im[1][s][idx] = r1 * ci + i1 * cr;
+            }
+        }
+    }
+    d->g_baked -= omega;
 }
 
 /* Auto-detect integer FFT bin shift sh in [-6..+6] from occupied-vs-DC-hole spectrum */
@@ -668,7 +728,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
             for (int o = 0; o < 4; o++) {
-                d->ph_votes[o] = d->ph_votes[o] * 0.96f + ((o == off) ? 1.0f : 0.0f);
+                d->ph_votes[o] = d->ph_votes[o] * 0.75f + ((o == off) ? 1.0f : 0.0f);
             }
         }
     } else {
@@ -1562,7 +1622,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
             for (int o = 0; o < 4; o++) {
-                d->ph_votes[o] = d->ph_votes[o] * 0.96f + ((o == off) ? 1.0f : 0.0f);
+                d->ph_votes[o] = d->ph_votes[o] * 0.75f + ((o == off) ? 1.0f : 0.0f);
             }
         }
     }

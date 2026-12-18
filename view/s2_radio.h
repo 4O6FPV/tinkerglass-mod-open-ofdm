@@ -60,4 +60,26 @@ void s2_radio_stop(void);
 /* Stop streaming, restore stock NCO/resampler/filter, exit AMT mode, halt DSP, and close USB. */
 void s2_radio_close(void);
 
+typedef struct {
+    const char *iq_path;
+    const char *out_path;     /* file path or "-" for stdout */
+    const char *boot_path;
+    const char *rpc_path;
+    int         ants;         /* 1 or 2 */
+    double      offset_hz;    /* coarse capture LO offset (default -487000.0) */
+    uint32_t    max_syms;     /* 0 = auto from dur_sec or full file */
+    uint32_t    loop_syms;    /* exact symbol count per loop wrap (0 = full file) */
+    double      dur_sec;      /* duration in seconds (overrides max_syms if > 0) */
+    double      loop_sec;     /* limit file length in seconds */
+    int         wrap_test;    /* exercise SHARERAM ring wrap path */
+    int         live_fe;      /* enable on-chip closed-loop DSP NCO + CP-center anchor */
+    double      inj_cfo_hz;   /* injected initial CFO (Hz) when live_fe != 0 */
+    double      drift_hz_s;   /* injected linear frequency drift (Hz/s) when live_fe != 0 */
+    int         cp_off;       /* initial CP timing offset (even samples) */
+} s2_demod_batch_cfg_t;
+
+/* Zero-VTX silicon replay: feeds a saved 2-ant 27 MS/s IQ capture through real Sparrow2 AP + CEVA-XC DSP
+ * via S2_USB_OP_DEMOD_BATCH and writes 480 B/sym `struct s2_ofdm_sym_pkt` packets to cfg->out_path ("-" = stdout). */
+int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg);
+
 #endif /* OFDM_S2_RADIO_H */

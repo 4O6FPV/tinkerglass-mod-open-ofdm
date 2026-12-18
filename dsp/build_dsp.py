@@ -58,7 +58,7 @@ RPC_BATCH_REM_ADDR  = 0x00000164
 RPC_MAGIC_READY = 0x53325250  # "S2RP"
 RPC_STATUS_OK   = 0x53324F4B  # "S2OK"
 
-# Sequential opcodes (1..23) matching hook/dsp_offload.h
+# Sequential opcodes (1..25) matching hook/dsp_offload.h
 OP_FFT64           = 1
 OP_FFT128          = 2
 OP_FFT256          = 3
@@ -81,8 +81,9 @@ OP_VADD16          = 19
 OP_OFDM_GATHER       = 20
 OP_OFDM_MRC_COMBINE  = 21
 OP_OFDM_ROT_SLICE    = 22
-OP_EXEC_BATCH       = 23
+OP_EXEC_BATCH        = 23
 OP_OFDM_FFT1024_2ANT = 24
+OP_OFDM_NCO_MIX_2ANT = 25
 
 # Joint 2-antenna 64x16 interleaved Radix-4 FFT1024 DMEM tables (inside reserved < 0x20000!)
 OFDM_2ANT_BITREV_A_DMEM = 0x0001D400  # 64 B  : [bitrev4(i)*2 * 256] (even rows = ANT A)
@@ -218,8 +219,9 @@ def build_dsp_rpc_container(
         "do_ofdm_gather",      # 20 = OP_OFDM_GATHER
         "do_ofdm_mrc_combine", # 21 = OP_OFDM_MRC_COMBINE
         "do_ofdm_rot_slice",   # 22 = OP_OFDM_ROT_SLICE
-        "do_exec_batch",      # 23 = OP_EXEC_BATCH
+        "do_exec_batch",       # 23 = OP_EXEC_BATCH
         "do_ofdm_fft1024_2ant",# 24 = OP_OFDM_FFT1024_2ANT
+        "do_ofdm_nco_mix_2ant",# 25 = OP_OFDM_NCO_MIX_2ANT
     ]
     for grp_start in range(0, len(all_targets), 4):
         chunk = all_targets[grp_start : grp_start + 4]
@@ -663,6 +665,16 @@ def build_dsp_rpc_container(
     asm.br("cmd_done")
     asm.nop(2)
 
+    # OP 25: Phase-continuous 16-wide SIMD 2-antenna time-domain NCO mixer (in-place on raw_2ant, ~1.17 us!)
+    #   a0 = raw_2ant_dmem (8 KiB), a1 = vbase_dmem (128 B), a2 = rot0_q15, a3 = step16_q15
+    asm.label("do_ofdm_nco_mix_2ant")
+    _emit_reload_a0_a3(asm)
+    asm.call_label("sub_ofdm_nco_mix_2ant")
+    asm.nop(2)
+    asm.mov32_d(0, 0)
+    asm.br("cmd_done")
+    asm.nop(2)
+
     # 6. Completion fence: if batch_rem > 0, chain immediately to next command in DMEM with zero
     #    AP mailbox handshake! Otherwise restore clean vector modes, signal "S2OK", clear cmd_op.
     asm.label("cmd_done")
@@ -734,6 +746,7 @@ def build_dsp_rpc_container(
     ofdm_kern.emit_sub_ofdm_gather(asm,      label="sub_ofdm_gather")
     ofdm_kern.emit_sub_ofdm_mrc_combine(asm, label="sub_ofdm_mrc_combine")
     ofdm_kern.emit_sub_ofdm_rot_slice(asm,   label="sub_ofdm_rot_slice")
+    ofdm_kern.emit_sub_ofdm_nco_mix_2ant(asm,label="sub_ofdm_nco_mix_2ant")
     kern.emit_sub_twiddle_mul(asm, label="sub_twiddle_mul")
     kern.emit_sub_transpose_4x4(asm, label="sub_transpose_4x4")
     kern.emit_sub_pack_rows(asm, words_per_row=4, label="sub_pack_4")
@@ -1248,6 +1261,47 @@ def verify_dsp_rpc(
             assert sqnr_a >= 54.0, f"OP_OFDM_FFT1024_2ANT ant{ant} SQNR={sqnr_a:.1f} dB < 54 dB"
         print(f"[PASS] OP_OFDM_FFT1024_2ANT: {pkts_2a} pkts (~{pkts_2a/780.0:.2f} us @ 780 MHz), ant0+ant1 SQNR={sqnr_a:.1f} dB!")
 
+    # 12. OP_OFDM_NCO_MIX_2ANT (25): Phase-continuous 2-antenna SIMD NCO mixer (~1.2 us, SQNR >= 45 dB!)
+    f_nco_t = -22500.0
+    phi0_t = 0.85
+    dphi_t = 2.0 * math.pi * f_nco_t / 27000000.0
+    nco_mem: dict[int, int] = {}
+    for m in range(16):
+        w_m = (int(round(math.cos(m * dphi_t) * 32767.0)) & 0xFFFF) | (
+            (int(round(math.sin(m * dphi_t) * 32767.0)) & 0xFFFF) << 16
+        )
+        nco_mem[0x21000 + 8 * m] = w_m
+        nco_mem[0x21000 + 8 * m + 4] = w_m
+    rot0_t = (int(round(math.cos(-phi0_t) * 32767.0)) & 0xFFFF) | (
+        (int(round(math.sin(-phi0_t) * 32767.0)) & 0xFFFF) << 16
+    )
+    step16_t = (int(round(math.cos(-16.0 * dphi_t) * 32767.0)) & 0xFFFF) | (
+        (int(round(math.sin(-16.0 * dphi_t) * 32767.0)) & 0xFFFF) << 16
+    )
+    raw_ref_n = []
+    for n in range(1024):
+        for a in range(2):
+            iv, qv = rng.randint(-3000, 3000), rng.randint(-3000, 3000)
+            nco_mem[0x22000 + (2 * n + a) * 4] = (iv & 0xFFFF) | ((qv & 0xFFFF) << 16)
+            raw_ref_n.append(complex(iv, qv))
+    sim_nco, pkts_nco = _run_op(
+        OP_OFDM_NCO_MIX_2ANT, 0x22000, 0x21000, rot0_t, step16_t,
+        dmem=nco_mem, load_tables=False, max_packets=20_000,
+    )
+    e2_n = 0.0
+    p2_n = 0.0
+    for n in range(1024):
+        ph = complex(math.cos(-(phi0_t + n * dphi_t)), math.sin(-(phi0_t + n * dphi_t)))
+        for a in range(2):
+            g_w = sim_nco.read_u32(0x22000 + (2 * n + a) * 4)
+            gr, gi = struct.unpack("<2h", struct.pack("<I", g_w))
+            exp = raw_ref_n[2 * n + a] * ph
+            e2_n += abs(complex(gr, gi) - exp) ** 2
+            p2_n += abs(exp) ** 2
+    sqnr_nco = 10.0 * math.log10(p2_n / max(e2_n, 1e-12))
+    assert sqnr_nco >= 45.0, f"OP_OFDM_NCO_MIX_2ANT SQNR={sqnr_nco:.1f} dB < 45 dB"
+    print(f"[PASS] OP_OFDM_NCO_MIX_2ANT: {pkts_nco} pkts (~{pkts_nco/780.0:.2f} us @ 780 MHz), SQNR={sqnr_nco:.1f} dB!")
+
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
@@ -1287,7 +1341,7 @@ def main() -> int:
         print(f"[ok] Wrote {len(container)} B -> {args.output}")
         print(f"Clean-room DSP RPC engine: PMEM={len(words)*2} B @ 0x000002c0, "
               f"boot={len(boot_bytes)} B @ 0x{DEFAULT_BOOT_ADDR:08x}, "
-              f"stage=0x{args.stage_addr:08x}, container={len(container)} B (24 ops, FFT 64..2048)")
+              f"stage=0x{args.stage_addr:08x}, container={len(container)} B (25 ops, FFT 64..2048)")
 
     if args.disasm:
         for ln in ceva_asm.disasm_words(words, 0x000002C0):

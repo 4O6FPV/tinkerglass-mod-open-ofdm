@@ -468,18 +468,23 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     s2_auto_fe_publish_telem(fe, 0u, 0u, 0u);
 }
 
-/* Clamp fe->nco_hz within +-80 kHz of initial tuned frequency (and +-1.5 MHz abs) before writing HW NCO */
+/* Clamp fe->nco_hz within +-100 kHz of initial tuned frequency (and +-1.5 MHz abs).
+ * On stock L1C: writes lock-free atomic desc[29] SHARERAM hook.
+ * On standalone AMT Lite: updates fe->nco_hz in RAM ONLY — hardware RXDFE NCO stays frozen
+ * (zero phase/inter-antenna jump!), and CEVA-XC OP_OFDM_NCO_MIX_2ANT tracks smoothly to < 1 Hz! */
 static inline void s2_auto_nco_apply_delta(struct s2_auto_fe *fe, int32_t delta_hz)
 {
     int32_t next = fe->nco_hz + delta_hz;
-    int32_t lo   = fe->nco_init_hz - 80000;
-    int32_t hi   = fe->nco_init_hz + 80000;
+    int32_t lo   = fe->nco_init_hz - 100000;
+    int32_t hi   = fe->nco_init_hz + 100000;
     if (lo < -1500000) lo = -1500000;
     if (hi >  1500000) hi =  1500000;
     if (next < lo) next = lo;
     if (next > hi) next = hi;
     fe->nco_hz = next;
-    (void)s2_auto_nco_write_hz(fe->nco_hz, fe->f_adc_hz);
+    if (!s2_amt_lite_active()) {
+        (void)s2_auto_nco_write_hz(fe->nco_hz, fe->f_adc_hz);
+    }
 }
 
 /* Measure ANT2 (W0) & ANT3 (W1) RMS and Peak over 256 strided samples in SHARERAM ring (~7 us) */
@@ -599,9 +604,9 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     if (coh_q10 > 1024u) coh_q10 = 1024u;
     fe->cp_coh_q10 = coh_q10;
 
-    /* Require coh >= 540/1024 (>7 sigma above 528-trial thermal noise max) AND active RMS >= 35 LSB. */
+    /* Require coh in [540..960]/1024 (>7 sigma above noise, rejects 1000..1024 DC/stall transients!) */
     uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
-    if (coh_q10 >= 540u && active_rms >= 35u) {
+    if (coh_q10 >= 540u && coh_q10 <= 960u && active_rms >= 35u) {
         uint32_t locked = (base_samp + best_off) & ring_mask;
         /* Sample fresh live RXDFE write pointer right AFTER acquire loop and advance `locked`
          * by exact multiples of T_SYM=1056 so lag stays cleanly <= 4 * T_SYM (zero overrun!). */
@@ -618,7 +623,12 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         *rd_samp = locked;
         int32_t cfo_est = s2_atan2_cfo_hz(best_re, best_im);
         fe->cfo_resid_hz = cfo_est;
-        s2_auto_nco_apply_delta(fe, -cfo_est);
+        if (s2_amt_lite_active()) {
+            /* Raw SHARERAM IQ is pre-DSP-NCO -> set absolute target offset directly */
+            fe->nco_hz = fe->nco_init_hz - cfo_est;
+        } else {
+            s2_auto_nco_apply_delta(fe, -cfo_est);
+        }
         fe->state      = 2u; /* TRACK */
         fe->loss_ticks = 0u;
         fe->lock_ticks = 2u;
@@ -717,7 +727,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
     if (fe->slip_cd > 0u) fe->slip_cd--;
 
     uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
-    if (coh_q10 >= S2_CP_COH_LOCK_Q10 && active_rms >= 35u) {
+    if (coh_q10 >= S2_CP_COH_LOCK_Q10 && coh_q10 <= 960u && active_rms >= 35u) {
         fe->loss_ticks = 0u;
         if (fe->state != 2u) {
             fe->lock_ticks++;
@@ -768,14 +778,18 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
             fe->slip_cd       = 16u; /* 20 ms minimum spacing between slips */
         }
 
-        /* Damped quantized live RXDFE NCO CFO tracker (gain=0.05, quantum=40 Hz) */
-        int32_t cfo_hz = s2_atan2_cfo_hz(on_re, on_im);
-        fe->cfo_resid_hz = cfo_hz;
-        fe->cfo_accum   += cfo_hz;
-        if (fe->cfo_accum >= 800 || fe->cfo_accum <= -800) {
-            int32_t step_hz = fe->cfo_accum / 20; /* 0.05 damping */
-            fe->cfo_accum  -= step_hz * 20;
-            s2_auto_nco_apply_delta(fe, -step_hz);
+        /* Damped quantized live RXDFE NCO CFO tracker (40 Hz quantum, 0.05 damping) for stock L1C.
+         * On standalone AMT Lite, closed-loop post-NCO CFO tracking runs inside ap_ofdm via CEVA-XC
+         * OP_OFDM_NCO_MIX_2ANT (phase-continuous, zero inter-antenna skew, zero HW NCO resets!). */
+        if (!s2_amt_lite_active()) {
+            int32_t cfo_hz = s2_atan2_cfo_hz(on_re, on_im);
+            fe->cfo_resid_hz = cfo_hz;
+            fe->cfo_accum   += cfo_hz;
+            if (fe->cfo_accum >= 800 || fe->cfo_accum <= -800) {
+                int32_t step_hz = fe->cfo_accum / 20; /* 0.05 damping */
+                fe->cfo_accum  -= step_hz * 20;
+                s2_auto_nco_apply_delta(fe, -step_hz);
+            }
         }
     } else {
         fe->cfo_resid_hz  = 0;

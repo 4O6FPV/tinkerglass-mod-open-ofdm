@@ -510,6 +510,78 @@ def _wrap16(v: int) -> int:
     return v - 0x10000 if (v & 0x8000) else v
 
 
+def emit_sub_ofdm_nco_mix_2ant(asm: ca.CevaAsm, label: str = "sub_ofdm_nco_mix_2ant") -> None:
+    """
+    Phase-continuous 16-wide SIMD 2-antenna time-domain complex NCO mixer (in-place, Q15):
+      `raw[n] = raw[n] * exp(-j * (phi_0 + n * dphi))`  for `n = 0..1023` (BOTH ANT2 & ANT3!).
+
+    Inputs:
+      a0 = raw_2ant_dmem (8192 B, 64 B aligned: 1024 interleaved [ANT2, ANT3] int16 I/Q pairs)
+      a1 = vbase_dmem    (128 B, 64 B aligned:
+                            +0x00: [e^{+j*0*dphi} x2, ..., e^{+j*7*dphi}  x2] Q15
+                            +0x40: [e^{+j*8*dphi} x2, ..., e^{+j*15*dphi} x2] Q15)
+      a2 = rot0_q15      (packed Q15 e^{-j*phi_0} = (im << 16) | (re & 0xffff))
+      a3 = step16_q15    (packed Q15 e^{-j*16*dphi} = (im << 16) | (re & 0xffff))
+
+    Runs in ~750 packets (~0.96 us @ 780 MHz) with identical phasors on ANT2 & ANT3
+    (zero inter-antenna phase skew, zero sample drop, zero hardware RXDFE reset!).
+    """
+    asm.label(label)
+    asm.vlbf(1, "vps0")                  # Q15: >> 15
+    asm.vlbf(3, "vmsn0")                 # signed vector multiply
+    asm.mov32_r(0x40, "s0")              # 64 B vector stride (8 dual-ant samples / vec)
+
+    asm.mov_d_to_r(0, 0)                 # r0 = raw_2ant_dmem (read ptr)
+    asm.mov_d_to_r(1, 0)                 # r1 = raw_2ant_dmem (write ptr)
+    asm.mov_d_to_r(2, 1)                 # r2 = vbase_dmem
+    asm.nop(2)
+
+    # Load vbase0 (+0x00) -> vi6, vbase1 (+0x40) -> vi7
+    asm.vlddw(2, "vi6", mode="s0", unit=0)
+    asm.vlddw(2, "vi7", mode="s0", unit=0)
+
+    # Broadcast rot0_q15 (a2) -> vi8, step16_q15 (a3) -> vi9
+    asm.mov_a_to_a(0, 2)
+    asm.nop(4)
+    asm.vmova_a0_vc0()
+    asm.nop(2)
+    asm.vfill(0, "vi8")
+
+    asm.mov_a_to_a(0, 3)
+    asm.nop(4)
+    asm.vmova_a0_vc0()
+    asm.nop(2)
+    asm.vfill(0, "vi9")
+
+    # Initial rotating phasors:
+    #   vi10 = vbase0 * conj(rot0) = exp(+j * (phi_0 + (0..7)*dphi))
+    #   vi11 = vbase1 * conj(rot0) = exp(+j * (phi_0 + (8..15)*dphi))
+    asm.nop(2)
+    asm.vmpyxp_conj("vi6", "vi8", "vi10")
+    asm.vmpyxp_conj("vi7", "vi8", "vi11")
+    asm.mov32_d(63, 4)                   # 64 iters x 2 vecs = 128 vecs = 1024 dual-ant samples
+    asm.nop(7)
+    asm.mov_lci0(4)
+    asm.nop(3)
+
+    endl = f"{label}_end"
+    asm.bkrep(endl)
+    asm.vlddw(0, "vi0", mode="s0", unit=1)
+    asm.vlddw(0, "vi1", mode="s0", unit=1)
+    asm.nop(2)
+    asm.vmpyxp_conj("vi0", "vi10", "vi2")
+    asm.vmpyxp_conj("vi1", "vi11", "vi3")
+    asm.vmpyxp_conj("vi10", "vi9", "vi10")
+    asm.vmpyxp_conj("vi11", "vi9", "vi11")
+    asm.nop(1)
+    asm.vstdw("vi2", 1, mode="s0")
+    asm.label(endl)
+    asm.vstdw("vi3", 1, mode="s0")
+    asm.nop(2)
+    asm.ret()
+    asm.nop(2)
+
+
 def _cmul_conj_q15(z: tuple[int, int], w: tuple[int, int]) -> tuple[int, int]:
     zr, zi = z
     wr, wi = w
@@ -559,7 +631,7 @@ def _ref_rot_slice(
 
 
 def verify_ofdm_kernels() -> None:
-    """Verify all 4 Phase C OpenOFDM kernels bit-exact in `CevaSim(strict_timing=True)`."""
+    """Verify all 5 Phase C OpenOFDM kernels bit-exact in `CevaSim(strict_timing=True)`."""
     rng = random.Random(0x5248445A)
 
     # ---- Test 1: sub_ofdm_gather (64 bins AND 152 bins) ----
@@ -710,6 +782,59 @@ def verify_ofdm_kernels() -> None:
             f"[PASS] sub_ofdm_rot_slice(sh={sh:+d}, linear-slope): {steps_s:4d} pkts "
             f"(~{steps_s/624.0:.2f} us @ 624 MHz), 0/448 byte mismatches! (code={len(pmem2)} B)"
         )
+
+    # ---- Test 5: sub_ofdm_nco_mix_2ant (1024 dual-ant samples, +/-85 kHz) ----
+    asm_n = ca.CevaAsm(0x000002D0)
+    asm_n.sp_init_dmem()
+    asm_n.vec_init(enable_stride=True, include_modg=True)
+    asm_n.mov32_r(0x20000, 5)
+    asm_n.nop(2)
+    asm_n.ldw(5, 0, post_inc=True, unsigned=False)
+    asm_n.ldw(5, 1, post_inc=True, unsigned=False)
+    asm_n.ldw(5, 2, post_inc=True, unsigned=False)
+    asm_n.ldw(5, 3, post_inc=True, unsigned=False)
+    asm_n.nop(4)
+    asm_n.call_label("sub_ofdm_nco_mix_2ant")
+    asm_n.nop(2)
+    asm_n.halt()
+    emit_sub_ofdm_nco_mix_2ant(asm_n)
+    pmem_n, words_n = asm_n.finalize()
+
+    for f_hz, phi0 in ((+500.0, 0.37), (-18450.0, -1.92), (+85000.0, 2.71)):
+        dphi = 2.0 * math.pi * f_hz / 27000000.0
+        vbase = []
+        for m in range(16):
+            cs_q = int(round(math.cos(m * dphi) * 32767.0))
+            sn_q = int(round(math.sin(m * dphi) * 32767.0))
+            vbase.append((cs_q, sn_q))
+            vbase.append((cs_q, sn_q))
+        rot0_u32 = (int(round(math.cos(-phi0) * 32767.0)) & 0xFFFF) | (
+            (int(round(math.sin(-phi0) * 32767.0)) & 0xFFFF) << 16
+        )
+        step16_u32 = (int(round(math.cos(-16.0 * dphi) * 32767.0)) & 0xFFFF) | (
+            (int(round(math.sin(-16.0 * dphi) * 32767.0)) & 0xFFFF) << 16
+        )
+        raw_n = [(rng.randint(-4000, 4000), rng.randint(-4000, 4000)) for _ in range(2048)]
+        sim_n = cs.CevaSim(words_n, base_addr=0x000002D0, strict_timing=True)
+        sim_n.load_bytes(0x20000, struct.pack("<4I", 0x22000, 0x21000, rot0_u32, step16_u32))
+        sim_n.load_bytes(0x21000, _pack_iq(vbase))
+        sim_n.load_bytes(0x22000, _pack_iq(raw_n))
+        steps_n = sim_n.run(max_packets=20000)
+        got_n = sim_n.dump_bytes(0x22000, 8192)
+        e2 = 0.0
+        p2 = 0.0
+        for n in range(1024):
+            ang = -(phi0 + n * dphi)
+            ph = complex(math.cos(ang), math.sin(ang))
+            for a in range(2):
+                gr, gi = struct.unpack_from("<hh", got_n, (2 * n + a) * 4)
+                xr, xi = raw_n[2 * n + a]
+                exp = complex(xr, xi) * ph
+                e2 += abs(complex(gr, gi) - exp) ** 2
+                p2 += abs(exp) ** 2
+        sqnr = 10.0 * math.log10(p2 / max(e2, 1e-12))
+        assert sqnr >= 45.0, f"sub_ofdm_nco_mix_2ant(f={f_hz}): SQNR={sqnr:.2f} dB < 45 dB!"
+    print(f"[PASS] sub_ofdm_nco_mix_2ant(1024x2): {steps_n:4d} pkts (~{steps_n/780.0:.2f} us @ 780 MHz), SQNR={sqnr:.1f} dB! (code={len(pmem_n)} B)")
 
 
 if __name__ == "__main__":

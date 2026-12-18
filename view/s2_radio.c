@@ -646,3 +646,335 @@ void s2_radio_close(void) {
     pthread_mutex_destroy(&g_s2.mu);
     pthread_cond_destroy(&g_s2.cv);
 }
+
+static uint32_t s2_read32(int fd, uint32_t addr) {
+    struct s2_usb_rsp rsp;
+    memset(&rsp, 0, sizeof rsp);
+    if (s2_rpc(fd, S2_USB_OP_READ32, addr, 0u, 0u, 0u, &rsp, NULL, 0u) == 0 && rsp.status == 0u) {
+        return rsp.v0;
+    }
+    return 0u;
+}
+
+int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
+    if (!cfg || !cfg->iq_path || !cfg->out_path || !cfg->boot_path || !cfg->rpc_path) return -1;
+    const int is_stdout = (strcmp(cfg->out_path, "-") == 0);
+    FILE *logf = is_stdout ? stderr : stdout;
+    const int ants = (cfg->ants == 1) ? 1 : 2;
+    const double fs = 27.0e6;
+    uint32_t max_syms = cfg->max_syms;
+    if (cfg->dur_sec > 0.0 && max_syms == 0u) {
+        max_syms = (uint32_t)llround(cfg->dur_sec * (fs / 1056.0));
+        max_syms = ((max_syms + 15u) / 16u) * 16u;
+    }
+
+    FILE *fi = fopen(cfg->iq_path, "rb");
+    if (!fi) { fprintf(stderr, "[demod-batch] cannot open %s: %s\n", cfg->iq_path, strerror(errno)); return -1; }
+    fseek(fi, 0, SEEK_END);
+    long fsz = ftell(fi);
+    fseek(fi, 0, SEEK_SET);
+    size_t n_samps = (fsz > 0) ? ((size_t)fsz / 8u) : 0u;
+    if (cfg->loop_sec > 0.0) {
+        size_t lim = (size_t)llround(cfg->loop_sec * fs);
+        if (lim > 65536u && lim < n_samps) n_samps = lim;
+    }
+    if (n_samps < 16384u) {
+        fprintf(stderr, "[demod-batch] IQ file too short (%zu samples)\n", n_samps);
+        fclose(fi);
+        return -1;
+    }
+
+    size_t ncal = (n_samps < 32768u) ? n_samps : 32768u;
+    int16_t *cal_raw = (int16_t *)malloc(ncal * 8u);
+    if (!cal_raw || fread(cal_raw, 8u, ncal, fi) != ncal) {
+        fprintf(stderr, "[demod-batch] failed reading calibration header from %s\n", cfg->iq_path);
+        free(cal_raw);
+        fclose(fi);
+        return -1;
+    }
+
+    double mi[2] = { 0.0, 0.0 }, mq[2] = { 0.0, 0.0 }, ciq[2] = { 0.0, 0.0 }, gq[2] = { 1.0, 1.0 };
+    for (int a = 0; a < 2; a++) {
+        for (size_t i = 0; i < ncal; i++) {
+            mi[a] += cal_raw[4u * i + 2u * a];
+            mq[a] += cal_raw[4u * i + 2u * a + 1u];
+        }
+        mi[a] /= (double)ncal;
+        mq[a] /= (double)ncal;
+        double vi = 0.0, vq = 0.0, cov = 0.0;
+        for (size_t i = 0; i < ncal; i++) {
+            double di = cal_raw[4u * i + 2u * a] - mi[a];
+            double dq = cal_raw[4u * i + 2u * a + 1u] - mq[a];
+            vi += di * di;
+            vq += dq * dq;
+            cov += di * dq;
+        }
+        ciq[a] = cov / (vi + 1e-12);
+        double rho = cov / sqrt(vi * vq + 1e-12);
+        gq[a] = sqrt(vi / (vq * (1.0 - rho * rho) + 1e-12));
+    }
+
+    const double w0 = -2.0 * 3.14159265358979323846 * cfg->offset_hz / fs;
+    const int acq_a = 1;
+    size_t np12 = (ncal < 12u * 1056u) ? ncal : (12u * 1056u);
+    double *p_re = (double *)malloc(np12 * sizeof(double));
+    double *p_im = (double *)malloc(np12 * sizeof(double));
+    if (!p_re || !p_im) {
+        free(p_re); free(p_im); free(cal_raw); fclose(fi);
+        return -1;
+    }
+    for (size_t i = 0; i < np12; i++) {
+        double di = cal_raw[4u * i + 2u * acq_a] - mi[acq_a];
+        double dq = (cal_raw[4u * i + 2u * acq_a + 1u] - mq[acq_a] - ciq[acq_a] * di) * gq[acq_a];
+        double ang = w0 * (double)i;
+        double cs = cos(ang), sn = sin(ang);
+        p_re[i] = di * cs - dq * sn;
+        p_im[i] = di * sn + dq * cs;
+    }
+    double best_m2 = -1.0, best_r = 0.0, best_i = 0.0;
+    int best_off = 0;
+    for (int off = 0; off < 1056; off += 2) {
+        double ar = 0.0, ai = 0.0;
+        for (int sym = 0; sym < 8; sym++) {
+            int b = sym * 1056 + off;
+            for (int k = 0; k < 32; k++) {
+                ar += p_re[b + k] * p_re[b + k + 1024] + p_im[b + k] * p_im[b + k + 1024];
+                ai += p_re[b + k] * p_im[b + k + 1024] - p_im[b + k] * p_re[b + k + 1024];
+            }
+        }
+        double m2 = ar * ar + ai * ai;
+        if (m2 > best_m2) { best_m2 = m2; best_r = ar; best_i = ai; best_off = off; }
+    }
+    free(p_re); free(p_im); free(cal_raw);
+
+    const double cfo_est = atan2(best_i, best_r) * fs / (2.0 * 3.14159265358979323846 * 1024.0);
+    const double base_nco = -cfg->offset_hz - cfo_est;
+    fprintf(logf, "[demod-batch] %s (%zu samps, %d-ant): best_off=%d cfo_est=%+.1f Hz base_nco=%+.1f Hz "
+                  "live_fe=%d inj_cfo=%+.1f Hz drift=%+.1f Hz/s cp_off=%+d dur=%.2fs\n",
+            cfg->iq_path, n_samps, ants, best_off, cfo_est, base_nco, cfg->live_fe,
+            cfg->inj_cfo_hz, cfg->drift_hz_s, cfg->cp_off,
+            (max_syms > 0u) ? ((double)max_syms * 1056.0 / fs) : ((double)n_samps / fs));
+    fflush(logf);
+
+    if (s2_radio_open(cfg->boot_path, cfg->rpc_path) != 0) {
+        fclose(fi);
+        return -1;
+    }
+    const int fd = g_s2.fd;
+
+    FILE *fo = is_stdout ? stdout : fopen(cfg->out_path, "wb");
+    if (!fo) {
+        fprintf(stderr, "[demod-batch] cannot create %s: %s\n", cfg->out_path, strerror(errno));
+        s2_radio_close();
+        fclose(fi);
+        return -1;
+    }
+
+    const uint32_t BATCH_SYMS = 16u;
+    const uint32_t BATCH_SAMPS = BATCH_SYMS * 1056u;
+    int16_t *raw_batch = (int16_t *)malloc(BATCH_SAMPS * 8u);
+    int16_t *iq_batch  = (int16_t *)malloc(BATCH_SAMPS * 8u);
+    struct s2_ofdm_sym_pkt *pkts = (struct s2_ofdm_sym_pkt *)malloc(BATCH_SYMS * sizeof(struct s2_ofdm_sym_pkt));
+    if (!raw_batch || !iq_batch || !pkts) {
+        free(raw_batch); free(iq_batch); free(pkts);
+        if (!is_stdout) fclose(fo);
+        s2_radio_close();
+        fclose(fi);
+        return -1;
+    }
+
+    int fail = 0;
+    int64_t init_pos = (int64_t)best_off + (int64_t)((cfg->cp_off / 2) * 2);
+    if (init_pos < 0) init_pos += 1056;
+    size_t pos = (size_t)init_pos;
+    const size_t loop_wrap_start = (size_t)best_off;
+    uint32_t total_syms = 0u, loop_pos_syms = 0u, batches = 0u, relocks = 0u, loops = 0u;
+    int32_t total_slips = 0;
+    uint64_t sum_tot_cyc = 0ULL, sum_dsp_cyc = 0ULL;
+    uint32_t max_tot_cyc = 0u;
+    int need_init = 1, need_relock = 0;
+    double global_samp = 0.0, inj_phi = 0.0;
+    const double two_pi_over_fs = 2.0 * 3.14159265358979323846 / fs;
+    const double w_base = two_pi_over_fs * base_nco;
+    struct s2_usb_rsp rsp;
+
+    const uint64_t t_wall0 = now_us();
+    for (;;) {
+        if (max_syms > 0u && total_syms >= max_syms) break;
+        uint32_t cur_syms = BATCH_SYMS;
+        if (cfg->loop_syms > 0u) {
+            if (loop_pos_syms >= cfg->loop_syms) {
+                pos = loop_wrap_start;
+                loop_pos_syms = 0u;
+                loops++;
+            }
+            if (loop_pos_syms + cur_syms > cfg->loop_syms) {
+                cur_syms = cfg->loop_syms - loop_pos_syms;
+            }
+        } else if (pos + (size_t)BATCH_SAMPS > n_samps - 2048u) {
+            if (max_syms == 0u) break;
+            pos = loop_wrap_start;
+            loops++;
+        }
+        uint32_t cur_samps = cur_syms * 1056u;
+        if (fseeko(fi, (off_t)pos * 8, SEEK_SET) != 0 ||
+            fread(raw_batch, 8u, cur_samps, fi) != cur_samps) {
+            fprintf(stderr, "[demod-batch] disk read failed at pos=%zu\n", pos);
+            fail = 1;
+            break;
+        }
+
+        double f_inj_mid = cfg->live_fe ? (cfg->inj_cfo_hz + cfg->drift_hz_s * ((global_samp + 0.5 * cur_samps) / fs)) : 0.0;
+        double w_tot = w_base + two_pi_over_fs * f_inj_mid;
+        double step_cs = cos(w_tot), step_sn = sin(w_tot);
+        double phi0 = w_base * (double)pos + inj_phi;
+        double cs = cos(phi0), sn = sin(phi0);
+        for (uint32_t i = 0u; i < cur_samps; i++) {
+            if ((i & 511u) == 0u && i > 0u) {
+                double t_s = (global_samp + (double)i) / fs;
+                double f_now = cfg->live_fe ? (cfg->inj_cfo_hz + cfg->drift_hz_s * t_s) : 0.0;
+                double w_now = w_base + two_pi_over_fs * f_now;
+                step_cs = cos(w_now);
+                step_sn = sin(w_now);
+                double a = w_base * (double)(pos + (size_t)i) + inj_phi +
+                           two_pi_over_fs * ((cfg->inj_cfo_hz * (double)i) +
+                           0.5 * cfg->drift_hz_s * ((2.0 * global_samp + (double)i) * (double)i / fs)) *
+                           (cfg->live_fe ? 1.0 : 0.0);
+                cs = cos(a);
+                sn = sin(a);
+            }
+            for (int a = 0; a < 2; a++) {
+                double di = raw_batch[4u * i + 2u * a] - mi[a];
+                double dq = (raw_batch[4u * i + 2u * a + 1u] - mq[a] - ciq[a] * di) * gq[a];
+                double yr = di * cs - dq * sn;
+                double yi = di * sn + dq * cs;
+                if (yr > 2047.0) yr = 2047.0; else if (yr < -2048.0) yr = -2048.0;
+                if (yi > 2047.0) yi = 2047.0; else if (yi < -2048.0) yi = -2048.0;
+                iq_batch[4u * i + 2u * a]      = (int16_t)llround(yr);
+                iq_batch[4u * i + 2u * a + 1u] = (int16_t)llround(yi);
+            }
+            double ncs = cs * step_cs - sn * step_sn;
+            sn = cs * step_sn + sn * step_cs;
+            cs = ncs;
+        }
+
+        uint32_t stage_addr = cfg->wrap_test ? 0x732c0000u : 0x73280000u;
+        if (s2_mem_write(fd, stage_addr, iq_batch, cur_samps * 8u) != 0) {
+            fprintf(stderr, "[demod-batch] MEM_WRITE failed at batch %u\n", batches);
+            fail = 1;
+            break;
+        }
+        uint32_t a0 = (uint32_t)ants | S2_FFT_FLAG_SHL3
+                    | (need_init       ? (1u << 12) : 0u)
+                    | (need_relock     ? (1u << 13) : 0u)
+                    | (cfg->wrap_test  ? (1u << 14) : 0u)
+                    | (cfg->live_fe    ? (1u << 15) : 0u);
+        need_init = 0;
+        need_relock = 0;
+        uint32_t out_bytes = cur_syms * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);
+        if (s2_rpc(fd, S2_USB_OP_DEMOD_BATCH, a0, cur_syms, (1056u << 16) | 24u, 0u,
+                   &rsp, pkts, out_bytes) != 0 || rsp.status != 0u) {
+            fprintf(stderr, "[demod-batch] DEMOD_BATCH RPC failed at batch %u st=0x%08x\n", batches, rsp.status);
+            fail = 1;
+            break;
+        }
+        (void)fwrite(pkts, sizeof(struct s2_ofdm_sym_pkt), cur_syms, fo);
+        if (batches < 6u) {
+            uint32_t fr_ap = s2_read32(fd, 0x733f0208u);
+            uint32_t fr_gj = s2_read32(fd, 0x733f020cu);
+            uint32_t fr_nb = s2_read32(fd, 0x733f0210u);
+            int32_t  fr_dt = (int32_t)s2_read32(fd, 0x733f0218u);
+            int32_t  fr_nc = (int32_t)s2_read32(fd, 0x733f0220u);
+            fprintf(logf, "[demod-batch] b=%2u tot32=%6.1f us dsp32=%6.1f us ap32=%6.1f us gj=%u nb=%u dt=%+.3f slip=%+d nco=%+.1fHz\n",
+                    batches, 2.0 * (double)rsp.v0 / 416.0, 2.0 * (double)rsp.v1 / 416.0,
+                    2.0 * (double)fr_ap / 416.0, fr_gj, fr_nb, (double)fr_dt / 1000.0,
+                    (int32_t)rsp.v2, (double)fr_nc / 16.0);
+        }
+        if (cur_syms == BATCH_SYMS) {
+            sum_tot_cyc += rsp.v0;
+            sum_dsp_cyc += rsp.v1;
+            if (rsp.v0 > max_tot_cyc) max_tot_cyc = rsp.v0;
+        }
+
+        int32_t slip = (int32_t)rsp.v2;
+        uint32_t bad_streak = rsp.v3 >> 16;
+        double adv = (double)cur_samps + (double)slip;
+        if (cfg->live_fe) {
+            inj_phi += two_pi_over_fs * (cfg->inj_cfo_hz * adv +
+                       0.5 * cfg->drift_hz_s * ((2.0 * global_samp + adv) * adv / fs));
+            inj_phi = fmod(inj_phi, 2.0 * 3.14159265358979323846);
+        }
+        global_samp += adv;
+        pos += (size_t)cur_samps;
+        if (slip != 0) {
+            if (slip < 0 && pos >= (size_t)(-slip)) pos -= (size_t)(-slip);
+            else if (slip > 0) pos += (size_t)slip;
+            total_slips += slip;
+        }
+        total_syms += cur_syms;
+        loop_pos_syms += cur_syms;
+        batches++;
+        if (!cfg->live_fe && bad_streak >= 8u && pos + 8u * 1056u < n_samps) {
+            if (fseeko(fi, (off_t)pos * 8, SEEK_SET) == 0 &&
+                fread(raw_batch, 8u, 8u * 1056u, fi) == 8u * 1056u) {
+                double bm = -1.0; int bo = 0;
+                for (int off = 0; off < 1056; off += 2) {
+                    double ar = 0.0, ai = 0.0;
+                    for (int sym = 0; sym < 6; sym++) {
+                        size_t b = (size_t)(sym * 1056 + off);
+                        for (int k = 0; k < 32; k++) {
+                            double di0 = raw_batch[4u * (b + k) + 2u * acq_a] - mi[acq_a];
+                            double dq0 = (raw_batch[4u * (b + k) + 2u * acq_a + 1u] - mq[acq_a] - ciq[acq_a] * di0) * gq[acq_a];
+                            double di1 = raw_batch[4u * (b + k + 1024) + 2u * acq_a] - mi[acq_a];
+                            double dq1 = (raw_batch[4u * (b + k + 1024) + 2u * acq_a + 1u] - mq[acq_a] - ciq[acq_a] * di1) * gq[acq_a];
+                            ar += di0 * di1 + dq0 * dq1;
+                            ai += di0 * dq1 - dq0 * di1;
+                        }
+                    }
+                    double m2 = ar * ar + ai * ai;
+                    if (m2 > bm) { bm = m2; bo = off; }
+                }
+                int dist = (bo < 1056 - bo) ? bo : (1056 - bo);
+                if (dist > 8) {
+                    pos += (size_t)bo;
+                    need_relock = 1;
+                    relocks++;
+                    fprintf(logf, "[demod-batch] CP gap re-lock at sym=%u -> shifted +%d samps\n", total_syms, bo);
+                    fflush(logf);
+                }
+            }
+        }
+        if ((batches % 200u) == 0u) {
+            int32_t fr_nc = (int32_t)s2_read32(fd, 0x733f0220u);
+            int32_t fr_cf = (int32_t)s2_read32(fd, 0x733f0224u);
+            fprintf(logf, "[demod-batch] progress: %u syms (32-sym avg=%.1f us, nco=%+.1fHz, cfo=%+.1fHz, loops=%u)...\n",
+                    total_syms, 2.0 * ((double)sum_tot_cyc / (double)batches) / 416.0,
+                    (double)fr_nc / 16.0, (double)fr_cf / 16.0, loops);
+            fflush(logf);
+        }
+    }
+
+    int32_t  final_nco_q4 = (int32_t)s2_read32(fd, 0x733f0220u);
+    int32_t  final_cfo_q4 = (int32_t)s2_read32(fd, 0x733f0224u);
+    int32_t  final_cp_tot = (int32_t)s2_read32(fd, 0x733f0228u);
+    uint32_t final_cp_cnt = s2_read32(fd, 0x733f022cu);
+    const double wall_s = (double)(now_us() - t_wall0) / 1e6;
+
+    if (!is_stdout) fclose(fo);
+    else fflush(fo);
+    fclose(fi);
+    free(raw_batch);
+    free(iq_batch);
+    free(pkts);
+    s2_radio_close();
+
+    double avg32_us = batches ? (2.0 * ((double)sum_tot_cyc / (double)batches) / 416.0) : 0.0;
+    double dsp32_us = batches ? (2.0 * ((double)sum_dsp_cyc / (double)batches) / 416.0) : 0.0;
+    double max32_us = 2.0 * (double)max_tot_cyc / 416.0;
+    fprintf(logf, "[demod-batch] DONE: syms=%u (%.2fs, loops=%u) in %.2fs | 32-sym avg=%.1f us (%.1f%% RT) [DSP=%.1f us] max=%.1f us | slips=%+d relocks=%u | nco=%+.1f Hz cfo=%+.1f Hz cp_anchor=%+d(cnt=%u)\n",
+            total_syms, (double)total_syms * 1056.0 / fs, loops, wall_s,
+            avg32_us, 100.0 * avg32_us / 1251.56, dsp32_us, max32_us,
+            total_slips, relocks, (double)final_nco_q4 / 16.0, (double)final_cfo_q4 / 16.0,
+            final_cp_tot, final_cp_cnt);
+    return fail ? -1 : 0;
+}

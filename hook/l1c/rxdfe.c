@@ -265,38 +265,60 @@ void s2_amt_lite_rxdfe_poll(uint32_t *done_ant2, uint32_t *done_ant3, uint32_t *
 
 void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
 {
-    if (g_active_mask == 0u) {
+    for (unsigned idx = 0u; idx < 2u; idx++) {
+        for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
+            g_desc_ring[idx][s][29] = nco_step;
+        }
+    }
+    cm7_dsb();
+    if (g_active_mask == 0u) return;
+
+    /* Glitchless descriptor-boundary advance (ZERO lane reset, ZERO DCOC reset!):
+     * With QUEUE_TARGET=1, only the active descriptor is in flight.
+     * After updating g_desc_ring[*][*][29], submit 1 fresh descriptor (slot N+1)
+     * so hardware fetches the NEW nco_step, then fire the RXDFE boundary event
+     * and wait for done++ so the new NCO is guaranteed latched before returning! */
+    uint32_t done_before[2] = { 0u, 0u };
+    for (unsigned idx = 0u; idx < 2u; idx++) {
+        uint32_t mask = (idx == 0u) ? 0x04u : 0x08u;
+        if ((g_active_mask & mask) == 0u) continue;
+        uint32_t base = lane_base(idx);
+        done_before[idx] = S2_REG32(base + 0xbcu);
+        if (g_submitted[idx] - done_before[idx] <= QUEUE_TARGET) {
+            S2_REG32(base + 0xb4u) = 1u;
+            g_submitted[idx] += 1u;
+        }
+    }
+    cm7_dsb();
+    uint32_t m = (g_active_mask & 0x0fu) << 18;
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
+    S2_REG32(MDM_SEQ0_RAM + 0x00u) = 0x00000001u;
+    S2_REG32(MDM_SEQ0_RAM + 0x04u) = 0x38800001u | m;
+    S2_REG32(MDM_SEQ0_RAM + 0x08u) = 0x30010010u | m;
+    S2_REG32(MDM_SEQ0_RAM + 0x0cu) = 0x3800000au | m;
+    S2_REG32(MDM_SEQ0_RAM + 0x10u) = 0x10000000u;
+    cm7_dsb();
+    cm7_isb();
+    S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0xffffffffu;
+    S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0x00000010u;
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0x00000001u;
+    cm7_dsb();
+
+    for (uint32_t wait = 0u; wait < 4000u; wait++) {
+        uint32_t ready = 1u;
         for (unsigned idx = 0u; idx < 2u; idx++) {
-            for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
-                g_desc_ring[idx][s][29] = nco_step;
+            uint32_t mask = (idx == 0u) ? 0x04u : 0x08u;
+            if ((g_active_mask & mask) == 0u) continue;
+            if (S2_REG32(lane_base(idx) + 0xbcu) == done_before[idx]) {
+                ready = 0u;
             }
         }
-        cm7_dsb();
-        return;
+        if (ready) break;
+        cm7_nop();
     }
-
-    /* Deterministically reset & restart ONLY the digital RXDFE lane(s) with the new nco_step
-     * (~25 us, zero RFIC / AFE PLL / Dump DMA disruption, zero alternating toggle state). */
-    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
-    if (g_active_mask & 0x04u) S2_REG32(RXDFE_LANE2_BASE + 0xa0u) = 0u;
-    if (g_active_mask & 0x08u) S2_REG32(RXDFE_LANE3_BASE + 0xa0u) = 0u;
-    cm7_dsb();
-    cm7_isb();
-
-    if (g_active_mask & 0x04u) init_lane(0u, 2u, nco_step, g_resamp_step);
-    if (g_active_mask & 0x08u) init_lane(1u, 3u, nco_step, g_resamp_step);
-
-    if (g_active_mask & 0x04u) {
-        S2_REG32(RXDFE_LANE2_BASE + 0xb4u) = QUEUE_TARGET;
-        g_submitted[0] = QUEUE_TARGET;
-    }
-    if (g_active_mask & 0x08u) {
-        S2_REG32(RXDFE_LANE3_BASE + 0xb4u) = QUEUE_TARGET;
-        g_submitted[1] = QUEUE_TARGET;
-    }
-    cm7_dsb();
-    cm7_isb();
-    fire_rxdfe_sequencer(g_active_mask);
 }
 
 void s2_amt_lite_rxdfe_stop(void)

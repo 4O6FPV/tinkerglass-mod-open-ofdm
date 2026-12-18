@@ -47,6 +47,7 @@
 #define S2_DSP_OP_OFDM_ROT_SLICE   22u /* a0=params_dmem({z,nib,scr,rhi,rlo,thr,base_f,0}) -> 448B nib */
 #define S2_DSP_OP_EXEC_BATCH       23u /* a0=list_dmem, a1=cnt, a2=opt_ext_sram, a3=opt_ext_bytes */
 #define S2_DSP_OP_OFDM_FFT1024_2ANT 24u /* a0=raw_2ant(8K), a1=y0(4K), a2=y1(4K), a3=scr(16K) -> /64 */
+#define S2_DSP_OP_OFDM_NCO_MIX_2ANT 25u /* a0=raw_2ant(8K), a1=vbase(128B), a2=rot0_q15, a3=step16_q15 */
 
 struct s2_dsp_batch_cmd {
     uint32_t op;

@@ -43,6 +43,7 @@
 #include "ofdm_frontend.h"
 #include "ofdm_hud.h"
 #include "ofdm_iq.h"
+#include "ofdm_nv12_qa.h"
 #include "hud.h"
 #include "later.h"
 #include "load.h"
@@ -474,7 +475,13 @@ static void on_live_frame(void *vctx, const uint8_t *cells, size_t n_cells, cons
 typedef struct {
     const char *ppm_path;
     int ppm_written;
+    int save_at;
     int bench_nv12;
+    int do_qa;
+    int do_video0;
+    int screen_ok;
+    int screen_w, screen_h;
+    ofdm_nv12_qa_t qa;
     uint64_t frames;
     uint64_t idct_us;
     uint8_t *rgbx;
@@ -485,20 +492,49 @@ typedef struct {
 
 static void on_replay_frame(void *vctx, const uint8_t *cells, size_t n_cells, const ofdm_mode_t *mode) {
     replay_ctx_t *ctx = (replay_ctx_t *)vctx;
-    ctx->frames++;
-    if (ctx->bench_nv12 && mode) {
-        if (!ctx->nv12_y) {
-            ctx->nv12_stride = (OFDM_MAX_W + 255) & ~255;
-            ctx->nv12_y = (uint8_t *)malloc((size_t)ctx->nv12_stride * (size_t)OFDM_MAX_H);
-            ctx->nv12_uv = (uint8_t *)malloc((size_t)ctx->nv12_stride * (size_t)(OFDM_MAX_H / 2));
+    const uint64_t fidx = ctx->frames++;
+    if ((ctx->bench_nv12 || ctx->do_qa || ctx->do_video0) && mode) {
+        if (ctx->do_video0) {
+            if (!ctx->screen_ok) {
+                if (screen_open(mode->w, mode->h, screen_wait_cb) == 0) {
+                    ctx->screen_ok = 1;
+                    ctx->screen_w = mode->w;
+                    ctx->screen_h = mode->h;
+                }
+            } else if (ctx->screen_w != mode->w || ctx->screen_h != mode->h) {
+                if (screen_resize(mode->w, mode->h) == 0) {
+                    ctx->screen_w = mode->w;
+                    ctx->screen_h = mode->h;
+                }
+            }
         }
-        if (ctx->nv12_y && ctx->nv12_uv) {
+        screen_buf_t *sb = (ctx->do_video0 && ctx->screen_ok) ? screen_get() : NULL;
+        if (sb) {
             const uint64_t t0 = now_us();
-            ofdm_decode_frame_nv12(mode, cells, n_cells, ctx->nv12_y, ctx->nv12_uv, ctx->nv12_stride);
+            ofdm_decode_frame_nv12(mode, cells, n_cells, sb->y, sb->uv, sb->stride);
             ctx->idct_us += now_us() - t0;
+            if (ctx->do_qa) {
+                ofdm_nv12_qa_push(&ctx->qa, sb->y, sb->uv, (uint32_t)mode->w, (uint32_t)mode->h, (uint32_t)sb->stride);
+            }
+            screen_push(sb);
+        } else {
+            if (!ctx->nv12_y) {
+                ctx->nv12_stride = (OFDM_MAX_W + 255) & ~255;
+                ctx->nv12_y = (uint8_t *)malloc((size_t)ctx->nv12_stride * (size_t)OFDM_MAX_H);
+                ctx->nv12_uv = (uint8_t *)malloc((size_t)ctx->nv12_stride * (size_t)(OFDM_MAX_H / 2));
+            }
+            if (ctx->nv12_y && ctx->nv12_uv) {
+                const uint64_t t0 = now_us();
+                ofdm_decode_frame_nv12(mode, cells, n_cells, ctx->nv12_y, ctx->nv12_uv, ctx->nv12_stride);
+                ctx->idct_us += now_us() - t0;
+                if (ctx->do_qa) {
+                    ofdm_nv12_qa_push(&ctx->qa, ctx->nv12_y, ctx->nv12_uv,
+                                      (uint32_t)mode->w, (uint32_t)mode->h, (uint32_t)ctx->nv12_stride);
+                }
+            }
         }
     }
-    if (ctx->ppm_path && !ctx->ppm_written) {
+    if (ctx->ppm_path && !ctx->ppm_written && (int)fidx >= ctx->save_at && mode) {
         if (!ctx->rgbx) ctx->rgbx = (uint8_t *)malloc((size_t)OFDM_MAX_W * (size_t)OFDM_MAX_H * 4u);
         if (!ctx->rgbx) return;
         ofdm_decode_frame_rgbx(mode, cells, n_cells, ctx->rgbx);
@@ -548,18 +584,48 @@ static double cp_corr_score(const int16_t *iq, size_t pairs, double fs_mhz, int 
     return sc[63] - sc[32];
 }
 
-static int run_replay(const char *path, uint32_t in_hz, int band_sel, double offset_hz, const char *ppm_path, int bench_nv12) {
-    FILE *f = fopen(path, "rb");
+static void print_qa_summary(ofdm_nv12_qa_t *qa) {
+    ofdm_nv12_qa_summary_t qs;
+    ofdm_nv12_qa_finish(qa, &qs);
+    if (qs.best_idx >= 0) {
+        fprintf(stderr, "[video-qa] best=frame#%d score=%+.3f y_std=%.1f spat_r=%.3f uv_jit=%.2f\n",
+                qs.best_idx, qs.best_score, qs.best_ys, qs.best_sr, qs.best_uv);
+    }
+    if (qs.worst_idx >= 0) {
+        fprintf(stderr, "[video-qa] worst=frame#%d score=%+.3f y_std=%.1f spat_r=%.3f uv_jit=%.2f\n",
+                qs.worst_idx, qs.worst_score, qs.worst_ys, qs.worst_sr, qs.worst_uv);
+    }
+    fprintf(stderr,
+            "[video-qa] frames=%d splash=%d y_std=%.2f spat_r=%.3f uv_jit=%.2f "
+            "inter_med=%.2f inter_mean=%.2f bad_vis=%d frozen=%d\n",
+            qs.frames, qs.splash, qs.y_std, qs.spat_r, qs.uv_jit,
+            qs.inter_med, qs.inter_mean, qs.bad_vis, qs.frozen);
+}
+
+static int run_replay(const char *path, uint32_t in_hz, int band_sel, double offset_hz,
+                      const char *ppm_path, const char *best_ppm, const char *worst_ppm,
+                      int save_at, int bench_nv12, int do_qa, int do_video0) {
+    const int is_stdin = (strcmp(path, "-") == 0);
+    FILE *f = is_stdin ? stdin : fopen(path, "rb");
     if (!f) { fprintf(stderr, "open_ofdm: cannot open %s: %s\n", path, strerror(errno)); return 1; }
-    replay_ctx_t rctx = { .ppm_path = ppm_path, .bench_nv12 = bench_nv12 };
+    replay_ctx_t rctx;
+    memset(&rctx, 0, sizeof rctx);
+    rctx.ppm_path   = ppm_path;
+    rctx.save_at    = save_at;
+    rctx.bench_nv12 = bench_nv12;
+    rctx.do_qa      = do_qa;
+    rctx.do_video0  = do_video0;
+    ofdm_nv12_qa_init(&rctx.qa, 0);
+    ofdm_nv12_qa_set_save_paths(&rctx.qa, best_ppm, worst_ppm);
+
     uint32_t magic = 0;
-    if (fread(&magic, sizeof magic, 1, f) == 1 && (uint16_t)(magic & 0xffffu) == S2_OFDM_SYM_PKT_MAGIC) {
+    if (is_stdin || (fread(&magic, sizeof magic, 1, f) == 1 && (uint16_t)(magic & 0xffffu) == S2_OFDM_SYM_PKT_MAGIC)) {
         /* Phase C Sparrow2 demodulated symbol stream (.s2sym: 480 B/sym `struct s2_ofdm_sym_pkt`) */
-        rewind(f);
+        if (!is_stdin) rewind(f);
         ofdm_band_t band = (band_sel >= 0) ? (ofdm_band_t)band_sel : OFDM_BAND_WIDE;
         const uint32_t rate = (band == OFDM_BAND_NARROW) ? 17000000u : RADIO_RATE_OFDM27;
         ofdm_frontend_t *fe = ofdm_frontend_create(rate, 0.0, 8, band);
-        if (!fe) { fclose(f); return 1; }
+        if (!fe) { ofdm_nv12_qa_free(&rctx.qa); if (!is_stdin) fclose(f); return 1; }
         struct s2_ofdm_sym_pkt pkts[32];
         uint64_t syms = 0u;
         const uint64_t t0 = now_us();
@@ -582,11 +648,16 @@ static int run_replay(const char *path, uint32_t in_hz, int band_sel, double off
         fprintf(stderr, "open_ofdm replay (s2sym): %llu syms (%.2f s) in %.3f s (%.1f%% RT, idct=%.2fs -> %.1f fps)\n",
                 (unsigned long long)syms, sig, secs, 100.0 * secs / (sig + 1e-9),
                 (double)rctx.idct_us / 1e6, (double)st.frames / (secs + 1e-9));
-        fprintf(stderr, "open_ofdm replay (s2sym): frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB osd_pkts=%llu status=0x%02x\n",
+        fprintf(stderr, "open_ofdm replay (s2sym): frames=%llu dropped=%llu locked=%d mode=%s evm=%.2fdB osd_pkts=%llu osd_bad=%llu status=0x%02x\n",
                 (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
                 st.mode ? st.mode->name : "?", st.evm_db,
-                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0u);
-        free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe); fclose(f);
+                (unsigned long long)osd->packets, (unsigned long long)osd->bad,
+                osd->have_status ? osd->status[0] : 0u);
+        if (do_qa) print_qa_summary(&rctx.qa);
+        if (rctx.screen_ok) screen_close();
+        ofdm_nv12_qa_free(&rctx.qa);
+        free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe);
+        if (!is_stdin) fclose(f);
         return st.frames > 0 ? 0 : 2;
     }
     rewind(f);
@@ -695,15 +766,18 @@ static int run_replay(const char *path, uint32_t in_hz, int band_sel, double off
                 (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
                 st.mode ? st.mode->name : "?", st.evm_db, st.acq_cp, st.acq_hole, st.acq_pil,
                 (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0u);
+        if (do_qa) print_qa_summary(&rctx.qa);
+        if (rctx.screen_ok) screen_close();
+        ofdm_nv12_qa_free(&rctx.qa);
         free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe); fclose(f);
         return st.frames > 0 ? 0 : 2;
     }
     rewind(f);
     ofdm_band_t band = (band_sel >= 0) ? (ofdm_band_t)band_sel : OFDM_BAND_WIDE;
     ofdm_frontend_t *fe = ofdm_frontend_create(in_hz, offset_hz, 8, band);
-    if (!fe) { fclose(f); return 1; }
+    if (!fe) { ofdm_nv12_qa_free(&rctx.qa); fclose(f); return 1; }
     int16_t *buf = (int16_t *)malloc(65536u * 2u * sizeof(int16_t));
-    if (!buf) { ofdm_frontend_destroy(fe); fclose(f); return 1; }
+    if (!buf) { ofdm_frontend_destroy(fe); ofdm_nv12_qa_free(&rctx.qa); fclose(f); return 1; }
     for (;;) {
         size_t got = fread(buf, 2u * sizeof(int16_t), 65536u, f);
         if (got == 0) break;
@@ -714,6 +788,9 @@ static int run_replay(const char *path, uint32_t in_hz, int band_sel, double off
     fprintf(stderr, "open_ofdm replay: frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB\n",
             (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
             st.mode ? st.mode->name : "?", st.evm_db);
+    if (do_qa) print_qa_summary(&rctx.qa);
+    if (rctx.screen_ok) screen_close();
+    ofdm_nv12_qa_free(&rctx.qa);
     free(buf); free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe); fclose(f);
     return st.frames > 0 ? 0 : 2;
 }
@@ -1697,6 +1774,54 @@ int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "load") == 0) return radio_load(argv[2], &g_stop) == 0 ? 0 : 1;
     if (argc >= 4 && strcmp(argv[1], "load-s2") == 0) return radio_load_s2(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
     if (argc >= 4 && strcmp(argv[1], "load-s2-lite") == 0) return radio_load_s2_lite(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
+    if (argc >= 2 && strcmp(argv[1], "demod-batch") == 0) {
+        s2_demod_batch_cfg_t cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.ants      = 2;
+        cfg.offset_hz = -487000.0;
+        cfg.boot_path = boot_path;
+        cfg.rpc_path  = rpc_path;
+        int batch_l1c_lite = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--ant1") == 0) cfg.ants = 1;
+            else if (strcmp(argv[i], "--ant2") == 0) cfg.ants = 2;
+            else if (strcmp(argv[i], "--wrap") == 0) cfg.wrap_test = 1;
+            else if (strcmp(argv[i], "--live-fe") == 0) cfg.live_fe = 1;
+            else if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) cfg.offset_hz = atof(argv[++i]);
+            else if (strcmp(argv[i], "--max-syms") == 0 && i + 1 < argc) cfg.max_syms = (uint32_t)strtoul(argv[++i], NULL, 0);
+            else if (strcmp(argv[i], "--loop-syms") == 0 && i + 1 < argc) cfg.loop_syms = (uint32_t)strtoul(argv[++i], NULL, 0);
+            else if (strcmp(argv[i], "--sec") == 0 && i + 1 < argc) cfg.dur_sec = atof(argv[++i]);
+            else if (strcmp(argv[i], "--loop-sec") == 0 && i + 1 < argc) cfg.loop_sec = atof(argv[++i]);
+            else if (strcmp(argv[i], "--cfo-hz") == 0 && i + 1 < argc) cfg.inj_cfo_hz = atof(argv[++i]);
+            else if (strcmp(argv[i], "--drift-hz-s") == 0 && i + 1 < argc) cfg.drift_hz_s = atof(argv[++i]);
+            else if (strcmp(argv[i], "--cp-off") == 0 && i + 1 < argc) cfg.cp_off = atoi(argv[++i]);
+            else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) cfg.out_path = argv[++i];
+            else if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
+            else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
+            else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; batch_l1c_lite = 1; }
+            else if (strcmp(argv[i], "--l1c-lite") == 0) batch_l1c_lite = 1;
+            else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) cfg.boot_path = argv[++i];
+            else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) cfg.rpc_path = argv[++i];
+            else if (argv[i][0] != '-') cfg.iq_path = argv[i];
+            else { fprintf(stderr, "[demod-batch] unknown arg: %s\n", argv[i]); return 1; }
+        }
+        if (!cfg.iq_path || !cfg.out_path) {
+            fprintf(stderr, "Usage: open_ofdm_view demod-batch <file.iq> [--ant1|--ant2] [--offset HZ] [--live-fe] "
+                            "[--loop-syms N] [--sec S|--max-syms N] [--cfo-hz HZ] [--drift-hz-s HZ/S] "
+                            "[--cp-off SAMPS] [--l1c-lite] -o <out.s2sym|->\n");
+            return 1;
+        }
+        int loaded_here = 0;
+        if (!s2_radio_present()) {
+            int lrc = batch_l1c_lite ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+                                     : radio_load_s2(ap_path, cp_path, &g_stop);
+            if (lrc < 0) return 1;
+            loaded_here = 1;
+        }
+        int rc = s2_radio_demod_batch(&cfg);
+        if (loaded_here) radio_stock(1);
+        return rc == 0 ? 0 : 1;
+    }
     if (argc >= 2 && strcmp(argv[1], "dsp-test") == 0) {
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
@@ -1728,8 +1853,8 @@ int main(int argc, char **argv) {
     int band_sel = -1;
     int engine_sel = 0; /* 0=auto (prefer s2 when Phase C assets present), 1=s2, 2=hook */
     int use_l1c_lite = 0; /* WIP opt-in: standalone l1c_ofdm.bin instead of stock l1c.img + cp_ofdm.bin */
-    const char *replay_path = NULL, *ppm_path = NULL;
-    int bench_nv12 = 0;
+    const char *replay_path = NULL, *ppm_path = NULL, *best_ppm = NULL, *worst_ppm = NULL;
+    int bench_nv12 = 0, do_qa = 0, do_video0 = 0, save_at = 0;
     uint32_t replay_rate = 40000000u;
     double offset_hz = 0.0;
 
@@ -1761,10 +1886,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) replay_rate = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) offset_hz = atof(argv[++i]);
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm_path = argv[++i];
+        else if (strcmp(argv[i], "--save-best") == 0 && i + 1 < argc) { best_ppm = argv[++i]; do_qa = 1; }
+        else if (strcmp(argv[i], "--save-worst") == 0 && i + 1 < argc) { worst_ppm = argv[++i]; do_qa = 1; }
+        else if (strcmp(argv[i], "--save-at") == 0 && i + 1 < argc) save_at = atoi(argv[++i]);
         else if (strcmp(argv[i], "--bench-nv12") == 0) bench_nv12 = 1;
+        else if (strcmp(argv[i], "--qa") == 0) do_qa = 1;
+        else if (strcmp(argv[i], "--video0") == 0) do_video0 = 1;
     }
 
-    if (replay_path) return run_replay(replay_path, replay_rate, band_sel, offset_hz, ppm_path, bench_nv12);
+    if (replay_path) return run_replay(replay_path, replay_rate, band_sel, offset_hz,
+                                       ppm_path, best_ppm, worst_ppm, save_at, bench_nv12, do_qa, do_video0);
     if (rf_bw != 0 && rf_bw != 20 && rf_bw != 27 && rf_bw != 270 && rf_bw != 30) {
         fprintf(stderr, "open_ofdm: invalid --bw %d (expected 20, 27, 27cp, or 30)\n", rf_bw);
         return 1;
