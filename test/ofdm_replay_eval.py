@@ -177,15 +177,19 @@ def run_scenario(
     l1c_lite: bool,
     base_nco_hz: float | None,
     frames_dir: Path | None = None,
+    boot_path: str | None = None,
+    rpc_path: str | None = None,
 ) -> tuple[bool, dict[str, object], str]:
     loop_arg = f"--loop-syms {loop_syms}" if loop_syms > 0 else ""
     lite_arg = "--l1c-lite" if l1c_lite else ""
+    boot_arg = f"--boot {boot_path}" if boot_path else ""
+    rpc_arg = f"--rpc {rpc_path}" if rpc_path else ""
     rem_best = "/data/local/tmp/open_ofdm_qa_best.ppm"
     rem_worst = "/data/local/tmp/open_ofdm_qa_worst.ppm"
     qa_save = f"--save-best {rem_best} --save-worst {rem_worst}" if frames_dir is not None else ""
     batch_cmd = (
         f"{view_bin} demod-batch {remote_iq} --ant2 --offset {offset_hz:.1f} --live-fe "
-        f"{lite_arg} {loop_arg} --sec {sc.sec:.3f} --cfo-hz {sc.cfo_hz:.1f} "
+        f"{lite_arg} {boot_arg} {rpc_arg} {loop_arg} --sec {sc.sec:.3f} --cfo-hz {sc.cfo_hz:.1f} "
         f"--drift-hz-s {sc.drift_hz_s:.1f} --cp-off {sc.cp_off} -o -"
     )
     replay_flags = f"--replay - --qa {qa_save}" + (" --video0" if video0 else "")
@@ -355,6 +359,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-VTX Sparrow2 silicon replay + pixel-QA regression gate.")
     ap.add_argument("--serial", default=None, help="Optional ADB device serial.")
     ap.add_argument("--view-bin", default=DEFAULT_VIEW_BIN, help=f"Device path to open_ofdm_view (default: {DEFAULT_VIEW_BIN}).")
+    ap.add_argument("--boot", default=None, help="Optional device path to dsp_boot.bin.")
+    ap.add_argument("--rpc", default=None, help="Optional device path to dsp_rpc.bin.")
     ap.add_argument("--remote-iq", default=DEFAULT_REMOTE_IQ, help="Device path for cached 2-ant IQ capture.")
     ap.add_argument("--local-iq", type=Path, default=None, help="Host IQ file to push if missing on device.")
     ap.add_argument("--offset", type=float, default=-487000.0, help="Coarse capture LO offset Hz.")
@@ -400,6 +406,7 @@ def main() -> int:
         ok, m, msg = run_scenario(
             args.serial, args.view_bin, args.remote_iq, sc, args.offset,
             args.loop_syms, args.video0, args.l1c_lite, base_nco_hz, frames_dir,
+            args.boot, args.rpc,
         )
         if sc.name == "baseline_static" and m:
             base_nco_hz = float(m["nco_hz"])
