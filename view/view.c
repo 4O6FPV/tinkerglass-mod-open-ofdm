@@ -1499,10 +1499,10 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
         loaded_here = 1;
     }
 
-    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "BOOTING CEVA-XC DSP", NULL);
+    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "INITIALIZING IPC AND CEVA-XC DSP", NULL);
     if (s2_radio_open(boot_path, rpc_path) < 0) {
         fprintf(stderr, "open_ofdm: s2_radio_open failed\n");
-        draw_status_screen(&lctx, "DSP BOOT FAILED", HUD_RED, "SEE OPENOFDM LOG", NULL);
+        draw_status_screen(&lctx, "RADIO INIT FAILED", HUD_RED, "SEE OPENOFDM LOG", NULL);
         usleep(2000000);
         if (loaded_here) radio_stock(1);
         goto out_screen;

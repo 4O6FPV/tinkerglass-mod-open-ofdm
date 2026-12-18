@@ -515,20 +515,9 @@ static int start_s2(const uint8_t *ap, size_t ap_n, const uint8_t *cp, size_t cp
     if (stopped()) goto out;
     if (stage_ram_bin(fd, tty, "cp_ofdm", cp, cp_n, 0x70000000u) < 0) goto out;
 
-    /* Release CP from reset via LK UART before chaining into AP. */
-    {
-        uint32_t v = 0u;
-        if (set_word(tty, 0x40001068u, 0u) < 0 ||
-            word_at(tty, 0x50013158u, &v) < 0 ||
-            set_word(tty, 0x50013150u, (~v) | (1u << 4)) < 0 ||
-            word_at(tty, 0x50013158u, &v) < 0 ||
-            set_word(tty, 0x50013154u, v | (1u << 4)) < 0 ||
-            set_word(tty, 0x40001064u, 0u) < 0) {
-            fail("CP kickoff failed");
-            goto out;
-        }
-    }
-
+    /* Leave CP in reset here: ap_ofdm.c kicks CP once at startup. Kicking CP in LK
+     * AND again in ap_ofdm causes stock L1C to open IPC ch20 on CP boot #1, after
+     * which CP boot #2 clears g_ch20_desc.tx_open and deadlocks the IPC handshake. */
     if (stopped()) goto out;
     if (stage_ram_bin(fd, tty, "ap_ofdm", ap, ap_n, 0x00000400u) < 0) goto out;
 
@@ -604,15 +593,16 @@ static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, siz
     if (stopped()) goto out;
     if (stage_ram_bin(fd, tty, "l1c_ofdm", l1c, l1c_n, 0x71000000u) < 0) goto out;
 
-    /* Release standalone L1C from reset via LK UART before chaining into AP. */
+    /* Release standalone L1C from reset via LK UART before chaining into AP
+     * (S2_SYS_L1C_GATE0/1 = 0x4000107c/80, S2_MDM_L1C_RST_CLR/SET/STAT = 0x50013138/3c/40). */
     {
         uint32_t v = 0u;
-        if (set_word(tty, 0x40001070u, 0u) < 0 ||
-            word_at(tty, 0x50013168u, &v) < 0 ||
-            set_word(tty, 0x50013160u, (~v) | (1u << 4)) < 0 ||
-            word_at(tty, 0x50013168u, &v) < 0 ||
-            set_word(tty, 0x50013164u, v | (1u << 4)) < 0 ||
-            set_word(tty, 0x4000106cu, 0u) < 0) {
+        if (set_word(tty, 0x40001080u, 0u) < 0 ||
+            word_at(tty, 0x50013140u, &v) < 0 ||
+            set_word(tty, 0x50013138u, (~v) | (1u << 4)) < 0 ||
+            word_at(tty, 0x50013140u, &v) < 0 ||
+            set_word(tty, 0x5001313cu, v | (1u << 4)) < 0 ||
+            set_word(tty, 0x4000107cu, 0u) < 0) {
             fail("L1C AMT Lite kickoff failed");
             goto out;
         }
