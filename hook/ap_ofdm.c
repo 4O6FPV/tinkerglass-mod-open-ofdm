@@ -23,6 +23,8 @@
 #include "s2/s2_dsp_rpc.h"
 #include "s2/s2_auto_fe.h"
 #include "s2/s2_ofdm_demod.h"
+#include "s2/s2_restart.h"
+#include "s2/s2_track_guard.h"
 
 static struct s2_dwc3_dev g_usb;
 static uint32_t           g_cp_seq;
@@ -223,6 +225,7 @@ struct s2_dem_bank_meta {
     uint32_t need_rot_slice;    /* 1 if rot_p[0..n_syms-1] ready for DSP ROT_SLICE */
     float    w_sc_ratio;        /* pending Q15 weight scale ratio applied when this bank entered MRC */
     float    g_used;            /* exact g_baked value in W0/W1 when this bank ran MRC_COMBINE */
+    int32_t  acc;               /* S2_DEMOD_SLIP: g_dem_acc when its samples were taken */
     int8_t   cp_ref_shift;      /* +-2 sample CP-centering ref shift applied to this bank */
     int      use_full[4];
     uint8_t  pred_ph[4];
@@ -237,7 +240,37 @@ static int32_t                 g_dem_w_step;      /* -1 = idle, 0..21 = next inc
 static float                   g_dem_w_sc_ratio;  /* deferred pow_avg scale ratio until DSP consumes W */
 static float                   g_dem_w_dsp_g;     /* exact g_baked currently loaded in DSP DEM_DMEM_W0/W1 */
 static uint32_t                g_dem_g_jumped_cnt;
+static uint32_t                g_dem_idx_off;     /* symbols skipped by catch-up/skip-ahead since reset */
+static uint8_t                 g_dem_skip_note;   /* S2_OFDM_SYM_FLAG_SKIP for first packet after skip */
 static struct s2_dem_bank_meta g_dem_bank[2];
+
+/* S2_DEMOD_SLIP: 2x 4 KiB Q15 phase-ramp tables in free DMEM (0x2c800..0x2e800) so OP_CMUL_CONJ
+ * turns W0/W1 instantaneously in the batch that takes +-2 sample slipped samples! */
+#define DEM_DMEM_SLIP_RAMP(i) (0x0002c800u + (i) * 0x1000u)
+#define DEM_SRAM_SLIP_RAMP(i) (0x7331e000u + (i) * 0x1000u)
+#define DEM_SLIP_G(d)         ((float)(d) * 0.006135923151542565f)
+static int32_t g_dem_acc, g_dem_bake_acc, g_dem_wd_acc;
+
+static inline float s2_dem_bake_to_now(void)
+{
+    return g_ofdm_dem.slip ? DEM_SLIP_G(g_dem_acc - g_dem_bake_acc) : 0.0f;
+}
+
+static inline uint32_t s2_q15_pack(float re, float im)
+{
+    const int32_t r = (int32_t)(re * 32767.0f);
+    const int32_t i = (int32_t)(im * 32767.0f);
+    return (uint32_t)(uint16_t)s2_clamp_i16(r) | ((uint32_t)(uint16_t)s2_clamp_i16(i) << 16);
+}
+
+static inline void s2_demod_moved(int32_t d)
+{
+    if (!g_ofdm_dem.slip) {
+        if (g_ofdm_dem.weights_valid && g_dem_w_step < 0) g_dem_w_step = 13;
+        return;
+    }
+    g_dem_acc += d;
+}
 
 /* Phase-continuous CEVA-XC DSP complex NCO state (0.0625 Hz resolution, +-100 kHz range, 0 HW resets!) */
 static int32_t                 g_dsp_nco_hz_q4;       /* mixer freq in 1/16 Hz (+f mixes by exp(-j*2pi*f*n/27M)) */
@@ -321,6 +354,7 @@ static inline void s2_demod_reset_weights_state(uint32_t two_ant)
     g_dem_w_step     = -1;
     g_dem_w_sc_ratio = 1.0f;
     g_dem_w_dsp_g    = 0.0f;
+    g_dem_bake_acc   = g_dem_wd_acc = g_dem_acc;
 }
 
 static inline void s2_demod_bank_clear(uint32_t b)
@@ -354,12 +388,29 @@ static int s2_demod_upload_gather_tables(volatile struct s2_dsp_rpc_mbox *mb)
     s2_ofdm_demod_build_gather_tables(&g_ofdm_dem, t_full, t_fast, t_post, g_dem_post_half);
     cm7_dsb();
     int drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_IN, DEM_SRAM_GTBLS, DEM_DMEM_GTBL_FULL, DEM_DMEM_GTBL_TOTAL);
+    for (uint32_t i = 0u; drc == 0 && i < 2u && g_ofdm_dem.slip; i++) {
+        /* Carrier K's bin is (K + 1 + sh) & 1023; CMUL_CONJ turns W0/W1 by exp(+j * dg * K). */
+        uint32_t *t = (uint32_t *)(uintptr_t)DEM_SRAM_SLIP_RAMP(i);
+        const float dg = DEM_SLIP_G(i ? -2 : 2);
+        float sn, cs, dsn, dcs;
+        s2_sincosf_fast(512.0f * dg, &sn, &cs);
+        s2_sincosf_fast(-dg, &dsn, &dcs);
+        for (int k = -512; k < 512; k++) {
+            t[(uint32_t)(k + 1 + g_ofdm_dem.sh) & 1023u] = s2_q15_pack(cs, sn);
+            const float nc = cs * dcs - sn * dsn;
+            sn = cs * dsn + sn * dcs;
+            cs = nc;
+        }
+        cm7_dcache_clean_range(DEM_SRAM_SLIP_RAMP(i), 4096u);
+        drc = dsp_rpc_usb(mb, S2_DSP_OP_DDMA_IN, DEM_SRAM_SLIP_RAMP(i), DEM_DMEM_SLIP_RAMP(i), 4096u);
+    }
     if (drc == 0) g_dem_gtbls_uploaded = 1u;
     return drc;
 }
 
 static void s2_demod_finish_weights_steps(int first_step, float g_cur, uint32_t two_ant)
 {
+    if (first_step <= 13) g_dem_bake_acc = g_dem_acc;
     int16_t *w0 = (int16_t *)(uintptr_t)DEM_SRAM_W;
     int16_t *w1 = two_ant ? (int16_t *)(uintptr_t)(DEM_SRAM_W + 4096u) : (int16_t *)0;
     for (int st = first_step; st < 21; st++) {
@@ -409,6 +460,7 @@ static void s2_demod_kick_bank_async(volatile struct s2_dsp_rpc_mbox *mb, uint32
     /* Record metadata for the NEW `n_syms` entering Bank `b` */
     bm->n_syms     = n_syms;
     bm->ap_pending = n_syms;
+    bm->acc        = g_dem_acc;
     bm->has_mrc    = 0u;
     bm->w_sc_ratio = 1.0f;
     for (uint32_t f = 0u; f < n_syms; f++) {
@@ -529,6 +581,16 @@ static void s2_demod_kick_bank_async(volatile struct s2_dsp_rpc_mbox *mb, uint32
             bm->w_sc_ratio   = g_dem_w_sc_ratio;
             g_dem_w_sc_ratio = 1.0f;
             g_dem_w_dsp_g    = g_ofdm_dem.g_baked;
+            g_dem_wd_acc     = g_dem_bake_acc;
+        }
+        const int32_t behind = g_dem_acc - g_dem_wd_acc;
+        if (g_ofdm_dem.slip && (behind >= 2 || behind <= -2)) {
+            const int32_t s = (behind > 0) ? 2 : -2;
+            const uint32_t ramp = DEM_DMEM_SLIP_RAMP(s > 0 ? 0u : 1u);
+            dem_batch_push(cmds, &nc, S2_DSP_OP_CMUL_CONJ, ramp, DEM_DMEM_W0, 1024u, 0u);
+            if (two_ant) dem_batch_push(cmds, &nc, S2_DSP_OP_CMUL_CONJ, ramp, DEM_DMEM_W1, 1024u, 0u);
+            g_dem_wd_acc  += s;
+            g_dem_w_dsp_g += DEM_SLIP_G(s);
         }
         for (uint32_t f = 0u; f < n_syms; f++) {
             if (two_ant) {
@@ -593,7 +655,10 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t two_ant,
                                     int32_t *slip_sum_io, uint32_t *ap_cyc_io)
 {
     struct s2_dem_bank_meta *bm = &g_dem_bank[b];
-    if (bm->ap_pending == 0u) return 0;
+    if (bm->ap_pending == 0u) {
+        for (uint32_t f = 0u; f < 4u; f++) good_out[f] = 0;
+        return 0;
+    }
     bm->ap_pending = 0u;
 
     uint32_t ta0 = cm7_cycles();
@@ -609,7 +674,9 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t two_ant,
         cp_shifted = 1;
     }
 
-    float old_gb = g_ofdm_dem.g_baked;
+    float old_gb = g_ofdm_dem.g_baked + s2_dem_bake_to_now();
+    const int slip = (g_ofdm_dem.slip != 0u);
+    if (slip) g_ofdm_dem.g_frame = DEM_SLIP_G(bm->acc - g_dem_bake_acc);
     int any_need_w = 0;
     float g_sum = 0.0f;
     uint32_t g_cnt = 0u;
@@ -625,7 +692,9 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t two_ant,
         if (good_out[f]) { g_sum += g_out[f]; g_cnt++; }
         if (need_w) { any_need_w = 1; }
     }
+    for (uint32_t f = bm->n_syms; f < 4u; f++) good_out[f] = 0;
     float avg_g = (g_cnt > 0u) ? (g_sum / (float)g_cnt) : g_out[bm->n_syms - 1u];
+    if (slip) avg_g += DEM_SLIP_G(g_dem_acc - bm->acc);
 
     /* Hardware `sub_ofdm_rot_slice` removes residual slope dg = g - bm->g_used per symbol at ZERO extra cycles!
      * No synchronous g_jumped re-equalization spikes ever needed; background incremental slope refresh keeps |dg| tiny! */
@@ -646,7 +715,12 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t two_ant,
             rp->scratch_dmem = DEM_DMEM_ROTSCR;
             float dg = g_out[f] - bm->g_used;
             s2_ofdm_demod_prep_slice_dg(&g_ofdm_dem, zp, g_dem_post_half,
-                                       c_out[f], dg, good_out[f], ph_out[f], bp_out[f], idx_out[f], pkt, rp);
+                                       c_out[f], dg, good_out[f], ph_out[f], bp_out[f],
+                                       idx_out[f] + g_dem_idx_off, pkt, rp);
+        }
+        if (g_dem_skip_note) {
+            ((struct s2_ofdm_sym_pkt *)(uintptr_t)bm->pkt_axi[0])->flags |= g_dem_skip_note;
+            g_dem_skip_note = 0u;
         }
         bm->need_rot_slice = 1u;
         cm7_dsb();
@@ -666,10 +740,13 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t two_ant,
             /* Gentle background 9-bank incremental slope recentering (zero spike!) */
             g_dem_w_step = 13;
         }
-        if (g_dem_w_step >= 0) {
+        const uint32_t lvl = g_ofdm_dem.track & S2_DEMOD_TRACK_REFRESH;
+        const int n_steps  = (lvl == 0u) ? 1 : (lvl == 1u) ? 4 : 8;
+        for (int st = 0; st < n_steps && g_dem_w_step >= 0; st++) {
             if (g_dem_w_step < 21) {
                 int16_t *w0 = (int16_t *)(uintptr_t)DEM_SRAM_W;
                 int16_t *w1 = two_ant ? (int16_t *)(uintptr_t)(DEM_SRAM_W + 4096u) : (int16_t *)0;
+                if (g_dem_w_step == 13) g_dem_bake_acc = g_dem_acc;
                 s2_ofdm_demod_build_mrc_step(&g_ofdm_dem, (int)g_dem_w_step, avg_g, w0, w1);
                 g_dem_w_step++;
             } else {
@@ -702,6 +779,7 @@ static int s2_demod_finish_bootstrap_bank(volatile struct s2_dsp_rpc_mbox *mb, u
         bm->w_sc_ratio   = g_dem_w_sc_ratio;
         g_dem_w_sc_ratio = 1.0f;
         g_dem_w_dsp_g    = g_ofdm_dem.g_baked;
+        g_dem_wd_acc     = g_dem_bake_acc;
     }
     for (uint32_t f = 0u; f < bm->n_syms; f++) {
         if (two_ant) {
@@ -748,13 +826,80 @@ static int s2_demod_finish_bootstrap_bank(volatile struct s2_dsp_rpc_mbox *mb, u
         rp->nib_out_dmem = DEM_BANK_NIB(b) + f * DEM_NIB_SYM_STRIDE;
         rp->scratch_dmem = DEM_DMEM_ROTSCR;
         s2_ofdm_demod_prep_slice(&g_ofdm_dem, zp, g_dem_post_half,
-                                c_in[f], good_in[f], ph_in[f], bp_in[f], idx_in[f], pkt, rp);
+                                c_in[f], good_in[f], ph_in[f], bp_in[f],
+                                idx_in[f] + g_dem_idx_off, pkt, rp);
+    }
+    if (g_dem_skip_note) {
+        ((struct s2_ofdm_sym_pkt *)(uintptr_t)bm->pkt_axi[0])->flags |= g_dem_skip_note;
+        g_dem_skip_note = 0u;
     }
     bm->has_mrc        = 1u;
     bm->need_rot_slice = 1u;
     cm7_dsb();
     *ap_cyc_io += cm7_cycles() - ta;
     return 0;
+}
+
+/* Drain pending bank + flush ROT_SLICE so no bank stays in flight; returns drained bank's slip! */
+static int32_t s2_demod_drain(volatile struct s2_dsp_rpc_mbox *mb, uint32_t pend_b, uint32_t two_ant)
+{
+    float    c_tmp[4], g_tmp[4], bp_tmp[4];
+    int      good_tmp[4];
+    uint8_t  ph_tmp[4];
+    uint32_t idx_tmp[4];
+    int32_t  sl_ret   = 0;
+    uint32_t dummy_ap = 0u, dummy_dsp = 0u;
+    int nb_p = s2_demod_ap_process_bank(pend_b, two_ant, c_tmp, g_tmp, good_tmp,
+                                        ph_tmp, bp_tmp, idx_tmp, &sl_ret, &dummy_ap);
+    if (nb_p) {
+        (void)s2_demod_finish_bootstrap_bank(mb, pend_b, two_ant, c_tmp, good_tmp,
+                                             ph_tmp, bp_tmp, idx_tmp, &dummy_dsp, &dummy_ap);
+    }
+    (void)s2_demod_flush_rot_slice(mb, 0u);
+    (void)s2_demod_flush_rot_slice(mb, 1u);
+    s2_demod_bank_clear(0u);
+    s2_demod_bank_clear(1u);
+    return sl_ret;
+}
+
+static void s2_demod_restart(volatile struct s2_dsp_rpc_mbox *mb, uint32_t pend_b, uint32_t two_ant, int keep)
+{
+    (void)s2_demod_drain(mb, pend_b, two_ant);
+    s2_ofdm_demod_relock(&g_ofdm_dem);
+    if (!keep) g_dem_gtbls_uploaded = 0u;
+    s2_demod_reset_weights_state(two_ant);
+    g_dem_idx_off   = 0u;
+    g_dem_skip_note = 0u;
+}
+
+static int s2_stream_restart(volatile struct s2_dsp_rpc_mbox *mb, uint32_t pend_b, uint32_t two_ant,
+                             struct s2_keep *kp, const struct s2_auto_fe *fe)
+{
+    int32_t moved = 0;
+    int at_limit  = 0;
+    if (fe) {
+        int32_t lo, hi;
+        s2_auto_nco_limits(fe, &lo, &hi);
+        moved    = fe->nco_hz - kp->nco_at;
+        at_limit = (fe->nco_hz <= lo || fe->nco_hz >= hi);
+    }
+    const int keep = s2_keep_ok(kp, moved, at_limit);
+    s2_demod_restart(mb, pend_b, two_ant, keep);
+    return keep;
+}
+
+/* S2_DEMOD_DC_HOLE: receiver DC bin * 256 where the NCO moved it at the ring's sample rate */
+static __attribute__((noinline)) int32_t s2_dc_q8(int32_t nco_hz)
+{
+    uint32_t fs = 27000000u;
+    if (!s2_amt_lite_active() &&
+        S2_REG32(0x71015db8u) == 61440000u && S2_REG32(0x71015dc0u) == 15360000u) {
+        const uint32_t hz = S2_REG32(0x71015dbcu);
+        if (hz >= 15000000u && hz <= 40000000u) fs = hz;
+    }
+    if (nco_hz >  2000000) nco_hz =  2000000;
+    if (nco_hz < -2000000) nco_hz = -2000000;
+    return (nco_hz * 1024) / (int32_t)(fs / 256u);
 }
 
 /* Cold-start helper: detect integer `sh`, upload gather tables, and gather already-computed Y0/Y1 in Bank `b` */
@@ -1495,6 +1640,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t rd_samp      = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
         if (do_auto_fe) {
             s2_auto_fe_init(&fe, ant_mask);
+            fe.use_dsp_nco = 1u; /* Phase C: keep HW RXDFE NCO frozen; CEVA-XC DSP NCO tracks CFO cleanly */
+            fe.tick_stride = 4u; /* Run SHARERAM RMS+CP FE tick every 4 chunks (5 ms) -> saves ~120 us/chunk! */
             /* Wait ~0.23 ms for 6 symbols in SHARERAM, then lock even-aligned CP boundary + NCO (<0.18 ms) */
             uint32_t t_acq = cm7_cycles();
             while ((uint32_t)(cm7_cycles() - t_acq) < 50u * 416000u) {
@@ -1867,8 +2014,14 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t two_ant      = (ants == 2u) ? 1u : 0u;
         const uint32_t ring_base  = S2_IQ_RING_SAFE_BASE;
         const uint32_t cp_aw      = two_ant ? 1u : ant_word_off;
+        g_dem_idx_off   = 0u;
+        g_dem_skip_note = 0u;
         if (do_init) {
             s2_ofdm_demod_init(&g_ofdm_dem, (int)ants);
+            g_ofdm_dem.track = (c->a0 >> S2_DEMOD_TRACK_SHIFT) & S2_DEMOD_TRACK_MASK;
+            g_ofdm_dem.slip  = (c->a0 & S2_DEMOD_SLIP) ? 1u : 0u;
+            g_ofdm_dem.level = (c->a0 & S2_DEMOD_LEVEL) ? 1u : 0u;
+            g_dem_acc = g_dem_bake_acc = g_dem_wd_acc = 0;
             s2_dsp_nco_reset();
             g_dem_gtbls_uploaded = 0u;
             s2_demod_reset_weights_state(two_ant);
@@ -2127,6 +2280,15 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t num_chunks   = c->a2;
         uint32_t stride       = (c->a3 & 0xffffu) ? (c->a3 & 0xffffu) : 1056u;
         uint32_t cp_skip      = ((c->a3 >> 16) & 0xffu) ? ((c->a3 >> 16) & 0xffu) : 24u;
+        uint32_t track        = (c->a0 >> S2_DEMOD_TRACK_SHIFT) & S2_DEMOD_TRACK_MASK;
+        const uint32_t catchup   = (c->a0 & S2_DEMOD_CATCHUP) ? 1u : 0u;
+        const uint32_t ahead     = (c->a0 & S2_DEMOD_SKIP_AHEAD) ? 1u : 0u;
+        const uint32_t keepsh    = (c->a0 & S2_DEMOD_KEEP_SHIFT) ? 1u : 0u;
+        const uint32_t hold      = (c->a0 & S2_DEMOD_GAIN_HOLD) ? 1u : 0u;
+        const uint32_t agc_peaks = (c->a0 & S2_DEMOD_AGC_PEAKS) ? 1u : 0u;
+        int32_t hold_db          = (int32_t)(int8_t)((c->a3 >> S2_DEMOD_HOLD_SHIFT) & 0xffu);
+        if (hold_db < S2_DEMOD_HOLD_MIN) hold_db = S2_DEMOD_HOLD_MIN;
+        if (hold_db > S2_DEMOD_HOLD_MAX) hold_db = S2_DEMOD_HOLD_MAX;
         if (num_chunks > 0xfffffffeu) num_chunks = 0xfffffffeu; /* allow continuous streaming; host stops via DSP_HALT on EP1 OUT */
         if (stride < 1024u || stride > 1152u || (stride & 3u) != 0u || cp_skip + 1024u > stride) {
             rsp.status = 0xe0000005u;
@@ -2146,7 +2308,21 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         const uint32_t batch_samps  = 4u * stride;           /* 4224 samples = 4 symbols per bank */
 
         s2_ofdm_demod_init(&g_ofdm_dem, two_ant ? 2 : 1);
+        g_ofdm_dem.track   = track;
+        g_ofdm_dem.slip    = (c->a0 & S2_DEMOD_SLIP) ? 1u : 0u;
+        g_ofdm_dem.level   = (c->a0 & S2_DEMOD_LEVEL) ? 1u : 0u;
+        g_ofdm_dem.dc_skip = (c->a0 & S2_DEMOD_DC_HOLE) ? 1u : 0u;
+        if (g_ofdm_dem.dc_skip) {
+            const uint32_t f_adc = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
+            g_ofdm_dem.dc_q8 = s2_dc_q8(s2_auto_nco_read_hz(f_adc));
+        }
+        g_dem_acc = g_dem_bake_acc = g_dem_wd_acc = 0;
+        g_dem_idx_off   = 0u;
+        g_dem_skip_note = 0u;
         s2_dsp_nco_reset();
+        /* Keep OP_OFDM_NCO_MIX_2ANT active from chunk 0 (1 Hz seed, immediately overwritten by CP acquire)
+         * so worst-case real-time DSP+FE timing is uniform and testable even offline! */
+        s2_dsp_nco_set_hz_q4(16);
         g_dem_gtbls_uploaded = 0u;
         s2_demod_reset_weights_state(two_ant);
         s2_demod_bank_clear(0u);
@@ -2175,8 +2351,12 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         rsp.status = 0u;
         rsp.v0     = num_chunks;
         rsp.v1     = tx_chunk_sz; /* 15,360 B per 32-symbol chunk */
-        rsp.v2     = wr1;
-        rsp.v3     = (stride << 16) | (two_ant << 12) | (tap << 8) | ant_mask;
+        rsp.v2     = wr1 | (g_ofdm_dem.dc_skip ? S2_DEMOD_RSP2_DC_HOLE : 0u) |
+                           (ahead ? S2_DEMOD_RSP2_SKIP_AHEAD : 0u);
+        rsp.v3     = (track << 27) | (stride << 16) | (two_ant << 12) | (tap << 8) | ((track & 0x0fu) << 4) | ant_mask |
+                     (catchup ? S2_DEMOD_RSP_CATCHUP : 0u) | (keepsh ? S2_DEMOD_RSP_KEEP_SHIFT : 0u) |
+                     (g_ofdm_dem.slip ? S2_DEMOD_RSP_SLIP : 0u) | (g_ofdm_dem.level ? S2_DEMOD_RSP_LEVEL : 0u) |
+                     (hold ? S2_DEMOD_RSP_GAIN_HOLD : 0u);
         send_rsp(&rsp);
 
         /* Stage 2: Pre-stream autonomous warm-start (BEFORE k=0 so chunk 0 has ZERO cold-start ring overflow!):
@@ -2193,35 +2373,54 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t rd_samp = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
         if (do_auto_fe) {
             s2_auto_fe_init(&fe, ant_mask);
-            /* (a) Pre-stream AGC settle (eliminates mid-stream LNA switches / gain jumps!) */
-            for (uint32_t ag = 0u; ag < 5u; ag++) {
-                uint32_t base_a = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
-                uint32_t ta_w = cm7_cycles();
-                while ((uint32_t)(cm7_cycles() - ta_w) < 8u * 416000u) {
-                    (void)s2_dwc3_poll(&g_usb);
-                    uint32_t wp = s2_rxdfe_write_ptr();
-                    if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
-                        uint32_t ws = ((wp - rx_ring_base) >> 3) & ring_mask;
-                        if (((ws - base_a) & ring_mask) >= 4u * S2_OFDM_TSYM) break;
+            fe.use_dsp_nco  = 1u; /* Phase C: keep HW RXDFE NCO frozen; CEVA-XC DSP NCO tracks CFO cleanly */
+            fe.tick_stride  = 4u; /* Run SHARERAM RMS+CP FE tick every 4 chunks (5 ms) -> saves ~120 us/chunk! */
+            fe.agc_peaks    = agc_peaks;
+            fe.gain_hold    = hold;
+            fe.gain_hold_db = hold_db;
+            if (hold) {
+                fe.agc_a2.gain_db  = hold_db;
+                fe.agc_a2.lna_high = (hold_db >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
+                fe.agc_a3.gain_db  = hold_db;
+                fe.agc_a3.lna_high = fe.agc_a2.lna_high;
+                s2_auto_apply_gain(fe.ant_mask, hold_db);
+                fe.agc_updates++;
+            } else {
+                /* (a) Pre-stream AGC settle (up to 12 steps -> handles full -15..+45 dB range / pit mode!) */
+                for (uint32_t ag = 0u; ag < 12u; ag++) {
+                    uint32_t base_a = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+                    uint32_t ta_w = cm7_cycles();
+                    while ((uint32_t)(cm7_cycles() - ta_w) < 8u * 416000u) {
+                        (void)s2_dwc3_poll(&g_usb);
+                        uint32_t wp = s2_rxdfe_write_ptr();
+                        if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                            uint32_t ws = ((wp - rx_ring_base) >> 3) & ring_mask;
+                            if (((ws - base_a) & ring_mask) >= 4u * S2_OFDM_TSYM) break;
+                        }
+                    }
+                    cm7_dsb();
+                    s2_auto_fe_measure_rms(&fe, rx_ring_base, ring_mask, base_a, 4u * S2_OFDM_TSYM);
+                    uint32_t rms_c = (fe.rms_a3 > fe.rms_a2) ? fe.rms_a3 : fe.rms_a2;
+                    uint32_t pk_c  = (fe.peak_a3 > fe.peak_a2) ? fe.peak_a3 : fe.peak_a2;
+                    uint32_t ov_lo = ((fe.over_a3 & 0xffffu) > (fe.over_a2 & 0xffffu)) ? (fe.over_a3 & 0xffffu) : (fe.over_a2 & 0xffffu);
+                    uint32_t ov_hi = ((fe.over_a3 >> 16) > (fe.over_a2 >> 16)) ? (fe.over_a3 >> 16) : (fe.over_a2 >> 16);
+                    fe.agc_a2.settle_hold = 0u;
+                    fe.agc_a2.lna_cd      = 0u;
+                    int changed = agc_peaks
+                                ? s2_agc_ch_tick_peaks_dt(&fe.agc_a2, rms_c, ov_lo | (ov_hi << 16), 1u)
+                                : s2_agc_ch_tick(&fe.agc_a2, rms_c, pk_c);
+                    if (!changed) break;
+                    fe.agc_a3.gain_db  = fe.agc_a2.gain_db;
+                    fe.agc_a3.lna_high = fe.agc_a2.lna_high;
+                    s2_auto_apply_gain(fe.ant_mask, fe.agc_a2.gain_db);
+                    fe.agc_updates++;
+                    uint32_t t_set = cm7_cycles();
+                    while ((uint32_t)(cm7_cycles() - t_set) < 12u * 416000u) {
+                        (void)s2_dwc3_poll(&g_usb);
                     }
                 }
-                cm7_dsb();
-                s2_auto_fe_measure_rms(&fe, rx_ring_base, ring_mask, base_a, 4u * S2_OFDM_TSYM);
-                uint32_t rms_c = (fe.rms_a3 > fe.rms_a2) ? fe.rms_a3 : fe.rms_a2;
-                uint32_t pk_c  = (fe.peak_a3 > fe.peak_a2) ? fe.peak_a3 : fe.peak_a2;
-                fe.agc_a2.settle_hold = 0u;
-                fe.agc_a2.lna_cd      = 0u;
-                if (!s2_agc_ch_tick(&fe.agc_a2, rms_c, pk_c)) break;
-                fe.agc_a3.gain_db  = fe.agc_a2.gain_db;
-                fe.agc_a3.lna_high = fe.agc_a2.lna_high;
-                s2_auto_apply_gain(fe.ant_mask, fe.agc_a2.gain_db);
-                fe.agc_updates++;
-                uint32_t t_set = cm7_cycles();
-                while ((uint32_t)(cm7_cycles() - t_set) < 12u * 416000u) {
-                    (void)s2_dwc3_poll(&g_usb);
-                }
             }
-            /* (b) CP acquire #1 -> NCO snap -> 4 ms L1C latch -> CP acquire #2 (exact +-0 sample CP!) */
+            /* (b) Single CP acquire -> seed phase-continuous CEVA-XC DSP NCO directly (ZERO HW NCO reset!) */
             rd_samp = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
             uint32_t t_acq = cm7_cycles();
             while ((uint32_t)(cm7_cycles() - t_acq) < 50u * 416000u) {
@@ -2232,37 +2431,14 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     if (((wr_s - rd_samp) & ring_mask) >= 6u * S2_OFDM_TSYM) {
                         cm7_dsb();
                         if (s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, rd_samp, &rd_samp, wr_s)) {
-                            if (s2_amt_lite_active()) {
-                                /* Seed phase-continuous CEVA-XC DSP NCO directly (ZERO HW NCO reset!) */
-                                s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
-                            } else {
-                                uint32_t t_nco = cm7_cycles();
-                                while ((uint32_t)(cm7_cycles() - t_nco) < 4u * 416000u) {
-                                    (void)s2_dwc3_poll(&g_usb);
-                                }
-                                uint32_t wr_p2 = s2_rxdfe_write_ptr();
-                                if (wr_p2 >= rx_ring_base && wr_p2 < rx_ring_base + rx_ring_len) {
-                                    uint32_t base2 = (((wr_p2 - rx_ring_base) >> 3) & ring_mask) & ~3u;
-                                    uint32_t t_w2 = cm7_cycles();
-                                    while ((uint32_t)(cm7_cycles() - t_w2) < 10u * 416000u) {
-                                        (void)s2_dwc3_poll(&g_usb);
-                                        uint32_t wp3 = s2_rxdfe_write_ptr();
-                                        if (wp3 >= rx_ring_base && wp3 < rx_ring_base + rx_ring_len) {
-                                            uint32_t ws3 = ((wp3 - rx_ring_base) >> 3) & ring_mask;
-                                            if (((ws3 - base2) & ring_mask) >= 6u * S2_OFDM_TSYM) {
-                                                cm7_dsb();
-                                                (void)s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, base2, &rd_samp, ws3);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            /* Seed phase-continuous CEVA-XC DSP NCO directly (both stock L1C and AMT Lite!) */
+                            s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
                         }
                         break;
                     }
                 }
             }
+            if (g_ofdm_dem.dc_skip) g_ofdm_dem.dc_q8 = s2_dc_q8(fe.nco_hz);
         }
 
         /* (c) Pre-stream 2-bank warm-start: detect `sh`, upload DSP gather tables, and build initial MRC weights
@@ -2299,15 +2475,25 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         s2_demod_bank_clear(0u);
         s2_demod_bank_clear(1u);
         g_ofdm_dem.need_lock_flag = 1u;
-        /* Advance rd_samp by exact multiples of `stride` (1056) so chunk 0 starts fresh right behind live wr_samp! */
+        struct s2_catchup     cu = { catchup, 1u };
+        struct s2_keep        kp = { keepsh, 0u, 0u, 0 };
+        struct s2_track_guard tg = { 0u, 0u, 0u };
+        if (g_dem_gtbls_uploaded) s2_keep_detected(&kp, do_auto_fe ? fe.nco_hz : 0);
+        /* Advance rd_samp right behind live wr_samp (with catchup, handles >32k lag after 2-ant warm-start!) */
         {
             uint32_t wp = s2_rxdfe_write_ptr();
             if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
                 uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
                 uint32_t lag = (ws - rd_samp) & ring_mask;
-                if (lag > 4u * stride && lag < (ring_mask >> 1)) {
+                if (catchup) {
+                    const uint32_t sk = s2_catchup_end(&cu, 0, g_dem_gtbls_uploaded && g_ofdm_dem.weights_valid,
+                                                       0, lag, batch_samps);
+                    rd_samp = (rd_samp + sk) & ring_mask;
+                    g_dsp_nco_phase += sk * g_dsp_nco_step;
+                } else if (lag > 4u * stride && lag < (ring_mask >> 1)) {
                     uint32_t skip = (lag - 2u * stride) / stride;
                     rd_samp = (rd_samp + skip * stride) & ring_mask;
+                    g_dsp_nco_phase += (skip * stride) * g_dsp_nco_step;
                 }
             }
         }
@@ -2322,6 +2508,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t sum_dsp_us   = 0u;
         uint32_t sum_proc_us  = 0u;
         uint32_t relock_cd    = 0u;
+        uint32_t low_cp_chunks = 0u;
         int32_t  pi_slip_pend = 0;
         int32_t  cp_anchor_pend = 0;
         uint32_t cp_anchor_cd   = 0u;
@@ -2363,11 +2550,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     rd_samp = (uint32_t)((int32_t)rd_samp + s_tot) & ring_mask;
                     g_dsp_nco_phase += (uint32_t)s_tot * g_dsp_nco_step;
                     pi_slip_cnt++;
-                    /* Hardware `sub_ofdm_rot_slice` removes the +-2 sample slope shift dg immediately
-                     * at 0 extra cycles -> just trigger gentle background 9-bank slope recentering! */
-                    if (g_ofdm_dem.weights_valid && g_dem_w_step < 0) {
-                        g_dem_w_step = 13;
-                    }
+                    s2_demod_moved(s_tot);
                 } else if (cp_anchor_pend != 0 && g_ofdm_dem.weights_valid &&
                            g_dem_w_step < 0 && g_dem_w_dirty == 0u) {
                     int32_t cp_s = cp_anchor_pend;
@@ -2466,6 +2649,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 if (!g_dem_gtbls_uploaded) {
                     drc = s2_demod_lock_and_gather_bank(mb, cur_b, two_ant, &dsp_cyc, &ap_cyc);
                     if (drc != 0) { stream_err = drc; break; }
+                    s2_keep_detected(&kp, do_auto_fe ? fe.nco_hz : 0);
                 }
                 if (need_boot) {
                     nb_k++;
@@ -2516,77 +2700,195 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             sum_ap_us   += ap_cyc / 416u;
             sum_dsp_us  += dsp_cyc / 416u;
 
+            const int shift_wrong = s2_keep_chunk(&kp, good_k, !do_auto_fe || fe.cp_coh_q10 >= 540u);
+            int ck_restarted = 0;
+            const int ck_was_lapped = ring_lapped;
             if (relock_cd > 0u) relock_cd--;
             if (cp_anchor_cd > 0u) cp_anchor_cd--;
             if (do_auto_fe) {
-                uint32_t wr_p_fe = s2_rxdfe_write_ptr();
-                uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
-                                   ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
                 if (ring_lapped) {
-                    /* Force immediate reacquire after a DMA ring lap so shifted samples never masquerade as locked! */
-                    fe.state  = 1u;
-                    fe.acq_cd = 0u;
-                    relock_cd = 0u;
-                    cp_anchor_pend = 0;
+                    uint32_t wr_p_fe = s2_rxdfe_write_ptr();
+                    uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
+                                       ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
+                    if (relock_cd == 0u) {
+                        /* Force reacquire after a DMA ring lap once cooldown allows */
+                        fe.state       = 1u;
+                        fe.acq_cd      = 0u;
+                        cp_anchor_pend = 0;
+                    } else {
+                        /* Inside relock cooldown: resync rd_samp cleanly behind live wr_samp without thrashing */
+                        uint32_t lag = (wr_s_fe - rd_samp) & ring_mask;
+                        if (lag > 4u * stride && lag < (ring_mask >> 1)) {
+                            uint32_t skip = (lag - 2u * stride) / stride;
+                            rd_samp = (rd_samp + skip * stride) & ring_mask;
+                            g_dsp_nco_phase += (skip * stride) * g_dsp_nco_step;
+                        }
+                        last_bank_cyc = cm7_cycles();
+                        ring_lapped   = 0;
+                    }
                 }
-                if (!ring_lapped && g_ofdm_dem.locked && g_ofdm_dem.bad_streak < 16u) {
-                    uint32_t dummy_rd = rd_samp;
-                    s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &dummy_rd, wr_s_fe,
-                                    overruns, proc_us, sent_chunks + 1u);
-                    if (dummy_rd != rd_samp && cp_anchor_cd == 0u && cp_anchor_pend == 0 &&
-                        g_ofdm_dem.weights_valid && g_ofdm_dem.bad_streak == 0u &&
-                        g_dem_w_step < 0 && g_dem_w_dirty == 0u) {
-                        int32_t d = (int32_t)((dummy_rd - rd_samp) & ring_mask);
-                        if (d > (int32_t)(ring_samps >> 1)) d -= (int32_t)ring_samps;
-                        if (d == 2 || d == -2) {
-                            cp_anchor_pend = d;
-                            cp_anchor_cd   = 64u; /* >= 80 ms spacing between +-2 CP-centering steps */
-                        }
+                /* Pilot-driven phase-continuous CEVA-XC DSP NCO runs every chunk (< 1 us, zero SHARERAM reads!) */
+                if (!ring_lapped && g_ofdm_dem.locked && g_ofdm_dem.bad_streak == 0u && g_ofdm_dem.sym_in >= 32u) {
+                    float cfo = g_ofdm_dem.cfo_hz;
+                    if (s2_fabsf(cfo) >= 8.0f && s2_fabsf(cfo) <= 12000.0f) {
+                        /* Damped closed-loop phase-continuous DSP NCO (0.08/chunk, 0 HW resets!) */
+                        int32_t dq4 = (int32_t)(cfo * 1.28f);
+                        if (dq4 == 0) dq4 = (cfo > 0.0f) ? 1 : -1;
+                        s2_dsp_nco_set_hz_q4(g_dsp_nco_hz_q4 + dq4);
                     }
-                    if (s2_amt_lite_active() && g_ofdm_dem.bad_streak == 0u && g_ofdm_dem.sym_in >= 32u) {
-                        float cfo = g_ofdm_dem.cfo_hz;
-                        if (s2_fabsf(cfo) >= 8.0f && s2_fabsf(cfo) <= 12000.0f) {
-                            /* Damped closed-loop phase-continuous DSP NCO (0.08/chunk, 0 HW resets!) */
-                            int32_t dq4 = (int32_t)(cfo * 1.28f);
-                            if (dq4 == 0) dq4 = (cfo > 0.0f) ? 1 : -1;
-                            s2_dsp_nco_set_hz_q4(g_dsp_nco_hz_q4 + dq4);
+                    fe.nco_hz       = fe.nco_init_hz - (g_dsp_nco_hz_q4 >> 4);
+                    fe.cfo_resid_hz = (int32_t)cfo;
+                }
+                /* SHARERAM RMS + CP coherence/early-late tick runs every 4 chunks (5 ms) or on ring_lapped! */
+                if (ring_lapped || ((k & 3u) == 0u)) {
+                    uint32_t wr_p_fe = s2_rxdfe_write_ptr();
+                    uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
+                                       ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
+                    if (!ring_lapped && g_ofdm_dem.locked && g_ofdm_dem.bad_streak < 16u && low_cp_chunks < 80u) {
+                        uint32_t dummy_rd = rd_samp;
+                        fe.allow_acq = 0u; /* Never waste 180 us in s2_auto_cp_acquire while locked! */
+                        s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &dummy_rd, wr_s_fe,
+                                        overruns, proc_us, sent_chunks + 1u);
+                        if (fe.cp_coh_q10 < S2_CP_COH_LOCK_Q10) {
+                            low_cp_chunks += 4u;
+                        } else {
+                            low_cp_chunks = 0u;
                         }
-                        fe.nco_hz       = fe.nco_init_hz - (g_dsp_nco_hz_q4 >> 4);
-                        fe.cfo_resid_hz = (int32_t)cfo;
-                        s2_auto_fe_publish_telem(&fe, overruns, proc_us, sent_chunks + 1u);
-                    }
-                } else {
-                    uint32_t old_rd = rd_samp;
-                    s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &rd_samp, wr_s_fe,
-                                    overruns, proc_us, sent_chunks + 1u);
-                    /* Only relock demod when auto_fe found a coherent OpenOFDM CP peak (not noise!) */
-                    if ((ring_lapped || rd_samp != old_rd) && fe.cp_coh_q10 >= 540u && relock_cd == 0u) {
-                        /* Finish chunk k's pending final bank (b=7) BEFORE resetting demod state so
-                         * pre-relock samples never seed the new pilot ref and chunk k stays intact! */
-                        uint32_t pend_b = cur_b ^ 1u;
-                        int32_t  dummy_sl = 0;
-                        uint32_t dummy_ap = 0u, dummy_dsp = 0u;
-                        int nb_p = s2_demod_ap_process_bank(pend_b, two_ant, c_tmp, g_tmp, good_tmp,
-                                                            ph_tmp, bp_tmp, idx_tmp, &dummy_sl, &dummy_ap);
-                        if (nb_p) {
-                            (void)s2_demod_finish_bootstrap_bank(mb, pend_b, two_ant, c_tmp, good_tmp,
-                                                                 ph_tmp, bp_tmp, idx_tmp, &dummy_dsp, &dummy_ap);
+                        if (dummy_rd != rd_samp && cp_anchor_cd == 0u && cp_anchor_pend == 0 &&
+                            g_ofdm_dem.weights_valid && g_ofdm_dem.bad_streak == 0u &&
+                            g_dem_w_step < 0 && g_dem_w_dirty == 0u) {
+                            int32_t d = (int32_t)((dummy_rd - rd_samp) & ring_mask);
+                            if (d > (int32_t)(ring_samps >> 1)) d -= (int32_t)ring_samps;
+                            if (d == 2 || d == -2) {
+                                cp_anchor_pend = d;
+                                cp_anchor_cd   = 64u; /* >= 80 ms spacing between +-2 CP-centering steps */
+                            }
                         }
-                        (void)s2_demod_flush_rot_slice(mb, 0u);
-                        (void)s2_demod_flush_rot_slice(mb, 1u);
-                        s2_demod_bank_clear(0u);
-                        s2_demod_bank_clear(1u);
-                        s2_ofdm_demod_relock(&g_ofdm_dem);
-                        g_dem_gtbls_uploaded = 0u;
-                        s2_demod_reset_weights_state(two_ant);
-                        if (s2_amt_lite_active()) {
+                    } else {
+                        uint32_t old_rd = rd_samp;
+                        fe.allow_acq = (relock_cd == 0u) ? 1u : 0u;
+                        s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &rd_samp, wr_s_fe,
+                                        overruns, proc_us, sent_chunks + 1u);
+                        /* Only relock demod when auto_fe found a coherent OpenOFDM CP peak (not noise!) */
+                        if ((ring_lapped || rd_samp != old_rd) && fe.cp_coh_q10 >= 540u && relock_cd == 0u) {
+                            (void)s2_stream_restart(mb, cur_b ^ 1u, two_ant, &kp, &fe);
+                            ck_restarted    = 1;
                             g_dsp_nco_phase = 0u;
                             s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
+                            /* Re-warm 2 banks BEFORE chunk k+1 starts, then snap rd_samp behind live wr_samp! */
+                            {
+                                uint32_t wp = s2_rxdfe_write_ptr();
+                                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                                    uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
+                                    uint32_t lag = (ws - rd_samp) & ring_mask;
+                                    if (catchup) {
+                                        const uint32_t sk = s2_catchup_skip(lag, batch_samps);
+                                        rd_samp = (rd_samp + sk) & ring_mask;
+                                    } else if (lag > 4u * stride && lag < (ring_mask >> 1)) {
+                                        uint32_t skip = (lag - 2u * stride) / stride;
+                                        rd_samp = (rd_samp + skip * stride) & ring_mask;
+                                    }
+                                }
+                            }
+                            uint32_t dummy_ap = 0u, dummy_dsp = 0u;
+                            int32_t  dummy_sl = 0;
+                            for (uint32_t wb = 0u; wb < 2u; wb++) {
+                                uint32_t tw = cm7_cycles();
+                                while ((uint32_t)(cm7_cycles() - tw) < 20u * 416000u) {
+                                    (void)s2_dwc3_poll(&g_usb);
+                                    uint32_t wp = s2_rxdfe_write_ptr();
+                                    if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                                        uint32_t ws = ((wp - rx_ring_base) >> 3) & ring_mask;
+                                        if (((ws - rd_samp) & ring_mask) >= batch_samps) break;
+                                    }
+                                }
+                                cm7_dsb();
+                                uint32_t ts = ring_samps - rd_samp;
+                                uint32_t s0 = rx_ring_base + (rd_samp << 3);
+                                uint32_t l0 = (ts >= batch_samps) ? (batch_samps << 3) : (ts << 3);
+                                uint32_t l1 = (ts >= batch_samps) ? 0u : ((batch_samps - ts) << 3);
+                                rd_samp = (rd_samp + batch_samps) & ring_mask;
+                                s2_demod_kick_bank_async(mb, 0u, s0, l0, rx_ring_base, l1,
+                                                         4u, stride, cp_skip, two_ant, ant_word_off, do_shl3, 0u, tx_buf[0]);
+                                if (dsp_wait_done_poll_usb(mb) == 0) {
+                                    if (!g_dem_gtbls_uploaded) {
+                                        (void)s2_demod_lock_and_gather_bank(mb, 0u, two_ant, &dummy_dsp, &dummy_ap);
+                                        s2_keep_detected(&kp, fe.nco_hz);
+                                    }
+                                    (void)s2_demod_ap_process_bank(0u, two_ant, c_tmp, g_tmp, good_tmp,
+                                                                   ph_tmp, bp_tmp, idx_tmp, &dummy_sl, &dummy_ap);
+                                }
+                                s2_demod_bank_clear(0u);
+                            }
+                            s2_demod_bank_clear(0u);
+                            s2_demod_bank_clear(1u);
+                            g_ofdm_dem.need_lock_flag = 1u;
+                            {
+                                uint32_t wp = s2_rxdfe_write_ptr();
+                                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                                    uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
+                                    uint32_t lag = (ws - rd_samp) & ring_mask;
+                                    if (catchup) {
+                                        const uint32_t sk = s2_catchup_skip(lag, batch_samps);
+                                        rd_samp = (rd_samp + sk) & ring_mask;
+                                        g_dsp_nco_phase += sk * g_dsp_nco_step;
+                                    } else if (lag > 4u * stride && lag < (ring_mask >> 1)) {
+                                        uint32_t skip = (lag - 2u * stride) / stride;
+                                        rd_samp = (rd_samp + skip * stride) & ring_mask;
+                                        g_dsp_nco_phase += (skip * stride) * g_dsp_nco_step;
+                                    }
+                                }
+                            }
+                            last_bank_cyc  = cm7_cycles();
+                            relock_cd      = 400u; /* >= 500 ms between full relocks */
+                            low_cp_chunks  = 0u;
+                            cp_anchor_pend = 0;
+                            cp_anchor_cd   = 0u;
+                            ring_lapped    = 0;
+                        } else if (fe.cp_coh_q10 >= S2_CP_COH_LOCK_Q10) {
+                            low_cp_chunks = 0u;
                         }
-                        relock_cd      = 200u; /* >= 250 ms between full relocks */
-                        cp_anchor_pend = 0;
-                        cp_anchor_cd   = 0u;
-                        ring_lapped    = 0;
+                    }
+                }
+                if (g_ofdm_dem.dc_skip) g_ofdm_dem.dc_q8 = s2_dc_q8(fe.nco_hz);
+            }
+            /* Tracking overrun guard: drop heavy refresh level if overrunning repeatedly */
+            if (!ck_restarted) {
+                const uint32_t kept = s2_track_guard(&tg, k, overruns, track);
+                if (kept != track) {
+                    track            = kept;
+                    g_ofdm_dem.track = track;
+                    (void)s2_stream_restart(mb, cur_b ^ 1u, two_ant, &kp, do_auto_fe ? &fe : 0);
+                    ck_restarted     = 1;
+                }
+            }
+            /* RECOVER: fast demod restart when pilots return cleanly after losing ref (3.8 ms vs 32 ms) */
+            if ((track & S2_DEMOD_TRACK_RECOVER) && g_ofdm_dem.lost_ref &&
+                g_ofdm_dem.bad_streak == 0u && good_k >= 16u && !ck_restarted) {
+                (void)s2_stream_restart(mb, cur_b ^ 1u, two_ant, &kp, do_auto_fe ? &fe : 0);
+                ck_restarted = 1;
+            }
+            /* KEEP_SHIFT fallback: if kept shift failed to confirm on a coherent signal, re-detect */
+            if (shift_wrong && !ck_restarted) {
+                (void)s2_stream_restart(mb, cur_b ^ 1u, two_ant, &kp, do_auto_fe ? &fe : 0);
+                ck_restarted = 1;
+            }
+            /* Catch-up after reset + skip-ahead before ring overrun mark (preserves frame alignment via sym_idx!) */
+            if (catchup || ahead) {
+                const uint32_t wp = s2_rxdfe_write_ptr();
+                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
+                    const uint32_t lag = ((((wp - rx_ring_base) >> 3) & ring_mask) - rd_samp) & ring_mask;
+                    const int ready    = (g_dem_gtbls_uploaded && g_ofdm_dem.weights_valid) ? 1 : 0;
+                    const int lapped   = (ring_lapped || ck_was_lapped) ? 1 : 0;
+                    uint32_t sk = s2_catchup_end(&cu, ck_restarted, ready, lapped, lag, batch_samps);
+                    if (!sk) sk = s2_ahead_skip(ahead, ck_restarted, ready, lapped, lag, ring_samps, batch_samps);
+                    if (sk) {
+                        pi_slip_pend    += s2_demod_drain(mb, cur_b ^ 1u, two_ant);
+                        rd_samp          = (rd_samp + sk) & ring_mask;
+                        g_dsp_nco_phase += sk * g_dsp_nco_step;
+                        g_dem_idx_off   += sk / stride;
+                        g_dem_skip_note  = S2_OFDM_SYM_FLAG_SKIP;
+                        last_bank_cyc    = cm7_cycles();
                     }
                 }
             }

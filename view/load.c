@@ -435,12 +435,21 @@ static const struct { const char *part, *file; } STAGE_S2[] = {
     { "modem-sparrow-l1c",    SET  "l1c.img"        },
 };
 
-/* Band 4 expansion with base_khz = 5470500 (0x00537924) so NF = 0x08ec + (mhz - 5470) puts
- * LO at mhz + 0.5 MHz and the lock-free +500 kHz atomic RXDFE NCO centers the channel off DC. */
+/* Band 4 expansion with base_khz = 5470000 + LO offset (default 5470500 = 0x00537924) so NF = 0x08ec +
+ * (mhz - 5470) puts LO at mhz + offset and the lock-free atomic RXDFE NCO centers the channel. */
+#define BAND_S2_BASE_AT 0x71047088u
+static int g_s2_lo_khz = S2_LO_KHZ_DEFAULT;
+int radio_set_s2_lo_khz(int khz) {
+    if (khz < 0 || khz > 500) return -1;
+    g_s2_lo_khz = khz;
+    return 0;
+}
+int radio_s2_lo_khz(void) { return g_s2_lo_khz; }
+
 static const struct { uint32_t addr, val; } BAND_S2[] = {
     { 0x71047078u, 0x00000000u },
     { 0x71047084u, 0x0adf08ecu },
-    { 0x71047088u, 0x00537924u },
+    { BAND_S2_BASE_AT, 0x00537924u },
     { 0x71047090u, 0x00000000u },
     { 0x710493f4u, 0x00000888u },
     { 0x710493f8u, 0x000008ecu },
@@ -502,12 +511,13 @@ static int start_s2(const uint8_t *ap, size_t ap_n, const uint8_t *cp, size_t cp
         }
     }
 
-    /* Expand L1C Band 4 to 5470.5..5969.5 MHz (NF 0x08ec..0x0adf). */
+    /* Expand L1C Band 4 to 5470+(lo_khz/1000)..5969+(lo_khz/1000) MHz (NF 0x08ec..0x0adf). */
     if (word_is(tty, 0x71047084u, 0x0a8009ebu)) {
         for (size_t i = 0; i < sizeof BAND_S2 / sizeof *BAND_S2; i++) {
-            if (set_word(tty, BAND_S2[i].addr, BAND_S2[i].val) < 0) goto out;
+            const uint32_t v = (BAND_S2[i].addr == BAND_S2_BASE_AT) ? (5470000u + (uint32_t)g_s2_lo_khz) : BAND_S2[i].val;
+            if (set_word(tty, BAND_S2[i].addr, v) < 0) goto out;
         }
-        fprintf(stderr, "radio: expanded L1C Band 4 to 5470.5..5969.5 MHz\n");
+        fprintf(stderr, "radio: expanded L1C Band 4 (LO +%d kHz above channel)\n", g_s2_lo_khz);
     } else {
         fprintf(stderr, "radio: L1C Band 4 signature not matched, keeping stock table\n");
     }

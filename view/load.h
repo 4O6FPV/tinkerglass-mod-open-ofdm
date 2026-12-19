@@ -17,6 +17,10 @@ int radio_load(const char *hook, const volatile int *stop);
 int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *stop);
 /* WIP: Restarts the radio with standalone ap_ofdm.bin + standalone l1c_ofdm.bin (no stock l1c.img or cp.img). */
 int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop);
+/* Standalone Phase C LO offset above channel in kHz (0..500; default 500 = 5470.5 MHz base). */
+#define S2_LO_KHZ_DEFAULT 500
+int radio_set_s2_lo_khz(int khz);
+int radio_s2_lo_khz(void);
 /* Restarts the radio as the goggles do it themselves; wait: until it is back. */
 int radio_stock(int wait);
 #endif

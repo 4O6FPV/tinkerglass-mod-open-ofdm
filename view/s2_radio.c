@@ -7,6 +7,7 @@
 #endif
 
 #include "s2_radio.h"
+#include "load.h"
 #include "radio.h"
 #include "tg_contract.h"
 #include "../hook/s2/s2_l1c_amt_lite.h"
@@ -52,6 +53,25 @@ typedef struct {
 } s2_state_t;
 
 static s2_state_t g_s2 = { .fd = -1 };
+static s2_stream_opts_t g_s2_opts = {
+    .track        = -1, /* Auto: 12 (XSIGN|RECOVER) for 2-ant, 10 (REFRESH=2|RECOVER) for 1-ant */
+    .slip         = 1,
+    .level        = 1,
+    .catchup      = 1,
+    .keep_shift   = 1,
+    .skip_ahead   = 1,
+    .agc_peaks    = 1,
+    .gain_hold_db = S2_GAIN_HOLD_OFF,
+    .iqmc_mode    = 2,  /* neutral words (valid=0): avoids AUTO_IQMC corrupting L1C_CAL_RESULT (-10..12 dB EVM!) */
+};
+
+void s2_radio_get_opts(s2_stream_opts_t *out) {
+    if (out) *out = g_s2_opts;
+}
+
+void s2_radio_set_opts(const s2_stream_opts_t *opts) {
+    if (opts) g_s2_opts = *opts;
+}
 
 static int usb_find_s2(char path[64]) {
     DIR *d = opendir(TG_PATH_USB_SYSFS);
@@ -157,6 +177,20 @@ static int s2_mem_write(int fd, uint32_t dst_addr, const void *src, uint32_t len
     return 0;
 }
 
+static int s2_mem_read_raw(int fd, uint32_t src_addr, uint8_t *dst, uint32_t len) {
+    for (uint32_t off = 0u; off < len;) {
+        uint32_t chunk = len - off;
+        if (chunk > 0x40000u) chunk = 0x40000u;
+        struct s2_usb_rsp rsp;
+        if (s2_rpc(fd, S2_USB_OP_MEM_READ, src_addr + off, chunk, 0u, 0u, &rsp, dst + off, chunk) != 0 ||
+            rsp.status != 0u) {
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
 static uint8_t *read_file_all(const char *path, size_t max_bytes, size_t *out_len) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
@@ -249,18 +283,48 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
         s2_radio_close();
         return -1;
     }
-    int w_ok = (s2_mem_write(fd, S2_DSP_BOOT_ADDR, boot_buf, (uint32_t)boot_sz) == 0) &&
+    /* Upload & boot CEVA-XC DSP (up to 3 tries with SHARERAM readback verification on failure). */
+    int booted = 0, w_ok = 1;
+    for (int attempt = 1; attempt <= 3 && !booted && w_ok; attempt++) {
+        w_ok = (s2_mem_write(fd, S2_DSP_BOOT_ADDR, boot_buf, (uint32_t)boot_sz) == 0) &&
                (s2_mem_write(fd, S2_DSP_STAGE_ADDR, rpc_buf, (uint32_t)rpc_sz) == 0);
+        if (!w_ok) break;
+        memset(&rsp, 0, sizeof rsp);
+        if (s2_rpc(fd, S2_USB_OP_DSP_BOOT, 1u, 0u, 0u, 0u, &rsp, NULL, 0u) == 0 && rsp.status == 0u) {
+            booted = 1;
+            if (attempt > 1) fprintf(stderr, "s2_radio: DSP booted on attempt %d\n", attempt);
+            break;
+        }
+        fprintf(stderr, "s2_radio: DSP_BOOT failed (st=0x%08x magic=0x%08x), attempt %d/3\n",
+                rsp.status, rsp.v0, attempt);
+        const struct { uint32_t at; const uint8_t *buf; size_t n; const char *what; } imgs[2] = {
+            { S2_DSP_BOOT_ADDR, boot_buf, boot_sz, "bootstrap" },
+            { S2_DSP_STAGE_ADDR, rpc_buf, rpc_sz, "program" },
+        };
+        for (int k = 0; k < 2; k++) {
+            const uint32_t rn = (uint32_t)((imgs[k].n + 3u) & ~3u);
+            uint8_t *got = (uint8_t *)malloc(rn);
+            if (!got || s2_mem_read_raw(fd, imgs[k].at, got, rn) != 0) {
+                fprintf(stderr, "s2_radio: DSP %s readback failed at 0x%08x\n", imgs[k].what, imgs[k].at);
+            } else {
+                uint32_t first = (uint32_t)imgs[k].n, diff = 0u;
+                for (uint32_t i = 0u; i < (uint32_t)imgs[k].n; i++) {
+                    if (got[i] != imgs[k].buf[i]) {
+                        if (first == (uint32_t)imgs[k].n) first = i;
+                        diff++;
+                    }
+                }
+                if (diff == 0u) fprintf(stderr, "s2_radio: DSP %s reads back intact\n", imgs[k].what);
+                else fprintf(stderr, "s2_radio: DSP %s corrupted (%u/%zu B, first +0x%x)\n",
+                             imgs[k].what, diff, imgs[k].n, first);
+            }
+            free(got);
+        }
+    }
     free(boot_buf);
     free(rpc_buf);
-    if (!w_ok) {
-        fprintf(stderr, "s2_radio: DSP asset upload failed\n");
-        s2_radio_close();
-        return -1;
-    }
-
-    if (s2_rpc(fd, S2_USB_OP_DSP_BOOT, 1u, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 || rsp.status != 0u) {
-        fprintf(stderr, "s2_radio: DSP_BOOT failed (st=0x%08x magic=0x%08x)\n", rsp.status, rsp.v0);
+    if (!w_ok) fprintf(stderr, "s2_radio: DSP asset upload failed\n");
+    if (!booted) {
         s2_radio_close();
         return -1;
     }
@@ -324,13 +388,14 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
         return 0;
     }
 
-    int nf_i = (int)llround((double)freq_mhz - 5470.5) + 0x08ec;
+    const double base_mhz = 5470.0 + (double)radio_s2_lo_khz() / 1000.0;
+    int nf_i = (int)llround((double)freq_mhz - base_mhz) + 0x08ec;
     if (nf_i < 0x08ec || nf_i > 0x0adf) {
         fprintf(stderr, "s2_radio: freq %d MHz out of Band 4 range\n", freq_mhz);
         return -1;
     }
     const uint32_t nf = (uint32_t)nf_i;
-    const double actual_mhz = 5470.5 + (double)(nf - 0x08ecu);
+    const double actual_mhz = base_mhz + (double)(nf - 0x08ecu);
     const double nco_hz = use_nco ? ((actual_mhz - (double)freq_mhz) * 1e6) : 0.0;
     const uint32_t nco_step = (use_nco && fabs(nco_hz) > 10.0)
                             ? (uint32_t)(int64_t)llround((nco_hz / 247000000.0) * 4294967296.0)
@@ -338,8 +403,15 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
     const uint32_t fs_hz = band_narrow ? 17000000u : 27000000u;
     const uint32_t filt_flags = two_ant ? 7u : 3u; /* ChFIR bypass + HW DCOC [+ BW5_2ANT] */
 
+    /* IQMC mode: 2 = neutral words (valid=0, default — avoids AUTO_IQMC degrading EVM by ~10-12 dB!),
+     * 1 = run legacy AUTO_IQMC on live samples, 0 = leave L1C calibration untouched. */
+    int iqmc_mode = g_s2_opts.iqmc_mode;
+    if (getenv("OFDM_IQMC")) iqmc_mode = atoi(getenv("OFDM_IQMC"));
+    const int iqmc_neutral = do_iqmc && (iqmc_mode == 1 || iqmc_mode == 2);
+    const int iqmc_auto    = do_iqmc && (iqmc_mode == 1);
+
     (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_NCO_WRITE, 0u, 0u, 0u, 0u, &rsp, NULL, 0u);
-    if (do_iqmc) {
+    if (iqmc_neutral) {
         (void)s2_rpc(g_s2.fd, S2_USB_OP_SET_IQMC, 0u, 0x08000000u, 0x000401ffu, 0u, &rsp, NULL, 0u);
     }
     if (s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_RESAMP_WRITE, fs_hz, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 || rsp.status != 0u) {
@@ -354,18 +426,21 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
         fprintf(stderr, "s2_radio: AMT_TUNE(%d MHz, nf=0x%x) failed st=0x%08x\n", freq_mhz, nf, rsp.status);
         return -1;
     }
-    if (do_iqmc) {
+    if (iqmc_auto) {
         if (s2_rpc(g_s2.fd, S2_USB_OP_AUTO_IQMC, 0x0cu, 16384u, 0u, 0u, &rsp, NULL, 0u) == 0 && rsp.status == 0u) {
             fprintf(stderr, "s2_radio: HW AUTO_IQMC ok A2(w5=%+d w6=0x%04x) A3(w5=%+d w6=0x%04x)\n",
                     (int)(int16_t)(rsp.v0 & 0xffffu), (unsigned)(rsp.v0 >> 16),
                     (int)(int16_t)(rsp.v1 & 0xffffu), (unsigned)(rsp.v1 >> 16));
         }
+    } else {
+        fprintf(stderr, "s2_radio: IQMC %s (--iqmc %d)\n",
+                iqmc_neutral ? "neutral/bypass (valid=0)" : "left as L1C has it", iqmc_mode);
     }
     if (nco_step != 0u) {
         (void)s2_rpc(g_s2.fd, S2_USB_OP_RXDFE_NCO_WRITE, nco_step, 1u, 0u, 0u, &rsp, NULL, 0u);
     }
     usleep(5000); /* let L1C latch live IQMC + atomic NCO */
-    fprintf(stderr, "s2_radio: tuned %d MHz (LO=%.1f MHz, NCO=%+.0f Hz, fs=%.1f MS/s, %d-ant, gain=%d dB)\n",
+    fprintf(stderr, "s2_radio: tuned %d MHz (LO=%.3f MHz, NCO=%+.0f Hz, fs=%.1f MS/s, %d-ant, gain=%d dB)\n",
             freq_mhz, actual_mhz, nco_hz, (double)fs_hz / 1e6, two_ant ? 2 : 1, gain_db);
     return 0;
 }
@@ -515,15 +590,46 @@ static void *s2_reader_fn(void *arg) {
 
 int s2_radio_start(int two_ant, int auto_fe) {
     if (g_s2.fd < 0 || g_s2.streaming) return -1;
+    const uint32_t track = (g_s2_opts.track >= 0)
+                         ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
+                         : (two_ant ? (S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
+                                    : (2u | S2_DEMOD_TRACK_RECOVER));
+    const int dc_hole = (!g_s2.amt_lite && radio_s2_lo_khz() != S2_LO_KHZ_DEFAULT) ? 1 : 0;
+    const int do_hold = (g_s2_opts.gain_hold_db != S2_GAIN_HOLD_OFF) ? 1 : 0;
     uint32_t a0 = (two_ant ? 0x0cu : 0x04u)
                 | S2_FFT_FLAG_SHL3
-                | (auto_fe ? S2_FFT_FLAG_AUTO_FE : 0u);
+                | (auto_fe ? S2_FFT_FLAG_AUTO_FE : 0u)
+                | (track << S2_DEMOD_TRACK_SHIFT)
+                | (g_s2_opts.slip       ? S2_DEMOD_SLIP       : 0u)
+                | (g_s2_opts.level      ? S2_DEMOD_LEVEL      : 0u)
+                | (g_s2_opts.catchup    ? S2_DEMOD_CATCHUP    : 0u)
+                | (g_s2_opts.keep_shift ? S2_DEMOD_KEEP_SHIFT : 0u)
+                | (g_s2_opts.skip_ahead ? S2_DEMOD_SKIP_AHEAD : 0u)
+                | (g_s2_opts.agc_peaks  ? S2_DEMOD_AGC_PEAKS  : 0u)
+                | (do_hold              ? S2_DEMOD_GAIN_HOLD  : 0u)
+                | (dc_hole              ? S2_DEMOD_DC_HOLE    : 0u);
+    uint32_t a3 = (24u << 16) | 1056u;
+    if (do_hold) {
+        a3 |= ((uint32_t)(uint8_t)(int8_t)g_s2_opts.gain_hold_db) << S2_DEMOD_HOLD_SHIFT;
+    }
     struct s2_usb_rsp rsp;
-    if (s2_rpc(g_s2.fd, S2_USB_OP_DEMOD_STREAM, a0, 1u, 0xfffffffeu, (24u << 16) | 1056u, &rsp, NULL, 0u) != 0 ||
+    if (s2_rpc(g_s2.fd, S2_USB_OP_DEMOD_STREAM, a0, 1u, 0xfffffffeu, a3, &rsp, NULL, 0u) != 0 ||
         rsp.status != 0u) {
         fprintf(stderr, "s2_radio: DEMOD_STREAM start failed st=0x%08x\n", rsp.status);
         return -1;
     }
+    fprintf(stderr,
+            "s2_radio: DEMOD_STREAM started (%d-ant track=%u slip=%d level=%d catchup=%d keep_shift=%d "
+            "skip_ahead=%d agc_peaks=%d dc_hole=%d%s)\n",
+            two_ant ? 2 : 1, (rsp.v3 >> 27) & 0x1fu,
+            (rsp.v3 & S2_DEMOD_RSP_SLIP) ? 1 : 0,
+            (rsp.v3 & S2_DEMOD_RSP_LEVEL) ? 1 : 0,
+            (rsp.v3 & S2_DEMOD_RSP_CATCHUP) ? 1 : 0,
+            (rsp.v3 & S2_DEMOD_RSP_KEEP_SHIFT) ? 1 : 0,
+            (rsp.v2 & S2_DEMOD_RSP2_SKIP_AHEAD) ? 1 : 0,
+            g_s2_opts.agc_peaks ? 1 : 0,
+            (rsp.v2 & S2_DEMOD_RSP2_DC_HOLE) ? 1 : 0,
+            (rsp.v3 & S2_DEMOD_RSP_GAIN_HOLD) ? " gain_hold=1" : "");
 
     pthread_mutex_lock(&g_s2.mu);
     g_s2.head = g_s2.tail = 0u;

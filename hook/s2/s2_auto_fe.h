@@ -61,6 +61,9 @@ struct s2_agc_ch {
 struct s2_auto_fe {
     uint32_t ant_mask;       /* 0x04=ANT2, 0x08=ANT3, 0x0c=both */
     uint32_t f_adc_hz;       /* 221000000 (AFE 0x21) or 247000000 (AFE 0x25) */
+    uint32_t use_dsp_nco;    /* 1: keep HW RXDFE NCO frozen; CEVA-XC DSP NCO tracks CFO phase-continuously */
+    uint32_t allow_acq;      /* 1: allow s2_auto_cp_acquire inside tick (0 while demod locked to avoid 180 us spike) */
+    uint32_t tick_stride;    /* chunks per s2_auto_fe_tick call (1 = 1.25ms, 4 = 5ms -> saves ~120 us/chunk!) */
     uint32_t state;          /* 0=IDLE, 1=ACQ, 2=TRACK */
     uint32_t seq;
     uint32_t lock_ticks;
@@ -85,6 +88,11 @@ struct s2_auto_fe {
     uint32_t rms_a3;
     uint32_t peak_a2;
     uint32_t peak_a3;
+    uint32_t over_a2;        /* low16: count >= 1450, high16: count >= 1750 */
+    uint32_t over_a3;
+    uint32_t agc_peaks;      /* S2_DEMOD_AGC_PEAKS: panic needs >=3 samples & >=2 ticks post-change */
+    uint32_t gain_hold;      /* S2_DEMOD_GAIN_HOLD: lock gain at gain_hold_db */
+    int32_t  gain_hold_db;
 };
 
 /* Static BSS fold buffers for 4x-faster O(N/2) even-offset CP acquisition (6.3 KiB in AP DTCM) */
@@ -350,17 +358,19 @@ static inline int32_t s2_agc_step_db(uint32_t rms, uint32_t peak)
     }
 }
 
-/* One tick (1.25 ms) of independent per-antenna two-regime hysteresis AGC */
-static inline int s2_agc_ch_tick(struct s2_agc_ch *ch, uint32_t rms, uint32_t peak)
-{
-    if (ch->lna_cd > 0u) ch->lna_cd--;
-    if (ch->settle_hold > 0u) {
-        ch->settle_hold--;
-        /* Allow immediate panic drop even during settle_hold if severely clipping */
-        if (peak < 1750u) return 0;
-    }
+#define S2_AGC_PANIC_HARD   1750u
+#define S2_AGC_PEAK_MIN     3u
+#define S2_AGC_PANIC_AFTER  2u
 
-    int32_t step = s2_agc_step_db(rms, peak);
+static inline int32_t s2_agc_step_db_peaks(uint32_t rms, uint32_t over)
+{
+    if ((over >> 16) >= S2_AGC_PEAK_MIN) return -12;
+    if ((over & 0xffffu) >= S2_AGC_PEAK_MIN) return -8;
+    return s2_agc_step_db(rms, 0u);
+}
+
+static inline int s2_agc_ch_apply(struct s2_agc_ch *ch, int32_t step)
+{
     if (step == 0) return 0;
 
     int32_t desired = ch->gain_db + step;
@@ -394,6 +404,39 @@ static inline int s2_agc_ch_tick(struct s2_agc_ch *ch, uint32_t rms, uint32_t pe
     ch->gain_db     = next_g;
     ch->settle_hold = S2_AGC_SETTLE_TICKS;
     return 1;
+}
+
+/* One tick (1.25 ms * dt) of independent per-antenna two-regime hysteresis AGC */
+static inline int s2_agc_ch_tick_dt(struct s2_agc_ch *ch, uint32_t rms, uint32_t peak, uint32_t dt)
+{
+    if (dt == 0u) dt = 1u;
+    if (ch->lna_cd > 0u) ch->lna_cd = (ch->lna_cd > dt) ? (ch->lna_cd - dt) : 0u;
+    if (ch->settle_hold > 0u) {
+        ch->settle_hold = (ch->settle_hold > dt) ? (ch->settle_hold - dt) : 0u;
+        /* Allow immediate panic drop even during settle_hold if severely clipping */
+        if (peak < 1750u) return 0;
+    }
+    return s2_agc_ch_apply(ch, s2_agc_step_db(rms, peak));
+}
+
+/* Glitch-filtered AGC tick (S2_DEMOD_AGC_PEAKS): panic needs >= 3 samples & >= 2 ticks post-change */
+static inline int s2_agc_ch_tick_peaks_dt(struct s2_agc_ch *ch, uint32_t rms, uint32_t over, uint32_t dt)
+{
+    if (dt == 0u) dt = 1u;
+    if (ch->lna_cd > 0u) ch->lna_cd = (ch->lna_cd > dt) ? (ch->lna_cd - dt) : 0u;
+    if (ch->settle_hold > 0u) {
+        ch->settle_hold = (ch->settle_hold > dt) ? (ch->settle_hold - dt) : 0u;
+        if ((over >> 16) < S2_AGC_PEAK_MIN ||
+            ch->settle_hold + S2_AGC_PANIC_AFTER > S2_AGC_SETTLE_TICKS) {
+            return 0;
+        }
+    }
+    return s2_agc_ch_apply(ch, s2_agc_step_db_peaks(rms, over));
+}
+
+static inline int s2_agc_ch_tick(struct s2_agc_ch *ch, uint32_t rms, uint32_t peak)
+{
+    return s2_agc_ch_tick_dt(ch, rms, peak, 1u);
 }
 
 static inline void s2_auto_fe_publish_telem(const struct s2_auto_fe *fe,
@@ -442,9 +485,12 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     uint8_t *p = (uint8_t *)fe;
     for (uint32_t i = 0u; i < sizeof(*fe); i++) p[i] = 0u;
 
-    fe->ant_mask = ant_mask ? ant_mask : 0x0cu;
-    fe->f_adc_hz = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
-    fe->state    = 1u; /* ACQ */
+    fe->ant_mask    = ant_mask ? ant_mask : 0x0cu;
+    fe->f_adc_hz    = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
+    fe->use_dsp_nco = s2_amt_lite_active() ? 1u : 0u;
+    fe->allow_acq   = 1u;
+    fe->tick_stride = 1u;
+    fe->state       = 1u; /* ACQ */
 
     int32_t g2 = 10, g3 = 10;
     if (s2_amt_lite_active()) {
@@ -468,6 +514,16 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     s2_auto_fe_publish_telem(fe, 0u, 0u, 0u);
 }
 
+static inline void s2_auto_nco_limits(const struct s2_auto_fe *fe, int32_t *lo_out, int32_t *hi_out)
+{
+    int32_t lo = fe->nco_init_hz - 100000;
+    int32_t hi = fe->nco_init_hz + 100000;
+    if (lo < -1500000) lo = -1500000;
+    if (hi >  1500000) hi =  1500000;
+    *lo_out = lo;
+    *hi_out = hi;
+}
+
 /* Clamp fe->nco_hz within +-100 kHz of initial tuned frequency (and +-1.5 MHz abs).
  * On stock L1C: writes lock-free atomic desc[29] SHARERAM hook.
  * On standalone AMT Lite: updates fe->nco_hz in RAM ONLY — hardware RXDFE NCO stays frozen
@@ -475,26 +531,25 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
 static inline void s2_auto_nco_apply_delta(struct s2_auto_fe *fe, int32_t delta_hz)
 {
     int32_t next = fe->nco_hz + delta_hz;
-    int32_t lo   = fe->nco_init_hz - 100000;
-    int32_t hi   = fe->nco_init_hz + 100000;
-    if (lo < -1500000) lo = -1500000;
-    if (hi >  1500000) hi =  1500000;
+    int32_t lo, hi;
+    s2_auto_nco_limits(fe, &lo, &hi);
     if (next < lo) next = lo;
     if (next > hi) next = hi;
     fe->nco_hz = next;
-    if (!s2_amt_lite_active()) {
+    if (!fe->use_dsp_nco) {
         (void)s2_auto_nco_write_hz(fe->nco_hz, fe->f_adc_hz);
     }
 }
 
-/* Measure ANT2 (W0) & ANT3 (W1) RMS and Peak over 256 strided samples in SHARERAM ring (~7 us) */
+/* Measure ANT2 (W0) & ANT3 (W1) RMS, Peak, and over-threshold sample counts over 128 strided samples */
 static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_base,
                                           uint32_t ring_mask, uint32_t start_samp, uint32_t n_samps)
 {
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
-    uint32_t step = (n_samps >= 256u) ? (n_samps >> 8) : 1u;
+    uint32_t step = (n_samps >= 128u) ? (n_samps >> 7) : 1u;
     uint64_t s2_a2 = 0ULL, s2_a3 = 0ULL;
     uint32_t pk_a2 = 0u, pk_a3 = 0u;
+    uint32_t ov_a2 = 0u, ov_a3 = 0u;
     uint32_t cnt = 0u;
 
     for (uint32_t k = 0u; k < n_samps && cnt < 256u; k += step, cnt++) {
@@ -506,16 +561,18 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
         int32_t q2 = (int16_t)(w0 >> 16);
         uint32_t a2 = s2_abs32(i2);
         uint32_t b2 = s2_abs32(q2);
-        if (a2 > pk_a2) pk_a2 = a2;
-        if (b2 > pk_a2) pk_a2 = b2;
+        uint32_t m2 = (a2 > b2) ? a2 : b2;
+        if (m2 > pk_a2) pk_a2 = m2;
+        if (m2 >= S2_AGC_PANIC_PEAK) ov_a2 += 1u + ((m2 >= S2_AGC_PANIC_HARD) ? 0x10000u : 0u);
         s2_a2 += (uint64_t)(int64_t)(i2 * i2 + q2 * q2);
 
         int32_t i3 = (int16_t)(w1 & 0xffffu);
         int32_t q3 = (int16_t)(w1 >> 16);
         uint32_t a3 = s2_abs32(i3);
         uint32_t b3 = s2_abs32(q3);
-        if (a3 > pk_a3) pk_a3 = a3;
-        if (b3 > pk_a3) pk_a3 = b3;
+        uint32_t m3 = (a3 > b3) ? a3 : b3;
+        if (m3 > pk_a3) pk_a3 = m3;
+        if (m3 >= S2_AGC_PANIC_PEAK) ov_a3 += 1u + ((m3 >= S2_AGC_PANIC_HARD) ? 0x10000u : 0u);
         s2_a3 += (uint64_t)(int64_t)(i3 * i3 + q3 * q3);
     }
 
@@ -525,6 +582,8 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
     }
     fe->peak_a2 = pk_a2;
     fe->peak_a3 = pk_a3;
+    fe->over_a2 = ov_a2;
+    fe->over_a3 = ov_a3;
 }
 
 /*
@@ -623,8 +682,8 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         *rd_samp = locked;
         int32_t cfo_est = s2_atan2_cfo_hz(best_re, best_im);
         fe->cfo_resid_hz = cfo_est;
-        if (s2_amt_lite_active()) {
-            /* Raw SHARERAM IQ is pre-DSP-NCO -> set absolute target offset directly */
+        if (fe->use_dsp_nco) {
+            /* Raw SHARERAM IQ is pre-DSP-NCO -> keep HW RXDFE NCO frozen and record offset for DSP NCO */
             fe->nco_hz = fe->nco_init_hz - cfo_est;
         } else {
             s2_auto_nco_apply_delta(fe, -cfo_est);
@@ -639,14 +698,14 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     return 0;
 }
 
-/* Evaluate one CP correlation tap at `delta` (-4, 0, +4) across 8 symbols x 16 even CP taps (~5 us) */
+/* Evaluate one CP correlation tap at `delta` (-6, 0, +6) across 4 symbols x 16 even CP taps */
 static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_mask,
                                   uint32_t chunk_start, uint32_t aw, int32_t delta,
                                   int64_t *out_re, int64_t *out_im, uint64_t *out_en)
 {
     int64_t sr = 0LL, si = 0LL;
     uint64_t se = 0ULL;
-    for (uint32_t s = 0u; s < 32u; s += 4u) {
+    for (uint32_t s = 0u; s < 32u; s += 8u) {
         uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
         for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
             uint32_t idx0 = (sbase + k) & ring_mask;
@@ -676,8 +735,9 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
                                    uint32_t chunk_start_samp, uint32_t *rd_samp, uint32_t wr_samp,
                                    uint32_t overruns, uint32_t dsp_us, uint32_t chunks_sent)
 {
-    fe->seq++;
-    if (fe->acq_cd > 0u) fe->acq_cd--;
+    uint32_t dt = fe->tick_stride ? fe->tick_stride : 1u;
+    fe->seq += dt;
+    if (fe->acq_cd > 0u) fe->acq_cd = (fe->acq_cd > dt) ? (fe->acq_cd - dt) : 0u;
 
     /* 1. Measure ANT2 & ANT3 RMS/peak and run joint stronger-antenna hysteresis AGC.
      * Note: stock L1C AMT RX gain path (0x7100e7d8..e0 + 0x71203600) applies one scalar gain
@@ -686,19 +746,29 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
     s2_auto_fe_measure_rms(fe, ring_base, ring_mask, chunk_start_samp, 32u * S2_OFDM_TSYM);
 
     uint32_t rms_ctl = 0u, pk_ctl = 0u;
+    uint32_t ov_lo = 0u, ov_hi = 0u;
     if (fe->ant_mask & 0x04u) {
         if (fe->rms_a2 > rms_ctl) rms_ctl = fe->rms_a2;
         if (fe->peak_a2 > pk_ctl) pk_ctl  = fe->peak_a2;
+        if ((fe->over_a2 & 0xffffu) > ov_lo) ov_lo = fe->over_a2 & 0xffffu;
+        if ((fe->over_a2 >> 16) > ov_hi)     ov_hi = fe->over_a2 >> 16;
     }
     if (fe->ant_mask & 0x08u) {
         if (fe->rms_a3 > rms_ctl) rms_ctl = fe->rms_a3;
         if (fe->peak_a3 > pk_ctl) pk_ctl  = fe->peak_a3;
+        if ((fe->over_a3 & 0xffffu) > ov_lo) ov_lo = fe->over_a3 & 0xffffu;
+        if ((fe->over_a3 >> 16) > ov_hi)     ov_hi = fe->over_a3 >> 16;
     }
-    if (s2_agc_ch_tick(&fe->agc_a2, rms_ctl, pk_ctl)) {
-        fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
-        fe->agc_a3.lna_high = fe->agc_a2.lna_high;
-        s2_auto_apply_gain(fe->ant_mask, fe->agc_a2.gain_db);
-        fe->agc_updates++;
+    if (!fe->gain_hold) {
+        int changed = fe->agc_peaks
+                    ? s2_agc_ch_tick_peaks_dt(&fe->agc_a2, rms_ctl, ov_lo | (ov_hi << 16), dt)
+                    : s2_agc_ch_tick_dt(&fe->agc_a2, rms_ctl, pk_ctl, dt);
+        if (changed) {
+            fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
+            fe->agc_a3.lna_high = fe->agc_a2.lna_high;
+            s2_auto_apply_gain(fe->ant_mask, fe->agc_a2.gain_db);
+            fe->agc_updates++;
+        }
     }
 
     /* 2. Early (-4) / On-Time (0) / Late (+4) CP timing & fine-CFO tracker on stronger active antenna */
@@ -724,7 +794,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
     if (coh_q10 > 1024u) coh_q10 = 1024u;
     fe->cp_coh_q10 = coh_q10;
 
-    if (fe->slip_cd > 0u) fe->slip_cd--;
+    if (fe->slip_cd > 0u) fe->slip_cd = (fe->slip_cd > dt) ? (fe->slip_cd - dt) : 0u;
 
     uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
     if (coh_q10 >= S2_CP_COH_LOCK_Q10 && coh_q10 <= 960u && active_rms >= 35u) {
@@ -778,10 +848,10 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
             fe->slip_cd       = 16u; /* 20 ms minimum spacing between slips */
         }
 
-        /* Damped quantized live RXDFE NCO CFO tracker (40 Hz quantum, 0.05 damping) for stock L1C.
-         * On standalone AMT Lite, closed-loop post-NCO CFO tracking runs inside ap_ofdm via CEVA-XC
+        /* Damped quantized live RXDFE NCO CFO tracker (40 Hz quantum, 0.05 damping) for Phase B FFT stream.
+         * In Phase C demod-stream (use_dsp_nco == 1), closed-loop CFO tracking runs inside ap_ofdm via CEVA-XC
          * OP_OFDM_NCO_MIX_2ANT (phase-continuous, zero inter-antenna skew, zero HW NCO resets!). */
-        if (!s2_amt_lite_active()) {
+        if (!fe->use_dsp_nco) {
             int32_t cfo_hz = s2_atan2_cfo_hz(on_re, on_im);
             fe->cfo_resid_hz = cfo_hz;
             fe->cfo_accum   += cfo_hz;
@@ -797,14 +867,14 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
         fe->slip_vote_dir = 0;
         fe->slip_vote_cnt = 0u;
         if (fe->state == 2u) {
-            fe->loss_ticks++;
+            fe->loss_ticks += dt;
             if (fe->loss_ticks >= 24u) {
                 fe->state = 1u; /* fall back to ACQ after 30 ms of no CP coherence */
             }
         }
-        /* Automatic re-acquire while in ACQ if RF energy is present (handles VTX power-on,
-         * fade recovery, or any sample-phase jump cleanly with <0.18 ms budget!) */
-        if (fe->state == 1u && active_rms >= 35u && fe->acq_cd == 0u) {
+        /* Automatic re-acquire while in ACQ if RF energy is present (only when caller allows
+         * rd_samp snap, avoiding 180 us spikes while demod is locked!) */
+        if (fe->allow_acq && fe->state == 1u && active_rms >= 35u && fe->acq_cd == 0u) {
             (void)s2_auto_cp_acquire(fe, ring_base, ring_mask, chunk_start_samp, rd_samp, wr_samp);
             fe->acq_cd = 64u; /* at most once every 80 ms while searching (0 overruns!) */
         }

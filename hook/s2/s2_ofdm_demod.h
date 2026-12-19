@@ -44,11 +44,25 @@ extern "C" {
 #define S2_DEMOD_NB         889   /* K = -444..+444 inclusive */
 #define S2_DEMOD_AVG        32    /* 32-symbol (8 full comb cycles = 1.25 ms) sliding window */
 #define S2_DEMOD_GAIN_EVERY 128u  /* 5.00 ms MRC weight refresh (16 tiny ~20 us incremental steps!) */
+#define S2_DEMOD_FAST_AVG   8u    /* tracking refresh: 8 symbols before refresh (each comb pilot twice) */
+
+static inline uint32_t s2_demod_refresh_every(uint32_t track)
+{
+    const uint32_t lvl = track & S2_DEMOD_TRACK_REFRESH;
+    return lvl ? (128u >> lvl) : S2_DEMOD_GAIN_EVERY;
+}
 
 #if defined(__GNUC__) || defined(__clang__)
 #define S2_DEMOD_NOINLINE __attribute__((noinline, unused))
 #else
 #define S2_DEMOD_NOINLINE
+#endif
+#if defined(__clang__)
+#define S2_DEMOD_SMALL     __attribute__((noinline, minsize, unused))
+#define S2_DEMOD_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define S2_DEMOD_SMALL     S2_DEMOD_NOINLINE
+#define S2_DEMOD_NO_UNROLL
 #endif
 
 /* OpenOFDM OFDM air-interface continual pilot carrier indices (-444..+444) and signs */
@@ -268,6 +282,8 @@ struct s2_ofdm_demod {
     /* Incremental 8-step MRC weight builder scratch (lives in 0-wait-state AP DTCM) */
     float    w_agree[2];
     float    w_wn[2];
+    float    w_share0;                  /* ANT2 combining share at continual pilots */
+    float    w_agree_coh;               /* half-band sign-vote agreement coherence [0..1] */
     float    w_dl[4];
     float    w_max_mag;
     float    w_sum_mag;
@@ -285,6 +301,7 @@ struct s2_ofdm_demod {
     float    last_w_sc;
     float    last_w_ratio;
     float    g_baked;
+    float    g_frame;                   /* S2_DEMOD_SLIP: slope offset from post-bake slips (rad/bin) */
     float    last_c;
     float    cfo_hz;
     float    timing_err_samps;
@@ -297,7 +314,52 @@ struct s2_ofdm_demod {
     uint8_t  data_mask[S2_DEMOD_NB];    /* |K|>=12, !pilot, K%8 != 4 (used for inner/EVM) */
     uint16_t pil_j[24];                 /* j = K + 444 in [0..888] */
     uint16_t comb_j[112];               /* j = 8*n for n=0..111 (K = -444 + 8*n) */
+
+    /* Ported lukdmine tracking / slip / level / DC-hole controls */
+    uint32_t track;                     /* S2_DEMOD_TRACK_* (s2_usb_proto.h) */
+    uint32_t slip;                      /* S2_DEMOD_SLIP */
+    uint32_t level, level_n;            /* S2_DEMOD_LEVEL + consecutive >3 dB step count */
+    float    w_mean_last;               /* S2_DEMOD_LEVEL: previous weights' mean Q15 size */
+    uint32_t lost_ref;                  /* pilot reference dropped (24 bad syms) since start/relock */
+    float    sx_re[S2_DEMOD_AVG][28];   /* XSIGN: e0 * conj(e1) at stored comb pilots */
+    float    sx_im[S2_DEMOD_AVG][28];
+    float    x_re[112], x_im[112];      /* XSIGN: summed over refresh window */
+    uint32_t dc_skip;                   /* S2_DEMOD_DC_HOLE */
+    int32_t  dc_q8;                     /* receiver DC bin * 256 (from NCO) */
 };
+
+static inline int s2_demod_dc_near(const struct s2_ofdm_demod *d, int f)
+{
+    if (!d->dc_skip) return 0;
+    int32_t dq = (int32_t)(((uint32_t)(f << 8) - (uint32_t)d->dc_q8) & 0x3ffffu);
+    if (dq >= 0x20000) dq -= 0x40000;
+    return dq > -384 && dq < 384;
+}
+
+static S2_DEMOD_SMALL void s2_demod_hole_noise_dc(const struct s2_ofdm_demod *d, const int16_t *y0,
+                                                  const int16_t *y1, int two, int gathered,
+                                                  float *pw0, float *pw1)
+{
+    const float kS = 1.0f / 32768.0f;
+    float s0 = 0.0f, s1 = 0.0f;
+    int nn = 0, i = 24;
+    S2_DEMOD_NO_UNROLL
+    for (int k = -8; k <= 3; k++) {
+        if (k == 0) continue;
+        const int f = (k + 1 + d->sh) & 1023, at = gathered ? i++ : f;
+        if (s2_demod_dc_near(d, f)) continue;
+        nn++;
+        const float r0 = (float)y0[2 * at] * kS, i0 = (float)y0[2 * at + 1] * kS;
+        s0 += r0 * r0 + i0 * i0;
+        if (two) {
+            const float r1 = (float)y1[2 * at] * kS, i1 = (float)y1[2 * at + 1] * kS;
+            s1 += r1 * r1 + i1 * i1;
+        }
+    }
+    const float sc = nn ? 11.0f / (float)nn : 0.0f;
+    *pw0 = s0 * sc;
+    *pw1 = s1 * sc;
+}
 
 static inline int s2_demod_fft_bin(int j_band, int sh)
 {
@@ -310,11 +372,13 @@ static inline void s2_ofdm_demod_init(struct s2_ofdm_demod *d, int ants)
     uint8_t *p = (uint8_t *)d;
     for (uint32_t i = 0u; i < sizeof(*d); i++) p[i] = 0u;
 
-    d->ants     = (ants == 2) ? 2 : 1;
-    d->sh       = -1;
-    d->noise[0] = -1.0f;
-    d->noise[1] = -1.0f;
-    d->evm_avg  = -1.0f;
+    d->ants        = (ants == 2) ? 2 : 1;
+    d->sh          = -1;
+    d->w_share0    = (d->ants == 2) ? 0.5f : 1.0f;
+    d->w_agree_coh = 1.0f;
+    d->noise[0]    = -1.0f;
+    d->noise[1]    = -1.0f;
+    d->evm_avg     = -1.0f;
 
     for (int i = 0; i < 24; i++) {
         d->pil_j[i] = (uint16_t)(k_s2_ofdm_pilots[i] + 444);
@@ -341,11 +405,15 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
 {
     d->have_ref       = 0;
     d->bad_streak     = 0u;
+    d->lost_ref       = 0u;
     d->weights_valid  = 0u;
     d->need_lock_flag = 1u;
     d->sym_in         = 0u;
     d->pow_avg        = 0.0f;
     d->last_w_sc      = 0.0f;
+    d->w_mean_last    = 0.0f;
+    d->level_n        = 0u;
+    d->g_frame        = 0.0f;
     d->sym_t_acc      = 0.0f;
     d->drift          = 0.0f;
     d->cfo_hz         = 0.0f;
@@ -435,11 +503,21 @@ static inline int s2_ofdm_demod_detect_shift(struct s2_ofdm_demod *d, const int1
     }
     int best_d = -1;
     float best_score = -1e30f;
+    int skip_lo = 0, skip_n = 0;
+    if (d->dc_skip) {
+        const int c = (d->dc_q8 + 128) >> 8;
+        for (int o = -2; o <= 2; o++) {
+            if (!s2_demod_dc_near(d, (c + o) & 1023)) continue;
+            if (!skip_n) skip_lo = (c + o) & 1023;
+            skip_n++;
+        }
+    }
     for (int sh = -6; sh <= 6; sh++) {
         float occ = 0.0f, hole = 0.0f;
         int n_occ = 0, n_hole = 0;
         for (int k = -444; k <= 444; k++) {
             int f = (k + 1 + sh) & 1023;
+            if ((unsigned)((f - skip_lo) & 1023) < (unsigned)skip_n) continue;
             if (k >= -8 && k <= 3) {
                 if (k != 0) { hole += pwr[f]; n_hole++; }
             } else {
@@ -487,6 +565,18 @@ static S2_DEMOD_NOINLINE void s2_ofdm_channel_gain_roots_range(const float *h2r,
             ui[n] *= sgn;
         }
     }
+}
+
+/* S2_DEMOD_SLIP: comb places at K = -444, 364, 404, 444 carry continual pilots of amp 1 (not 4/3);
+ * scaling their roots by 4/3 removes the +33% gain error on neighboring carriers. */
+static inline void s2_ofdm_comb_cp_amp(const struct s2_ofdm_demod *d, float *amp, int n0, int n1)
+{
+    static const uint8_t k_n[4] = { 0u, 101u, 106u, 111u };
+    if (!d->slip) return;
+    for (int i = 0; i < 4; i++) {
+        if ((int)k_n[i] >= n0 && (int)k_n[i] < n1) amp[k_n[i]] *= 1.33333333f;
+    }
+    if (n1 == 112) amp[112] = amp[111];
 }
 
 /* Step B of channel gain: 8th-root comb interpolation on [n0..n1) (~22 us per half!) */
@@ -623,7 +713,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
 
     int was_good = (d->bad_streak == 0u) ? 1 : 0;
     d->bad_streak = good ? 0u : (d->bad_streak + 1u);
-    if (d->bad_streak == 24u) d->have_ref = 0;
+    if (d->bad_streak == 24u) { d->have_ref = 0; d->lost_ref = 1u; }
     if (good) {
         float delta = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
@@ -683,14 +773,18 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
     /* 2. DC-hole noise variance estimator (11 empty carriers: -8..-1, +1..+3) */
     {
         float pw0 = 0.0f, pw1 = 0.0f;
-        for (int k = -8; k <= 3; k++) {
-            if (k == 0) continue;
-            int f = (k + 1 + sh) & 1023;
-            float r0 = (float)y0[2 * f] * kS, i0 = (float)y0[2 * f + 1] * kS;
-            pw0 += r0 * r0 + i0 * i0;
-            if (two) {
-                float r1 = (float)y1[2 * f] * kS, i1 = (float)y1[2 * f + 1] * kS;
-                pw1 += r1 * r1 + i1 * i1;
+        if (d->dc_skip) {
+            s2_demod_hole_noise_dc(d, y0, y1, two, 0, &pw0, &pw1);
+        } else {
+            for (int k = -8; k <= 3; k++) {
+                if (k == 0) continue;
+                int f = (k + 1 + sh) & 1023;
+                float r0 = (float)y0[2 * f] * kS, i0 = (float)y0[2 * f + 1] * kS;
+                pw0 += r0 * r0 + i0 * i0;
+                if (two) {
+                    float r1 = (float)y1[2 * f] * kS, i1 = (float)y1[2 * f + 1] * kS;
+                    pw1 += r1 * r1 + i1 * i1;
+                }
             }
         }
         pw0 *= (1.0f / 11.0f);
@@ -821,16 +915,26 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
     const float wph = -0.04908738521234052f;
     const int   sh  = d->sh;
     const int   two = (d->ants == 2 && w1_q15 != 0);
+    /* XSIGN: compute both inputs' roots first (steps 3, 4), then interpolate (5..8 input 0, 9..12 input 1) */
+    const int   xs  = two && (d->track & S2_DEMOD_TRACK_XSIGN) != 0u;
+    if (xs && step >= 3 && step <= 8) step = (step <= 4) ? step + 4 : step - 2;
 
     if (step == 0) {
         /* Step 0: Cleanly re-sum h2_re/im and h2_cnt from the 32-symbol ring */
         for (int n = 0; n < 112; n++) {
             d->h2_re[0][n] = 0.0f; d->h2_im[0][n] = 0.0f;
             if (two) { d->h2_re[1][n] = 0.0f; d->h2_im[1][n] = 0.0f; }
+            if (xs)  { d->x_re[n] = 0.0f; d->x_im[n] = 0.0f; }
             d->h2_cnt[n] = 0u;
         }
         uint32_t n_slots = (d->sym_in < S2_DEMOD_AVG) ? d->sym_in : S2_DEMOD_AVG;
-        for (uint32_t s = 0u; s < n_slots; s++) {
+        uint32_t s0 = 0u;
+        if ((d->track & S2_DEMOD_TRACK_REFRESH) && d->sym_in >= S2_DEMOD_AVG) {
+            n_slots = S2_DEMOD_FAST_AVG;
+            s0 = (d->sym_in & ~(s2_demod_refresh_every(d->track) - 1u)) - S2_DEMOD_FAST_AVG;
+        }
+        for (uint32_t i = 0u; i < n_slots; i++) {
+            const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
             int ph_s = (int)d->win_ph[s];
             for (int n = ph_s; n < 112; n += 4) {
                 int idx = n >> 2;
@@ -840,15 +944,21 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
                     d->h2_re[1][n] += d->sq_re[1][s][idx];
                     d->h2_im[1][n] += d->sq_im[1][s][idx];
                 }
+                if (xs) {
+                    d->x_re[n] += d->sx_re[s][idx];
+                    d->x_im[n] += d->sx_im[s][idx];
+                }
                 d->h2_cnt[n]++;
             }
         }
     } else if (step == 1) {
         s2_ofdm_channel_gain_roots_range(d->h2_re[0], d->h2_im[0], d->h2_cnt,
                                         d->amp[0], d->ur[0], d->ui[0], 0, 56, 0);
+        s2_ofdm_comb_cp_amp(d, d->amp[0], 0, 56);
     } else if (step == 2) {
         s2_ofdm_channel_gain_roots_range(d->h2_re[0], d->h2_im[0], d->h2_cnt,
-                                        d->amp[0], d->ur[0], d->ui[0], 56, 112, 1);
+                                        d->amp[0], d->ur[0], d->ui[0], 56, 112, !xs);
+        s2_ofdm_comb_cp_amp(d, d->amp[0], 56, 112);
     } else if (step >= 3 && step <= 6) {
         int q = step - 3;
         s2_ofdm_channel_gain_interp_range(d->amp[0], d->ur[0], d->ui[0],
@@ -857,11 +967,33 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
         if (two) {
             s2_ofdm_channel_gain_roots_range(d->h2_re[1], d->h2_im[1], d->h2_cnt,
                                             d->amp[1], d->ur[1], d->ui[1], 0, 56, 0);
+            s2_ofdm_comb_cp_amp(d, d->amp[1], 0, 56);
         }
     } else if (step == 8) {
         if (two) {
             s2_ofdm_channel_gain_roots_range(d->h2_re[1], d->h2_im[1], d->h2_cnt,
-                                            d->amp[1], d->ur[1], d->ui[1], 56, 112, 1);
+                                            d->amp[1], d->ur[1], d->ui[1], 56, 112, !xs);
+            s2_ofdm_comb_cp_amp(d, d->amp[1], 56, 112);
+        }
+        if (xs) {
+            /* Align ANT3 per comb pilot via root0 * conj(root1) vs e0 * conj(e1), then joint sign chain */
+            float sgn = 1.0f, p0r = 0.0f, p0i = 0.0f, p1r = 0.0f, p1i = 0.0f, pa0 = 0.0f, pa1 = 0.0f;
+            for (int n = 0; n < 112; n++) {
+                float u1r = d->ur[1][n], u1i = d->ui[1][n];
+                const float pr = d->ur[0][n] * u1r + d->ui[0][n] * u1i;
+                const float pi = d->ui[0][n] * u1r - d->ur[0][n] * u1i;
+                if (pr * d->x_re[n] + pi * d->x_im[n] < 0.0f) { u1r = -u1r; u1i = -u1i; }
+                const float u0r = d->ur[0][n], u0i = d->ui[0][n];
+                const float a0 = d->amp[0][n] * d->amp[0][n], a1 = d->amp[1][n] * d->amp[1][n];
+                if (n > 0 && a0 * pa0 * (u0r * p0r + u0i * p0i) + a1 * pa1 * (u1r * p1r + u1i * p1i) < 0.0f) {
+                    sgn = -sgn;
+                }
+                p0r = u0r; p0i = u0i; p1r = u1r; p1i = u1i; pa0 = a0; pa1 = a1;
+                d->ur[0][n] = u0r * sgn; d->ui[0][n] = u0i * sgn;
+                d->ur[1][n] = u1r * sgn; d->ui[1][n] = u1i * sgn;
+            }
+            d->amp[0][112] = d->amp[0][111];
+            d->amp[1][112] = d->amp[1][111];
         }
     } else if (step >= 9 && step <= 12) {
         int q = step - 9;
@@ -880,8 +1012,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
                 w0_n = s2_fminf(nmax / n0, 1e4f);
                 w1_n = s2_fminf(nmax / n1, 1e4f);
 
+                float s0 = 0.0f, s1 = 0.0f, coh = 1.0f;
                 for (int half = 0; half < 2; half++) {
-                    float dot = 0.0f;
+                    float dot = 0.0f, mag = 0.0f;
                     for (int i = half * 12; i < half * 12 + 12; i++) {
                         int j = (int)d->pil_j[i];
                         float z0r = d->pref_re[0][i] * d->g_re[0][j] - d->pref_im[0][i] * d->g_im[0][j];
@@ -889,11 +1022,22 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
                         float z1r = d->pref_re[1][i] * d->g_re[1][j] - d->pref_im[1][i] * d->g_im[1][j];
                         float z1i = d->pref_re[1][i] * d->g_im[1][j] + d->pref_im[1][i] * d->g_re[1][j];
                         float qv  = d->a2[0][j] * w0_n * d->a2[1][j] * w1_n;
-                        dot += (z0r * z1r + z0i * z1i) * qv;
+                        const float v = (z0r * z1r + z0i * z1i) * qv;
+                        dot += v;
+                        mag += s2_fabsf(v);
+                        s0  += d->a2[0][j];
+                        s1  += d->a2[1][j];
                     }
-                    if (half == 0) agree0 = (dot < 0.0f) ? -1.0f : 1.0f;
-                    else           agree1 = (dot < 0.0f) ? -1.0f : 1.0f;
+                    if (half == 0) agree0 = (dot < 0.0f && !xs) ? -1.0f : 1.0f;
+                    else           agree1 = (dot < 0.0f && !xs) ? -1.0f : 1.0f;
+                    coh = s2_fminf(coh, s2_fabsf(dot) / (mag + 1e-30f));
                 }
+                d->w_agree_coh = coh;
+                s0 *= w0_n;
+                s1 *= w1_n;
+                d->w_share0 = s0 / (s0 + s1 + 1e-30f);
+            } else {
+                d->w_share0 = 1.0f;
             }
             d->w_agree[0] = agree0;
             d->w_agree[1] = agree1;
@@ -1018,17 +1162,32 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
         uint32_t *p1 = (uint32_t *)w1_q15;
         for (int j = j_start; j < j_end; j++) {
             int f = s2_demod_fft_bin(j, sh);
-            uint32_t q0r = (uint16_t)s2_clamp_i16((int32_t)(d->c0r_buf[j] * sc));
-            uint32_t q0i = (uint16_t)s2_clamp_i16((int32_t)(-d->c0i_buf[j] * sc));
+            float k0 = sc;
+            if (d->slip) {
+                const float m2 = (d->c0r_buf[j] * d->c0r_buf[j] + d->c0i_buf[j] * d->c0i_buf[j]) * sc * sc;
+                if (m2 > 32000.0f * 32000.0f) k0 = sc * 32000.0f / s2_sqrtf(m2);
+            }
+            uint32_t q0r = (uint16_t)s2_clamp_i16((int32_t)(d->c0r_buf[j] * k0));
+            uint32_t q0i = (uint16_t)s2_clamp_i16((int32_t)(-d->c0i_buf[j] * k0));
             p0[f] = q0r | (q0i << 16);
             if (two) {
-                uint32_t q1r = (uint16_t)s2_clamp_i16((int32_t)(d->c1r_buf[j] * sc));
-                uint32_t q1i = (uint16_t)s2_clamp_i16((int32_t)(-d->c1i_buf[j] * sc));
+                float k1 = sc;
+                if (d->slip) {
+                    const float m2 = (d->c1r_buf[j] * d->c1r_buf[j] + d->c1i_buf[j] * d->c1i_buf[j]) * sc * sc;
+                    if (m2 > 32000.0f * 32000.0f) k1 = sc * 32000.0f / s2_sqrtf(m2);
+                }
+                uint32_t q1r = (uint16_t)s2_clamp_i16((int32_t)(d->c1r_buf[j] * k1));
+                uint32_t q1i = (uint16_t)s2_clamp_i16((int32_t)(-d->c1i_buf[j] * k1));
                 p1[f] = q1r | (q1i << 16);
             }
         }
         if (step == 20) {
             d->last_w_ratio = (d->last_w_sc > 0.0f) ? (sc / d->last_w_sc) : 1.0f;
+            if (d->level) {
+                const float wm = sc * ((d->w_cnt_mag > 0u) ? (d->w_sum_mag / (float)d->w_cnt_mag) : 1.0f);
+                d->last_w_ratio = (d->w_mean_last > 0.0f) ? (wm / d->w_mean_last) : 1.0f;
+                d->w_mean_last = wm;
+            }
             d->last_w_sc = sc;
             d->g_baked   = d->w_g_cur;
             d->weights_valid = 1u;
@@ -1072,6 +1231,30 @@ static inline int32_t s2_smuad(uint32_t a, uint32_t b)
     int32_t a0 = (int16_t)(a & 0xffffu), a1 = (int16_t)(a >> 16);
     int32_t b0 = (int16_t)(b & 0xffffu), b1 = (int16_t)(b >> 16);
     return a0 * b0 + a1 * b1;
+#endif
+}
+
+static inline int32_t s2_smusd(uint32_t a, uint32_t b)
+{
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+    int32_t r;
+    __asm__("smusd %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+#else
+    return (int32_t)((uint32_t)((int32_t)(int16_t)(a & 0xffffu) * (int16_t)(b & 0xffffu)) -
+                     (uint32_t)((int32_t)(int16_t)(a >> 16) * (int16_t)(b >> 16)));
+#endif
+}
+
+static inline int32_t s2_smuadx(uint32_t a, uint32_t b)
+{
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+    int32_t r;
+    __asm__("smuadx %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+#else
+    return (int32_t)((uint32_t)((int32_t)(int16_t)(a & 0xffffu) * (int16_t)(b >> 16)) +
+                     (uint32_t)((int32_t)(int16_t)(a >> 16) * (int16_t)(b & 0xffffu)));
 #endif
 }
 
@@ -1408,6 +1591,46 @@ static inline void s2_ofdm_demod_predict_gather(const struct s2_ofdm_demod *d, u
     *out_ph       = (uint8_t)(((best_off - (int)(s & 3u)) + 4) & 3);
 }
 
+/* S2_DEMOD_SLIP: exact pilot derotation recurrence (eliminates coarse-sine 8% slope bias & window creep,
+ * and uses only 2 sincos calls instead of 24!). */
+static S2_DEMOD_NOINLINE void s2_ofdm_pil_derot_exact(const float *ur, const float *ui, float g0_s,
+                                                      float *vr, float *vi,
+                                                      float *sre, float *sim, float *sum_p2)
+{
+    static const uint8_t k_step[23] = { 3, 2, 4, 1, 2, 0, 6, 1, 1, 2, 2, 7, 4, 6, 1, 6, 1, 4, 0, 1, 5, 2, 2 };
+    float u4c, u4s, rc[8], rs[8];
+    s2_sincosf_fast(4.0f * g0_s, &u4s, &u4c);
+    const float u8c = u4c * u4c - u4s * u4s, u8s = 2.0f * u4c * u4s;
+    rc[0] = u8c * u8c - u8s * u8s;  rs[0] = 2.0f * u8c * u8s;                            /* 16 */
+    rc[1] = rc[0] * rc[0] - rs[0] * rs[0];  rs[1] = 2.0f * rc[0] * rs[0];                /* 32 */
+    rc[2] = rc[1] * u8c - rs[1] * u8s;  rs[2] = rc[1] * u8s + rs[1] * u8c;              /* 40 */
+    rc[3] = rc[2] * u4c - rs[2] * u4s;  rs[3] = rc[2] * u4s + rs[2] * u4c;              /* 44 */
+    rc[4] = rc[1] * rc[0] - rs[1] * rs[0];  rs[4] = rc[1] * rs[0] + rs[1] * rc[0];      /* 48 */
+    rc[5] = rc[4] * u4c - rs[4] * u4s;  rs[5] = rc[4] * u4s + rs[4] * u4c;              /* 52 */
+    rc[6] = rc[0] * u8c - rs[0] * u8s;  rs[6] = rc[0] * u8s + rs[0] * u8c;              /* 24 */
+    const float c64 = rc[1] * rc[1] - rs[1] * rs[1], s64 = 2.0f * rc[1] * rs[1];
+    rc[7] = c64 * rc[4] - s64 * rs[4];  rs[7] = c64 * rs[4] + s64 * rc[4];              /* 112 */
+    float cs, sn, a = 0.0f, b = 0.0f, p = 0.0f;
+    s2_sincosf_fast(g0_s * (float)k_s2_ofdm_pilots[0], &sn, &cs);
+    for (int i = 0; i < 24; i++) {
+        const float r = ur[i] * cs + ui[i] * sn, im = ui[i] * cs - ur[i] * sn;
+        vr[i] = r;
+        vi[i] = im;
+        a += r;
+        b += im;
+        p += r * r + im * im;
+        if (i < 23) {
+            const int t = k_step[i];
+            const float nc = cs * rc[t] - sn * rs[t];
+            sn = cs * rs[t] + sn * rc[t];
+            cs = nc;
+        }
+    }
+    *sre = a;
+    *sim = b;
+    *sum_p2 = p;
+}
+
 /*
  * Fast Step 1 (per symbol, BEFORE CEVA-XC MRC): identical math to `s2_ofdm_demod_pre_mrc`,
  * reading ONLY contiguous CEVA-XC gathered buffers `g0` (64 or 148 bins) and `g1`.
@@ -1480,18 +1703,22 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
     float vr[24], vi[24];
     float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
     int need_wrap = (s2_fabsf(g0_s) > 0.0065f) ? 1 : 0;
-    for (int i = 0; i < 24; i++) {
-        float ang = g0_s * (float)k_s2_ofdm_pilots[i];
-        if (need_wrap) ang = s2_wrapf(ang);
-        float sn, cs;
-        s2_sincosf_coarse(ang, &sn, &cs);
-        float r = ur[i] * cs + ui[i] * sn;
-        float im = ui[i] * cs - ur[i] * sn;
-        vr[i] = r;
-        vi[i] = im;
-        sre += r;
-        sim += im;
-        sum_p2 += r * r + im * im;
+    if (d->slip) {
+        s2_ofdm_pil_derot_exact(ur, ui, g0_s, vr, vi, &sre, &sim, &sum_p2);
+    } else {
+        for (int i = 0; i < 24; i++) {
+            float ang = g0_s * (float)k_s2_ofdm_pilots[i];
+            if (need_wrap) ang = s2_wrapf(ang);
+            float sn, cs;
+            s2_sincosf_coarse(ang, &sn, &cs);
+            float r = ur[i] * cs + ui[i] * sn;
+            float im = ui[i] * cs - ur[i] * sn;
+            vr[i] = r;
+            vi[i] = im;
+            sre += r;
+            sim += im;
+            sum_p2 += r * r + im * im;
+        }
     }
     float s2   = sre * sre + sim * sim;
     float c0   = s2_atan2f(sim, sre);
@@ -1518,7 +1745,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
 
     int was_good = (d->bad_streak == 0u) ? 1 : 0;
     d->bad_streak = good ? 0u : (d->bad_streak + 1u);
-    if (d->bad_streak == 24u) d->have_ref = 0;
+    if (d->bad_streak == 24u) { d->have_ref = 0; d->lost_ref = 1u; }
     if (good) {
         float delta = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
@@ -1582,12 +1809,16 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
     /* 2. DC-hole noise variance across contiguous g[24..34] (once per 4-sym bank, same 64-sym tau!) */
     if ((d->sym_in & 3u) == 0u || d->noise[0] < 0.0f) {
         float pw0 = 0.0f, pw1 = 0.0f;
-        for (int i = 24; i < 35; i++) {
-            float r0 = (float)g0[2 * i] * kS, i0 = (float)g0[2 * i + 1] * kS;
-            pw0 += r0 * r0 + i0 * i0;
-            if (two) {
-                float r1 = (float)g1[2 * i] * kS, i1 = (float)g1[2 * i + 1] * kS;
-                pw1 += r1 * r1 + i1 * i1;
+        if (d->dc_skip) {
+            s2_demod_hole_noise_dc(d, g0, g1, two, 1, &pw0, &pw1);
+        } else {
+            for (int i = 24; i < 35; i++) {
+                float r0 = (float)g0[2 * i] * kS, i0 = (float)g0[2 * i + 1] * kS;
+                pw0 += r0 * r0 + i0 * i0;
+                if (two) {
+                    float r1 = (float)g1[2 * i] * kS, i1 = (float)g1[2 * i + 1] * kS;
+                    pw1 += r1 * r1 + i1 * i1;
+                }
             }
         }
         pw0 *= (1.0f / 11.0f);
@@ -1633,10 +1864,13 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
     }
     uint8_t ph = (uint8_t)(((best_off - (int)(d->sym_in & 3u)) + 4) & 3);
 
-    /* 4. Store active 28 scattered comb bins into 32-symbol ring ONLY during the active 32-sym
-     *    capture window before each S2_DEMOD_GAIN_EVERY refresh (bit-identical equalizer, skips 75% dead writes!) */
+    /* 4. Store active 28 scattered comb bins into 32-symbol ring ONLY during the active capture
+     *    window before each weight refresh */
+    const uint32_t every = s2_demod_refresh_every(d->track);
+    const uint32_t win   = (d->track & S2_DEMOD_TRACK_REFRESH) ? S2_DEMOD_FAST_AVG : S2_DEMOD_AVG;
+    const int      xs    = two && (d->track & S2_DEMOD_TRACK_XSIGN) != 0u;
     int need_comb_ring = (d->sym_in < S2_DEMOD_AVG ||
-                          (d->sym_in & (S2_DEMOD_GAIN_EVERY - 1u)) >= (S2_DEMOD_GAIN_EVERY - S2_DEMOD_AVG)) ? 1 : 0;
+                          (d->sym_in & (every - 1u)) >= (every - win)) ? 1 : 0;
     if (need_comb_ring && (gathered_full || ph == gathered_ph)) {
         uint32_t slot = d->sym_in & (S2_DEMOD_AVG - 1u);
         d->win_ph[slot] = ph;
@@ -1657,6 +1891,10 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
                 float e1r = r1 * cs - i1 * sn, e1i = r1 * sn + i1 * cs;
                 d->sq_re[1][slot][idx] = e1r * e1r - e1i * e1i;
                 d->sq_im[1][slot][idx] = 2.0f * e1r * e1i;
+                if (xs) {
+                    d->sx_re[slot][idx] = e0r * e1r + e0i * e1i;
+                    d->sx_im[slot][idx] = e0i * e1r - e0r * e1i;
+                }
                 if (!gathered_full) bp_acc += r1 * r1 + i1 * i1;
             }
             float ncs = cs * dcs - sn * dsn;
@@ -1678,8 +1916,8 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
         bpwr_est *= (889.0f / 7.0f);
     }
 
-    int g_moved  = (good && was_good && s2_fabsf(g - d->g_baked) > 0.0040f) ? 1 : 0;
-    int need_upd = (!d->weights_valid) || (d->sym_in == 4u) || ((d->sym_in & (S2_DEMOD_GAIN_EVERY - 1u)) == 0u) || g_moved;
+    int g_moved  = (good && was_good && s2_fabsf(g - (d->g_baked + d->g_frame)) > 0.0040f) ? 1 : 0;
+    int need_upd = (!d->weights_valid) || (d->sym_in == 4u) || ((d->sym_in & (every - 1u)) == 0u) || g_moved;
     uint32_t cur_idx = d->sym_in;
     d->sym_in = cur_idx + 1u;
 
@@ -1815,20 +2053,22 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         pkt->dl_iq[2 * i + 1] = s2_clamp_i16((int32_t)((float)im * dl_sc));
     }
 
-    /* 3. Compute power / inner-ring / EVM telemetry on the sampled data bins z_post[27..66] */
+    /* 3. Compute power / inner-ring / EVM telemetry on the sampled data bins z_post[27..66].
+     * Pack signed rotations as int16 pairs for Cortex-M7 dual multiplies (SMUSD, SMUADX): ~50 us/chunk saved! */
+    uint32_t rot_pk[32];
+    for (int p = 0; p < 15; p++) {
+        rot_pk[p]      = (uint32_t)(uint16_t)(rl_r[p] * sgn_h[0]) | ((uint32_t)(uint16_t)(rl_i[p] * sgn_h[0]) << 16);
+        rot_pk[16 + p] = (uint32_t)(uint16_t)(rh_r[p] * sgn_h[1]) | ((uint32_t)(uint16_t)(rh_i[p] * sgn_h[1]) << 16);
+    }
+    const uint32_t *z_pk = (const uint32_t *)(const void *)(z_post + 2 * 27);
     uint32_t pw_u32  = 0u;
     uint32_t err_u32 = 0u;
     uint32_t inner_cnt = 0u;
     for (int i = 0; i < (int)S2_OFDM_POST_DATA_N; i++) {
-        uint8_t tag = post_half[i];
-        int is_hi = (tag & 0x80u) ? 1 : 0;
-        uint32_t p = tag & 0x0fu;
-        int32_t cr = is_hi ? (rh_r[p] * sgn_h[1]) : (rl_r[p] * sgn_h[0]);
-        int32_t ci = is_hi ? (rh_i[p] * sgn_h[1]) : (rl_i[p] * sgn_h[0]);
-        int32_t zr = z_post[2 * (27 + i)];
-        int32_t zi = z_post[2 * (27 + i) + 1];
-        int32_t re = (zr * cr - zi * ci) >> 15;
-        int32_t im = (zr * ci + zi * cr) >> 15;
+        const uint32_t tag = post_half[i];
+        const uint32_t c   = rot_pk[(tag & 0x0fu) | ((tag >> 3) & 0x10u)];
+        int32_t re = s2_smusd(z_pk[i], c) >> 15;
+        int32_t im = s2_smuadx(z_pk[i], c) >> 15;
         int32_t ar = (re < 0) ? -re : re;
         int32_t ai = (im < 0) ? -im : im;
         uint8_t or0 = (ar > thr_q0) ? 1u : 0u;
@@ -1842,7 +2082,16 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
 
     /* Convert Q0 power to Q8^2 units (x 65536) to stay unit-identical with d->pow_avg */
     float pw_q8 = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
-    d->pow_avg += (pw_q8 - d->pow_avg) * (1.0f / 64.0f);
+    /* S2_DEMOD_LEVEL: two consecutive good symbols > 3 dB off pow_avg snap immediately */
+    const int step = d->level && good && d->pow_avg > 1.0f &&
+                     (pw_q8 > 2.0f * d->pow_avg || 2.0f * pw_q8 < d->pow_avg);
+    d->level_n = step ? (d->level_n + 1u) : 0u;
+    if (d->level_n >= 2u) {
+        d->pow_avg = pw_q8;
+        d->level_n = 0u;
+    } else {
+        d->pow_avg += (pw_q8 - d->pow_avg) * (1.0f / 64.0f);
+    }
 
     float mean_err = ((float)err_u32 * 65536.0f) / ((float)S2_OFDM_POST_DATA_N * d->pow_avg);
     if (d->evm_avg < 0.0f) d->evm_avg = mean_err;

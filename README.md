@@ -130,7 +130,7 @@ open_ofdm_view scan --gain 12
 open_ofdm_view stock
 ```
 
-### Clean-Room DSP Verification
+### Clean-Room DSP & Hard-Float AP Verification
 
 ```sh
 # Rebuild & verify all 25 DSP kernels in CevaSim (strict-timing) and confirm reproducible assets
@@ -138,6 +138,10 @@ python3 dsp/ceva_asm.py selftest
 python3 dsp/ceva_sim.py selftest
 python3 dsp/dsp_ofdm_kernels.py
 python3 dsp/build_dsp.py --check
+
+# Rebuild/verify hard-float FPv5-SP assets/ap_ofdm.bin (temporary bridge while tinkerglass
+# build.images hardcodes -mfloat-abi=soft; re-run whenever hook/ap_ofdm.c changes)
+python3 hook/build_ap_ofdm.py --check
 
 # Live Goggles 3 silicon check (stages assets/dsp_boot.bin + dsp_rpc.bin, runs OP_NOOP + OP_FFT1024)
 open_ofdm_view dsp-test

@@ -987,6 +987,10 @@ struct ofdm_frontend {
     void                 *on_ctx;
     ofdm_row_cb_t          on_row;
     void                 *row_ctx;
+    uint32_t              s2_idx;
+    int                   s2_have_idx;
+    uint8_t               s2_good[256];
+    unsigned              s2_good_at, s2_good_n;
 };
 
 static inline uint64_t fe_mono_us(void) {
@@ -2699,11 +2703,13 @@ static float s2_own_const(const void *arg) {
     return *(const float *)arg;
 }
 
+#define S2_GAP_MOST    4096u
+#define S2_LOCK_WINDOW 256u
+
 void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
                               uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
                               const int16_t dl_iq[6], const uint8_t nib[448],
                               ofdm_frame_cb_t on_frame, void *ctx) {
-    (void)sym_idx;
     if (!fe || !nib) return;
 
     if (flags & 4u) { /* S2_OFDM_SYM_FLAG_LOCK_RESET */
@@ -2719,19 +2725,25 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
         fe->frame_syms  = fe->frame_bad = fe->frame_noise = 0;
         sk_reset(&fe->kinds);
         ofdm_datalink_reset(&fe->dl);
+    } else if (fe->s2_have_idx && (sym_idx - fe->s2_idx - 1u) < S2_GAP_MOST) {
+        /* Advance symbol counter across dropped USB chunks or catch-up/skip-ahead jumps */
+        fe->eq_sym_in += (uint64_t)(sym_idx - fe->s2_idx - 1u);
     }
+    fe->s2_idx      = sym_idx;
+    fe->s2_have_idx = 1;
 
     const uint64_t s = fe->eq_sym_in++;
     const int good = (flags & 1u) != 0u; /* S2_OFDM_SYM_FLAG_GOOD */
     fe->bad = good ? 0 : (fe->bad + 1);
-    if (good) {
-        fe->locked = 1;
-        fe->acq_cp = 0.95f;
-        fe->acq_pil = 0.95f;
-        fe->acq_hole = 0.02f;
-    } else if (fe->bad >= HOLD_SYMS) {
-        fe->locked = 0;
-    }
+    /* Lock hysteresis over last 256 packets: lock >= 50%, unlock < 25% (rejects ~4% noise GOOD spikes) */
+    const unsigned at = fe->s2_good_at++ % S2_LOCK_WINDOW;
+    fe->s2_good_n += (unsigned)good - fe->s2_good[at];
+    fe->s2_good[at] = (uint8_t)good;
+    if (!fe->locked && fe->s2_good_n >= S2_LOCK_WINDOW / 2u) fe->locked = 1;
+    else if (fe->locked && fe->s2_good_n < S2_LOCK_WINDOW / 4u) fe->locked = 0;
+    fe->acq_cp   = fe->locked ? 0.95f : 0.0f;
+    fe->acq_pil  = fe->locked ? 0.95f : 0.0f;
+    fe->acq_hole = fe->locked ? 0.02f : 0.0f;
 
     /* Unpack 889 4-bit 16-QAM nibbles into fe->eq_qcode[B0..END_BIN-1] and compute exact
      * full-carrier inner-ring share over all ~744 data carriers (eliminating 40-bin jitter). */

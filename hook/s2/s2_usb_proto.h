@@ -47,6 +47,31 @@
 #define S2_FFT_FLAG_SHL3             (1u << 9)  /* run 16-bit SIMD <<3 (OP_VSHL3_16) before FFT (+18 dB SQNR) */
 #define S2_FFT_FLAG_AUTO_FE          (1u << 10) /* Phase B autonomous Sparrow2 AP front-end (AGC/CP/slip/NCO) */
 
+/* S2_USB_OP_DEMOD_STREAM a0 feature flags (compatible with lukdmine/tinkerglass-hdzero) */
+#define S2_DEMOD_TRACK_SHIFT         16u
+#define S2_DEMOD_TRACK_MASK          0x0fu      /* bits 16..19: REFRESH(0..3) | XSIGN | RECOVER */
+#define S2_DEMOD_TRACK_REFRESH       3u         /* level 1..3: weights every 64, 32, 16 symbols from 8-sym window */
+#define S2_DEMOD_TRACK_XSIGN         (1u << 2)  /* 2-ant: align ANT3 sign per comb pilot from conj(P0)*P1 */
+#define S2_DEMOD_TRACK_RECOVER       (1u << 3)  /* fast demod restart when pilots return after fade/loss */
+#define S2_DEMOD_CATCHUP             (1u << 21) /* skip whole banks to 2 banks behind writer after start/restart */
+#define S2_DEMOD_RSP_CATCHUP         (1u << 13)
+#define S2_DEMOD_KEEP_SHIFT          (1u << 22) /* keep carrier shift + gather tables across restarts if NCO steady */
+#define S2_DEMOD_RSP_KEEP_SHIFT      (1u << 14)
+#define S2_DEMOD_SLIP                (1u << 25) /* exact pilot turns, 4/3 CP amp fix, instant DSP weight rotation */
+#define S2_DEMOD_RSP_SLIP            (1u << 15)
+#define S2_DEMOD_LEVEL               (1u << 26) /* instant pow_avg step recovery + mean-weight rescale */
+#define S2_DEMOD_RSP_LEVEL           (1u << 9)
+#define S2_DEMOD_GAIN_HOLD           (1u << 28) /* hold RX gain at a3 bits 24..31 (int8 dB), disable AGC */
+#define S2_DEMOD_HOLD_SHIFT          24u
+#define S2_DEMOD_HOLD_MIN            (-15)
+#define S2_DEMOD_HOLD_MAX            45
+#define S2_DEMOD_RSP_GAIN_HOLD       (1u << 11)
+#define S2_DEMOD_AGC_PEAKS           (1u << 29) /* AGC panic requires >=3/256 samples & >=2 ticks post-change */
+#define S2_DEMOD_DC_HOLE             (1u << 30) /* exclude receiver DC bin (+-1.5 bins) from shift search & noise */
+#define S2_DEMOD_RSP2_DC_HOLE        (1u << 0)
+#define S2_DEMOD_SKIP_AHEAD          (1u << 31) /* skip 2 banks before ring overrun mark instead of lapping */
+#define S2_DEMOD_RSP2_SKIP_AHEAD     (1u << 1)
+
 #define S2_OFDM_TELEM_ADDR            0x733f0100u
 #define S2_OFDM_TELEM_MAGIC           0x5332544du /* "S2TM" */
 
@@ -81,6 +106,7 @@ _Static_assert(sizeof(struct s2_ofdm_telem) == 80u, "s2_ofdm_telem size");
 #define S2_OFDM_SYM_FLAG_GOOD         (1u << 0)
 #define S2_OFDM_SYM_FLAG_2ANT_MRC     (1u << 1)
 #define S2_OFDM_SYM_FLAG_LOCK_RESET   (1u << 2)
+#define S2_OFDM_SYM_FLAG_SKIP         (1u << 3) /* first packet after a catch-up or skip-ahead bank jump */
 
 struct s2_ofdm_sym_pkt {
     uint16_t magic;       /* +0x00: S2_OFDM_SYM_PKT_MAGIC (0x5348) */

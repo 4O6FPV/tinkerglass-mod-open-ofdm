@@ -78,11 +78,15 @@ static inline int32_t dec_val(int neg, int32_t mag, int32_t step, zero_t z) {
     return neg ? -v : v;
 }
 
+static inline int win_at(uint64_t g, int o) { return (int)((g << o) >> 63); }
+static inline int win_num(uint64_t g, int o, int w) { return w <= 0 ? 0 : (int)(((g << o) >> 1) >> (63 - w)); }
+
 static inline int dec_head(bits128_t x, int s, ofdm_lw_t lw, int32_t mean_step, int32_t step, zero_t z, int32_t *out) {
     zero_t znone = { 0, 0 };
-    out[0] = dec_val(bits_at(x, s), bits_num(x, s + 4, lw.L), mean_step, znone);
+    const uint64_t g = bits_from(x, s);
+    out[0] = dec_val(win_at(g, 0), win_num(g, 4, lw.L), mean_step, znone);
     for (int k = 0; k < 3; k++) {
-        out[1 + k] = dec_val(bits_at(x, s + 1 + k), bits_num(x, s + 4 + lw.L + k * lw.w, lw.w), step, z);
+        out[1 + k] = dec_val(win_at(g, 1 + k), win_num(g, 4 + lw.L + k * lw.w, lw.w), step, z);
     }
     return s + 4 + lw.L + 3 * lw.w;
 }
@@ -93,13 +97,19 @@ static inline int dec_group(bits128_t x, int p, int32_t *out, int cnt, int a, in
         return p;
     }
     uint64_t g = bits_from(x, p);
-    for (int k = 0, at = cnt; k < cnt; k++) {
-        int w = (k < cnt / 2) ? a : b;
-        int32_t mag = (w > 0) ? (int32_t)(((g << at) >> 1) >> (63 - w)) : 0;
+    const int h = cnt / 2;
+    uint64_t m = g << cnt;
+    for (int k = 0; k < h; k++) {
+        const int32_t mag = a > 0 ? (int32_t)((m >> 1) >> (63 - a)) : 0;
         out[k] = dec_val((int)((g >> (63 - k)) & 1ULL), mag, step, z);
-        at += w;
+        m <<= a;
     }
-    return p + cnt + (cnt / 2) * (a + b);
+    for (int k = h; k < cnt; k++) {
+        const int32_t mag = b > 0 ? (int32_t)((m >> 1) >> (63 - b)) : 0;
+        out[k] = dec_val((int)((g >> (63 - k)) & 1ULL), mag, step, z);
+        m <<= b;
+    }
+    return p + cnt + h * (a + b);
 }
 
 #define LOW_1    256
@@ -114,10 +124,11 @@ static int dec_luma(bits128_t x, int32_t out[32]) {
     zero_t z1 = { LOW_1 * 3 / 2, LOW_1 * 2 };
     zero_t z  = { LOW * 3 / 2, LOW * 2 };
     zero_t z0 = { 0, 0 };
-    int w4 = bits_num(x, 6, 3), w12 = bits_num(x, 13, 3), w16 = bits_num(x, 16, 3), w24 = bits_num(x, 19, 2);
-    ofdm_ab_t w8 = OFDM_CFIELD[bits_num(x, 9, 4)];
+    const uint64_t g = bits_from(x, 0);
+    int w4 = win_num(g, 6, 3), w12 = win_num(g, 13, 3), w16 = win_num(g, 16, 3), w24 = win_num(g, 19, 2);
+    ofdm_ab_t w8 = OFDM_CFIELD[win_num(g, 9, 4)];
     const int max_k = w24 ? 32 : w16 ? 24 : w12 ? 16 : (w8.a + w8.b) ? 12 : w4 ? 8 : 4;
-    int p = dec_head(x, 21, OFDM_LUMA_TAB[bits_num(x, 0, 6)], OFDM_DC_STEP * 8, LOW_1 << 2, z1, out);
+    int p = dec_head(x, 21, OFDM_LUMA_TAB[win_num(g, 0, 6)], OFDM_DC_STEP * 8, LOW_1 << 2, z1, out);
     if (max_k > 4)  p = dec_group(x, p, out + 4,  4, w4, w4,   LOW << 2,  z);
     if (max_k > 8)  p = dec_group(x, p, out + 8,  4, w8.a, w8.b, step_8(p), z);
     if (max_k > 12) p = dec_group(x, p, out + 12, 4, w12, w12, step_8(p), z);
@@ -130,7 +141,8 @@ static int dec_chroma(bits128_t x, int32_t out[16]) {
     zero_t cz1 = { CLOW * 3 / 2, CLOW * 2 };
     zero_t cz4 = { CLOW / 2, CLOW };
     zero_t z0  = { 0, 0 };
-    int code = bits_num(x, 0, 5), w4 = bits_num(x, 5, 3), w8 = bits_num(x, 8, 2);
+    const uint64_t g = bits_from(x, 0);
+    int code = win_num(g, 0, 5), w4 = win_num(g, 5, 3), w8 = win_num(g, 8, 2);
     int colour = (code != 0);
     const int max_k = w8 ? 16 : (w4 ? 8 : 4);
     ofdm_lw_t lw_zero = { 0, 0 };

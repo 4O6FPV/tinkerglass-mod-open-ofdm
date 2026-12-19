@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+build_ap_ofdm.py — Reproducible hard-float (FPv5-SP) builder for assets/ap_ofdm.bin.
+
+Temporary bridge while tinkerglass's `build.images` compiles Cortex-M7 images with
+`-mfloat-abi=soft` hardcoded. Under soft-float ABI, every single-precision float op
+in `hook/s2/s2_ofdm_demod.h` becomes a branch into `s2_vfp_aeabi.h` (~3.7x slower than
+the 1,251.6 us live 27 MS/s real-time budget). Compiling `hook/ap_ofdm.c` with
+hardware FPv5-SP (`-mfloat-abi=hard -mfpu=fpv5-sp-d16`) emits inline 1-cycle FPU
+instructions (FPU is enabled in `hook/s2/s2_crt0.h` via `SCB->CPACR |= 0x00f00000`).
+
+Once tinkerglass supports hard-float flags on `build.images`, delete `assets/ap_ofdm.bin`
+and move `ap_ofdm.bin` back into `mod.json`'s `build.images`.
+
+Usage:
+  python3 hook/build_ap_ofdm.py             # build assets/ap_ofdm.bin
+  python3 hook/build_ap_ofdm.py --check     # rebuild and verify byte-exact match
+  python3 hook/build_ap_ofdm.py --verify    # inspect committed assets/ap_ofdm.bin only
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parent.parent
+SRC = REPO / "hook" / "ap_ofdm.c"
+LD = REPO / "hook" / "ap_ofdm.ld"
+OUT = REPO / "assets" / "ap_ofdm.bin"
+
+MAX_BYTES = 163840
+EXPECT_SP = 0x2006E500
+VTOR_BASE = 0x00000400
+
+
+def find_ndk() -> Path | None:
+    for env_key in ("ANDROID_NDK_HOME", "ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_ROOT"):
+        val = os.environ.get(env_key)
+        if val and Path(val).is_dir():
+            return Path(val)
+    home = Path.home()
+    bases = [home / "Android" / "Sdk" / "ndk", home / "Library" / "Android" / "sdk" / "ndk"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        bases.append(Path(local_app) / "Android" / "Sdk" / "ndk")
+    for base in bases:
+        if not base.is_dir():
+            continue
+        versions = sorted(
+            [p for p in base.iterdir() if p.is_dir() and p.name[0].isdigit()],
+            key=lambda p: [int(x) if x.isdigit() else x for x in p.name.split(".")],
+        )
+        for v in reversed(versions):
+            try:
+                if int(v.name.split(".", 1)[0]) >= 25:
+                    return v
+            except ValueError:
+                continue
+    return None
+
+
+def ndk_toolchain(ndk: Path) -> tuple[Path, Path, Path] | None:
+    sys_name = platform.system().lower()
+    host = {"darwin": "darwin-x86_64", "windows": "windows-x86_64"}.get(sys_name, "linux-x86_64")
+    exe = ".exe" if sys_name == "windows" else ""
+    bin_dir = ndk / "toolchains" / "llvm" / "prebuilt" / host / "bin"
+    cc = bin_dir / f"clang{exe}"
+    lld = bin_dir / f"ld.lld{exe}"
+    objcopy = bin_dir / f"llvm-objcopy{exe}"
+    if cc.is_file() and lld.is_file() and objcopy.is_file():
+        return cc, lld, objcopy
+    return None
+
+
+def detect_toolchain(choice: str, zig_path: str | None) -> tuple[str, object]:
+    if choice in ("auto", "zig"):
+        cand = zig_path or os.environ.get("ZIG") or shutil.which("zig")
+        if cand and Path(cand).is_file():
+            return "zig", Path(cand)
+        if choice == "zig":
+            raise SystemExit("ERROR: zig not found (pass --zig or set ZIG)")
+
+    if choice in ("auto", "ndk"):
+        ndk = find_ndk()
+        if ndk is not None:
+            tc = ndk_toolchain(ndk)
+            if tc is not None:
+                return "ndk", tc
+        if choice == "ndk":
+            raise SystemExit("ERROR: Android NDK (r25+) not found (set ANDROID_NDK_HOME)")
+
+    if choice in ("auto", "gcc"):
+        gcc = shutil.which("arm-none-eabi-gcc")
+        objcopy = shutil.which("arm-none-eabi-objcopy")
+        if gcc and objcopy:
+            return "gcc", (Path(gcc), Path(objcopy))
+        if choice == "gcc":
+            raise SystemExit("ERROR: arm-none-eabi-gcc / arm-none-eabi-objcopy not found in PATH")
+
+    raise SystemExit(
+        "ERROR: no Cortex-M7 hard-float compiler found. Install zig, Android NDK (r25+), "
+        "or arm-none-eabi-gcc (or pass --zig / set ANDROID_NDK_HOME)."
+    )
+
+
+def elf32_symbols(elf_bytes: bytes) -> list[str]:
+    """Read ELF32 SHT_SYMTAB symbol names using stdlib struct only."""
+    if len(elf_bytes) < 52 or elf_bytes[:4] != b"\x7fELF" or elf_bytes[4] != 1:
+        return []
+    e_shoff, = struct.unpack_from("<I", elf_bytes, 32)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", elf_bytes, 46)
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sections.append(struct.unpack_from("<IIIIIIIIII", elf_bytes, off))
+    names: list[str] = []
+    for sh in sections:
+        sh_type, sh_offset, sh_size, sh_link, sh_entsize = sh[1], sh[4], sh[5], sh[6], sh[9]
+        if sh_type != 2 or sh_entsize < 16 or sh_link >= len(sections):
+            continue
+        str_sh = sections[sh_link]
+        strtab = elf_bytes[str_sh[4]:str_sh[4] + str_sh[5]]
+        for off in range(sh_offset, sh_offset + sh_size, sh_entsize):
+            st_name, = struct.unpack_from("<I", elf_bytes, off)
+            if st_name < len(strtab):
+                end = strtab.find(b"\x00", st_name)
+                if end > st_name:
+                    names.append(strtab[st_name:end].decode("ascii", errors="ignore"))
+    return names
+
+
+def verify_binary(raw: bytes, elf_bytes: bytes | None = None) -> None:
+    size = len(raw)
+    if not (64 <= size <= MAX_BYTES):
+        raise SystemExit(f"ERROR: ap_ofdm.bin size out of range: {size} B (max {MAX_BYTES} B)")
+    sp, pc = struct.unpack_from("<II", raw, 0)
+    if sp != EXPECT_SP:
+        raise SystemExit(f"ERROR: unexpected initial SP 0x{sp:08x} (expected 0x{EXPECT_SP:08x})")
+    if (pc & 1) != 1 or not (VTOR_BASE <= (pc & ~1) < VTOR_BASE + size):
+        raise SystemExit(f"ERROR: unexpected Reset_Handler 0x{pc:08x}")
+    if elf_bytes is not None:
+        syms = elf32_symbols(elf_bytes)
+        soft_fp = sorted(s for s in syms if s.startswith("__aeabi_f") or s.startswith("__aeabi_cf"))
+        if soft_fp:
+            raise SystemExit(f"ERROR: software-float helper symbols present in ELF: {soft_fp}")
+    sha = hashlib.sha256(raw).hexdigest()[:16]
+    print(f"[ok] ap_ofdm.bin = {size} / {MAX_BYTES} B ({100.0 * size / MAX_BYTES:.1f}%) "
+          f"sp=0x{sp:08x} pc=0x{pc:08x} sha256={sha}...")
+
+
+def compile_ap_ofdm(kind: str, tool: object) -> tuple[bytes, bytes]:
+    with tempfile.TemporaryDirectory(prefix="ap_ofdm_build_") as tmp:
+        td = Path(tmp)
+        obj = td / "ap_ofdm.o"
+        elf = td / "ap_ofdm.elf"
+        bin_path = td / "ap_ofdm.bin"
+
+        if kind == "zig":
+            zig = tool
+            assert isinstance(zig, Path)
+            env = os.environ.copy()
+            env.setdefault("ZIG_GLOBAL_CACHE_DIR", str(td / "zig_global"))
+            env.setdefault("ZIG_LOCAL_CACHE_DIR", str(td / "zig_local"))
+            subprocess.run([
+                str(zig), "cc",
+                "-target", "thumb-freestanding-eabihf",
+                "-mcpu=cortex_m7+fp_armv8d16sp", "-mthumb",
+                "-O3", "-fomit-frame-pointer", "-ffp-contract=off",
+                "-ffreestanding", "-fno-builtin", "-std=gnu11",
+                "-Wall", "-Wextra", "-Werror",
+                "-c", str(SRC), "-o", str(obj),
+            ], check=True, env=env)
+            subprocess.run([str(zig), "ld.lld", "-T", str(LD), "-o", str(elf), str(obj)], check=True, env=env)
+            subprocess.run([str(zig), "objcopy", "-O", "binary", str(elf), str(bin_path)], check=True, env=env)
+        elif kind == "ndk":
+            cc, lld, objcopy = tool  # type: ignore[misc]
+            subprocess.run([
+                str(cc),
+                "--target=armv7em-none-eabihf",
+                "-mcpu=cortex-m7", "-mthumb",
+                "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
+                "-O3", "-fomit-frame-pointer", "-ffp-contract=off",
+                "-ffreestanding", "-fno-builtin", "-std=gnu11",
+                "-Wall", "-Wextra", "-Werror",
+                "-c", str(SRC), "-o", str(obj),
+            ], check=True)
+            subprocess.run([str(lld), "-T", str(LD), "-o", str(elf), str(obj)], check=True)
+            subprocess.run([str(objcopy), "-O", "binary", str(elf), str(bin_path)], check=True)
+        elif kind == "gcc":
+            gcc, objcopy = tool  # type: ignore[misc]
+            subprocess.run([
+                str(gcc),
+                "-mcpu=cortex-m7", "-mthumb",
+                "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard",
+                "-O3", "-fomit-frame-pointer", "-ffp-contract=off",
+                "-ffreestanding", "-fno-builtin", "-nostdlib", "-std=gnu11",
+                "-Wall", "-Wextra", "-Werror",
+                "-T", str(LD), str(SRC), "-o", str(elf),
+            ], check=True)
+            subprocess.run([str(objcopy), "-O", "binary", str(elf), str(bin_path)], check=True)
+        else:
+            raise AssertionError(kind)
+
+        return bin_path.read_bytes(), elf.read_bytes()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build or verify hard-float assets/ap_ofdm.bin")
+    ap.add_argument("--toolchain", choices=("auto", "zig", "ndk", "gcc"), default="auto")
+    ap.add_argument("--zig", default=None, help="Path to zig executable")
+    ap.add_argument("--check", action="store_true",
+                    help="Rebuild and verify byte-exact match against committed assets/ap_ofdm.bin")
+    ap.add_argument("--verify", action="store_true",
+                    help="Inspect committed assets/ap_ofdm.bin header/size without compiling")
+    args = ap.parse_args()
+
+    if args.verify:
+        if not OUT.is_file():
+            raise SystemExit(f"ERROR: {OUT} not found")
+        verify_binary(OUT.read_bytes())
+        return 0
+
+    kind, tool = detect_toolchain(args.toolchain, args.zig)
+    print(f"[build] toolchain={kind} src={SRC.relative_to(REPO)}")
+    raw, elf = compile_ap_ofdm(kind, tool)
+    verify_binary(raw, elf)
+
+    if args.check:
+        if not OUT.is_file():
+            raise SystemExit(f"ERROR: {OUT} missing (run without --check to generate)")
+        existing = OUT.read_bytes()
+        if existing != raw:
+            raise SystemExit(
+                f"ERROR: {OUT.relative_to(REPO)} differs from rebuilt output "
+                f"(committed {len(existing)} B vs rebuilt {len(raw)} B). "
+                "Re-run build_ap_ofdm.py with the pinned toolchain if hook/ap_ofdm.c changed."
+            )
+        print(f"[check] {OUT.relative_to(REPO)} matches byte-for-byte ({len(raw)} B)")
+        return 0
+
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_bytes(raw)
+    print(f"[write] {OUT.relative_to(REPO)} ({len(raw)} B)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

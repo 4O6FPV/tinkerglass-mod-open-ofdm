@@ -28,6 +28,24 @@ typedef struct {
     int      failed;
 } s2_radio_stats_t;
 
+#define S2_GAIN_HOLD_OFF (-128)
+
+typedef struct {
+    int track;         /* -1 = Auto (12 for 2-ant, 10 for 1-ant), or 0..15 */
+    int slip;          /* S2_DEMOD_SLIP (default 1) */
+    int level;         /* S2_DEMOD_LEVEL (default 1) */
+    int catchup;       /* S2_DEMOD_CATCHUP (default 1) */
+    int keep_shift;    /* S2_DEMOD_KEEP_SHIFT (default 1) */
+    int skip_ahead;    /* S2_DEMOD_SKIP_AHEAD (default 1) */
+    int agc_peaks;     /* S2_DEMOD_AGC_PEAKS (default 1) */
+    int gain_hold_db;  /* S2_GAIN_HOLD_OFF or -15..45 */
+    int iqmc_mode;     /* 2 = neutral/valid=0 (default), 1 = AUTO_IQMC, 0 = leave L1C untouched */
+} s2_stream_opts_t;
+
+/* Configure standalone Phase C demod/tune feature switches (defaults applied if never called). */
+void s2_radio_get_opts(s2_stream_opts_t *out);
+void s2_radio_set_opts(const s2_stream_opts_t *opts);
+
 /* Non-intrusive sysfs probe: returns 1 if standalone ap_ofdm (1209:5332) is currently enumerated. */
 int s2_radio_present(void);
 

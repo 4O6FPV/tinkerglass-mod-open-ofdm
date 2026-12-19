@@ -83,16 +83,24 @@ static int bulk(int ep, void *data, unsigned len, unsigned ms) {
     return ioctl(R.fd, USBDEVFS_BULK, &b);
 }
 
+static int bulk_in(void *data, unsigned len, unsigned ms) {
+    for (int empty = 0; empty < 8; empty++) {
+        const int n = bulk(R.ep_in, data, len, ms);
+        if (n != 0) return n;
+    }
+    return 0;
+}
+
 static int command(uint32_t cmd, uint32_t a0, uint32_t *status) {
     req_t q = { MAGIC, cmd, { a0, 0, 0, 0 } };
     rsp_t r;
     uint8_t body[1024];
     if (bulk(R.ep_out, &q, sizeof q, R.hasty ? 150 : 1000) != (int)sizeof q) return -1;
-    if (bulk(R.ep_in, body, sizeof body, R.hasty ? 150 : 3000) != (int)sizeof r) return -1;
+    if (bulk_in(body, sizeof body, R.hasty ? 150 : 3000) != (int)sizeof r) return -1;
     memcpy(&r, body, sizeof r);
     if (r.magic != MAGIC || r.cmd != cmd || r.len > sizeof body) return -1;
     for (uint32_t got = 0; got < r.len;) {
-        int n = bulk(R.ep_in, body, sizeof body, 3000);
+        int n = bulk_in(body, sizeof body, 3000);
         if (n <= 0) return -1;
         got += (uint32_t)n;
     }
@@ -104,8 +112,8 @@ static int read_word(uint32_t addr, uint32_t *v) {
     const req_t q = { MAGIC, CMD_READ, { addr, 4, 0, 0 } };
     uint8_t b[1024];
     if (bulk(R.ep_out, (void *)&q, sizeof q, 1000) != (int)sizeof q) return -1;
-    if (bulk(R.ep_in, b, sizeof b, 3000) != (int)sizeof(rsp_t)) return -1;
-    if (bulk(R.ep_in, b, sizeof b, 3000) != 4) return -1;
+    if (bulk_in(b, sizeof b, 3000) != (int)sizeof(rsp_t)) return -1;
+    if (bulk_in(b, sizeof b, 3000) != 4) return -1;
     memcpy(v, b, 4);
     return 0;
 }
@@ -181,7 +189,7 @@ int radio_park(int wait_ms, const volatile int *stop) {
         uint32_t v;
         while (!there && !(stop && *stop) && now_us() < end && read_word(SCAN_CH, &v) == 0) {
             rsp_t r;
-            if (v == SCAN_STOCK && (bulk(R.ep_out, (void *)&m, sizeof m, 1000) != (int)sizeof m || bulk(R.ep_in, &r, sizeof r, 3000) != (int)sizeof r)) break;
+            if (v == SCAN_STOCK && (bulk(R.ep_out, (void *)&m, sizeof m, 1000) != (int)sizeof m || bulk_in(&r, sizeof r, 3000) != (int)sizeof r)) break;
             if (v == m.w[0][1] && read_word(TUNED, &v) == 0) there = (v & 0xffffu) == PARK;
             usleep(200);
         }
@@ -429,7 +437,7 @@ static int gain_set_idle(int db) {
     gain_msg_t m;
     rsp_t r;
     gain_msg(&m, db);
-    if (bulk(R.ep_out, &m, sizeof m, 1000) != (int)sizeof m || bulk(R.ep_in, &r, sizeof r, 3000) != (int)sizeof r) return -1;
+    if (bulk(R.ep_out, &m, sizeof m, 1000) != (int)sizeof m || bulk_in(&r, sizeof r, 3000) != (int)sizeof r) return -1;
     return r.magic == MAGIC && r.cmd == CMD_WRITE && r.status == m.q.a[0] ? 0 : -1;
 }
 
@@ -598,11 +606,11 @@ static int dsp_stage_buf(uint32_t dst_addr, const uint8_t *src, uint32_t len) {
         memcpy(tx + sizeof q, src + off, chunk);
         if (bulk(R.ep_out, tx, (unsigned)(sizeof q + chunk), 2000) != (int)(sizeof q + chunk)) return -1;
         rsp_t r;
-        if (bulk(R.ep_in, rx, sizeof rx, 3000) != (int)sizeof r) return -1;
+        if (bulk_in(rx, sizeof rx, 3000) != (int)sizeof r) return -1;
         memcpy(&r, rx, sizeof r);
         if (r.magic != MAGIC || r.cmd != CMD_DSP_STAGE || r.status != 0u) return -1;
         if (r.len > 0u && r.len <= sizeof rx) {
-            if (bulk(R.ep_in, rx, sizeof rx, 3000) != (int)r.len) return -1;
+            if (bulk_in(rx, sizeof rx, 3000) != (int)r.len) return -1;
         }
         off += chunk;
     }
@@ -618,10 +626,10 @@ static int dsp_ctl_xfer(uint32_t subop, uint32_t a1, uint32_t a2, uint32_t a3,
     if (bulk(R.ep_out, &m, tx_len, 2000) != (int)tx_len) return -1;
     uint8_t rx[64];
     rsp_t r;
-    if (bulk(R.ep_in, rx, sizeof rx, 5000) != (int)sizeof r) return -1;
+    if (bulk_in(rx, sizeof rx, 5000) != (int)sizeof r) return -1;
     memcpy(&r, rx, sizeof r);
     if (r.magic != MAGIC || r.cmd != CMD_DSP_CTL || r.len != sizeof(dsp_ctl_rsp_t)) return -1;
-    if (bulk(R.ep_in, rx, sizeof rx, 5000) != (int)sizeof(dsp_ctl_rsp_t)) return -1;
+    if (bulk_in(rx, sizeof rx, 5000) != (int)sizeof(dsp_ctl_rsp_t)) return -1;
     if (out) memcpy(out, rx, sizeof *out);
     if (status_out) *status_out = r.status;
     return 0;
@@ -652,16 +660,19 @@ int radio_dsp_load(const char *boot_path, const char *rpc_path, uint32_t *boot_c
         return -1;
     }
     int rc = -1;
-    if (dsp_stage_buf(DSP_BOOT_ADDR, boot, boot_len) == 0 &&
-        dsp_stage_buf(DSP_STAGE_ADDR, rpc, rpc_len) == 0) {
+    for (int t = 1; t <= 3 && rc != 0; t++) {
+        if (dsp_stage_buf(DSP_BOOT_ADDR, boot, boot_len) != 0 ||
+            dsp_stage_buf(DSP_STAGE_ADDR, rpc, rpc_len) != 0) break;
         dsp_ctl_rsp_t rsp;
+        memset(&rsp, 0, sizeof rsp);
         uint32_t st = 1u;
         if (dsp_ctl_xfer(DSP_CTL_BOOT, 0u, 0u, 0u, NULL, &rsp, &st) == 0 &&
             st == 0u && rsp.w0 == DSP_RPC_MAGIC) {
             if (boot_cyc) *boot_cyc = rsp.cycles;
+            if (t > 1) fprintf(stderr, "radio: clean-room DSP booted on try %d\n", t);
             rc = 0;
         } else {
-            fprintf(stderr, "radio: clean-room DSP boot failed (st=0x%08x magic=0x%08x)\n", st, rsp.w0);
+            fprintf(stderr, "radio: clean-room DSP boot failed (st=0x%08x magic=0x%08x), try %d of 3\n", st, rsp.w0, t);
         }
     }
     free(boot);
@@ -683,11 +694,11 @@ int radio_dsp_read(uint32_t dmem_off, void *buf, uint32_t len) {
         uint8_t hdr_b[64];
         rsp_t r;
         if (bulk(R.ep_out, (void *)&q, sizeof q, 2000) != (int)sizeof q) return -1;
-        if (bulk(R.ep_in, hdr_b, sizeof hdr_b, 3000) != (int)sizeof r) return -1;
+        if (bulk_in(hdr_b, sizeof hdr_b, 3000) != (int)sizeof r) return -1;
         memcpy(&r, hdr_b, sizeof r);
         if (r.magic != MAGIC || r.cmd != CMD_READ || r.len != chunk) return -1;
         for (uint32_t got = 0u; got < chunk;) {
-            int n = bulk(R.ep_in, dst + off + got, chunk - got, 3000);
+            int n = bulk_in(dst + off + got, chunk - got, 3000);
             if (n <= 0) return -1;
             got += (uint32_t)n;
         }
