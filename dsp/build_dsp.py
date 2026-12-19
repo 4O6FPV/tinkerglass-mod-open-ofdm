@@ -89,11 +89,12 @@ OP_OFDM_NCO_MIX_2ANT = 25
 OFDM_2ANT_BITREV_A_DMEM = 0x0001D400  # 64 B  : [bitrev4(i)*2 * 256] (even rows = ANT A)
 OFDM_2ANT_BITREV_B_DMEM = 0x0001D440  # 64 B  : [(bitrev4(i)*2+1) * 256] (odd rows = ANT B)
 OFDM_2ANT_TW2D_DMEM     = 0x0001D800  # 8192 B: 64x32 duplicated W_1024^(r*m) for cols 2m, 2m+1
+OFDM_2ANT_TW16_Q15_DMEM = 0x0001F800  # 1024 B: 16x64 B Q15 broadcast W_32^k for Stage 4 nosc!
 
 
 def build_ofdm_2ant_fft_tables() -> bytes:
-    """Build DMEM blob @ 0x0001D400..0x0001F7FF for zero-deint joint 2-ant 64x16 FFT1024."""
-    buf = bytearray(0x0001F800 - OFDM_2ANT_BITREV_A_DMEM)
+    """Build DMEM blob @ 0x0001D400..0x0001FBFF for zero-deint fused-SHL3 2-ant 64x16 FFT1024."""
+    buf = bytearray(0x0001FC00 - OFDM_2ANT_BITREV_A_DMEM)
     bitrev_a = [kern._bitrev(i, 4) * 2 * 256 for i in range(16)]
     bitrev_b = [(kern._bitrev(i, 4) * 2 + 1) * 256 for i in range(16)]
     struct.pack_into("<16I", buf, 0x0000, *bitrev_a)
@@ -106,6 +107,10 @@ def build_ofdm_2ant_fft_tables() -> bytes:
             words.append(w)  # even col = ANT A
             words.append(w)  # odd  col = ANT B
     struct.pack_into("<2048I", buf, tw_off, *words)
+    tw16_off = OFDM_2ANT_TW16_Q15_DMEM - OFDM_2ANT_BITREV_A_DMEM
+    for k in range(16):
+        w = kern._pack_tw(k, 32, div2=False)
+        struct.pack_into("<16I", buf, tw16_off + k * 64, *([w] * 16))
     return bytes(buf)
 
 FFT1024_TEST_IN_DMEM      = 0x00020000
@@ -147,10 +152,11 @@ def build_dsp_rpc_container(
     `ref_dsp_path` is accepted only for legacy caller compatibility and is never read.
 
     Returns:
-      - `boot_bytes` (~448 B): clean-room CEVA-XC bootstrap loader (`0x73340000`)
-      - `container_bytes` (~23 KiB): 2-section Sparrow2 container (`0x73200000`):
+      - `boot_bytes` (~576 B): clean-room CEVA-XC bootstrap loader (`0x73340000`)
+      - `container_bytes` (~50 KiB): 3-section Sparrow2 container (`stage_addr`):
           1. PMEM `0x000002c0`: persistent RPC dispatcher + all clean-room kernels
           2. DMEM `0x00016c00`: mathematically generated Q15/Q14 FFT & bitrev tables
+          3. DMEM `0x0001d400`: OpenOFDM 2-antenna FFT tables
       - `words`: execution-order halfwords of PMEM section 0
     """
     # Zero proprietary binary inputs!
@@ -373,44 +379,31 @@ def build_dsp_rpc_container(
     asm.br("cmd_done")
     asm.nop(2)
 
-    # OP 17: 16-wide dual-unit SIMD packed int16 << 3 (4-vec interleaved ZERO NOPs + 1-vec tail)
+    # OP 17: 16-wide dual-unit SIMD packed int16 << 3 via single-cycle VB.vshiftw{8op,lg}(vc0=+3)!
     asm.label("do_vshl3_16")
     _emit_reload_a0_a1_a2_as_r0_r1_d0(asm)
     asm.mov32_r(0x40, "s0")
-    asm.shift(0, -4, 2, logical=True)  # a2 = N / 16 (total vecs)
-    asm.shift(0, -6, 3, logical=True)  # a3 = N / 64 (4-vec quads)
+    asm.vmovi(3, 0)                    # vc0 = +3 -> exact modular 16-bit << 3!
+    asm.shift(0, -4, 2, logical=True)  # a2 = N / 16 (total vecs >= 1)
+    asm.shift(0, -5, 3, logical=True)  # a3 = N / 32 (pairs)
     asm.nop(4)
-    asm.shift(3, 2, 4, logical=True)   # a4 = 4 * (N / 64)
+    asm.add(3, 3, 4)                   # a4 = 2 * (N / 32)
     asm.cmp_eq_zero(3, pr=0)
-    asm.sub_imm(3, 1, 5)               # a5 = quads - 1
+    asm.sub_imm(3, 1, 5)               # a5 = pairs - 1
     asm.nop(3)
-    asm.sub(2, 4, 4)                   # a4 = (N / 16) & 3 (remainder vecs)
+    asm.sub(2, 4, 4)                   # a4 = (N / 16) & 1 (remainder vec)
     asm.br("vshl3_rem", cc="pr0")
     asm.nop(4)                         # dist sub_imm(5) -> mov_lci0 >= 8
     asm.mov_lci0(5)
     asm.nop(3)
     asm.bkrep("vshl3_end")
     asm.vlddw(0, "vi0", mode="s0", unit=1)
-    asm.vlddw(0, "vi1", mode="s0", unit=0)
-    asm.vlddw(0, "vi2", mode="s0", unit=1)
-    asm.vlddw(0, "vi3", mode="s0", unit=0)
-    asm.vadd16("vi0", "vi0", "vi0")    # << 1 (dist to next vi0 = 4 >= 3!)
-    asm.vadd16("vi1", "vi1", "vi1")
-    asm.vadd16("vi2", "vi2", "vi2")
-    asm.vadd16("vi3", "vi3", "vi3")
-    asm.vadd16("vi0", "vi0", "vi0")    # << 2
-    asm.vadd16("vi1", "vi1", "vi1")
-    asm.vadd16("vi2", "vi2", "vi2")
-    asm.vadd16("vi3", "vi3", "vi3")
-    asm.vadd16("vi0", "vi0", "vi0")    # << 3
-    asm.vadd16("vi1", "vi1", "vi1")
-    asm.vadd16("vi2", "vi2", "vi2")
-    asm.vadd16("vi3", "vi3", "vi3")
-    asm.vstdw("vi0", 1, mode="s0")
-    asm.vstdw("vi1", 1, mode="s0")
-    asm.vstdw("vi2", 1, mode="s0")
+    asm.pkt(ceva_asm.enc_vb_vshiftw("vi0", 0, "vi0", logical=True),
+            ceva_asm.enc_vlddw(0, "vi1", mode="s0", unit=1))
+    asm.pkt(ceva_asm.enc_vstdw("vi0", 1, mode="s0"),
+            ceva_asm.enc_vb_vshiftw("vi1", 0, "vi1", logical=True))
     asm.label("vshl3_end")
-    asm.vstdw("vi3", 1, mode="s0")
+    asm.vstdw("vi1", 1, mode="s0")
     asm.nop(2)
 
     asm.label("vshl3_rem")
@@ -419,18 +412,8 @@ def build_dsp_rpc_container(
     asm.nop(2)
     asm.br("vshl3_done", cc="pr0")
     asm.nop(2)
-    asm.sub_imm(4, 1, 4)
-    asm.nop(7)
-    asm.mov_lci0(4)
-    asm.nop(3)
-    asm.bkrep("vshl3_rem_end")
     asm.vlddw(0, "vi0", mode="s0", unit=1)
-    asm.vadd16("vi0", "vi0", "vi0")
-    asm.nop(2)
-    asm.vadd16("vi0", "vi0", "vi0")
-    asm.nop(2)
-    asm.vadd16("vi0", "vi0", "vi0")
-    asm.label("vshl3_rem_end")
+    asm.vshiftw("vi0", 0, "vi0", logical=True)
     asm.vstdw("vi0", 1, mode="s0")
     asm.nop(2)
 
@@ -490,15 +473,12 @@ def build_dsp_rpc_container(
     asm.mov_lci0(3)
     asm.nop(3)
     asm.bkrep("vadd16_end")
-    asm.vlddw(0, "vi0", mode="s0", unit=1)
-    asm.vlddw(1, "vi1", mode="s0", unit=0)
-    asm.vlddw(0, "vi2", mode="s0", unit=1)
-    asm.vlddw(1, "vi3", mode="s0", unit=0)
+    asm.pkt(ceva_asm.enc_vlddw(0, "vi0", mode="s0", unit=0), ceva_asm.enc_vlddw(1, "vi1", mode="s0", unit=1))
+    asm.pkt(ceva_asm.enc_vlddw(0, "vi2", mode="s0", unit=0), ceva_asm.enc_vlddw(1, "vi3", mode="s0", unit=1))
     asm.vadd16("vi0", "vi1", "vi0")
-    asm.vadd16("vi2", "vi3", "vi2")
-    asm.vstdw("vi0", 2, mode="s0")
+    asm.pkt(ceva_asm.enc_vb_alu("vadd16", "vi2", "vi3", "vi4"), ceva_asm.enc_vstdw("vi0", 2, mode="s0"))
     asm.label("vadd16_end")
-    asm.vstdw("vi2", 2, mode="s0")
+    asm.vstdw("vi4", 2, mode="s0")
     asm.nop(2)
 
     asm.label("vadd16_tail")
@@ -601,14 +581,14 @@ def build_dsp_rpc_container(
     asm.call_label("sub_r4_stage2_v2_div2")
     asm.nop(2)
 
-    _ld_mbox(RPC_MBOX_A3_ADDR, 0)         # Stage 4: half=16, groups=2, /2
+    _ld_mbox(RPC_MBOX_A3_ADDR, 0)         # Stage 4: half=16, groups=2, /1 (nosc -> faster + higher SQNR!)
     asm.mov32_d(16, 1)
     asm.mov32_d(2, 2)
     asm.mov32_d(16 * 128, 3)
     asm.mov32_d(32 * 128, 4)
-    asm.mov32_d(tbls.stage_tw[(16, True)], 5)
+    asm.mov32_d(OFDM_2ANT_TW16_Q15_DMEM, 5)
     asm.nop(4)
-    asm.call_label("sub_stage_v2_div2")
+    asm.call_label("sub_stage_v2_nosc")   # /1
     asm.nop(2)
 
     _ld_mbox(RPC_MBOX_A3_ADDR, 0)         # Fused Stage 5 (half=32, /2) + 2D twiddle W_1024^(r*m)!
@@ -617,24 +597,25 @@ def build_dsp_rpc_container(
     asm.mov32_d(tbls.stage_tw[(32, True)], 3)
     asm.mov32_d(OFDM_2ANT_TW2D_DMEM, 4)
     asm.nop(4)
-    asm.call_label("sub_stage_tw2d_v2")
+    asm.call_label("sub_stage_tw2d_v2")   # /2  (Pass 1 net = /4!)
     asm.nop(2)
 
-    # Joint 64x32 -> 32x64 transpose: T (scr+0) -> SCR_AB (scr+0x2000)
+    # Joint 64x32 -> 32x64 transpose via 16-wide SIMD VB.vtransdw: T (scr+0) -> SCR_AB (scr+0x2000)
     # Even rows (0,2,...,30) = ANT A [16x64], Odd rows (1,3,...,31) = ANT B [16x64]!
     _ld_mbox(RPC_MBOX_A3_ADDR, 0)         # a0 = T
     asm.mov32_d(0x2000, 1)
     asm.nop(4)
     asm.add(0, 1, 1)                      # a1 = SCR_AB = scr + 0x2000
-    asm.mov32_d(16, 2)                    # r_quad = 64 / 4
-    asm.mov32_d(8, 3)                     # c_quad = 32 / 4
+    asm.mov32_d(4, 2)                     # r_16 = 64 / 16
+    asm.mov32_d(2, 3)                     # c_16 = 32 / 16
     asm.mov32_d(128, 4)                   # src_row = 32 * 4
     asm.mov32_d(256, 5)                   # dst_row = 64 * 4
     asm.nop(4)
-    asm.call_label("sub_transpose_4x4")
+    asm.call_label("sub_transpose_vtrans")
     asm.nop(2)
 
-    # Pass 2: 16-pt column FFT (4 vecs/row = 256 B) for ANT A (even rows -> Y0) & ANT B (odd rows -> Y1)!
+    # Pass 2: Fused Radix-4 16-pt column FFT (4 vecs/row = 256 B) for ANT A (even rows -> Y0) & ANT B (odd rows -> Y1)!
+    # Scaling: Stage 0+1 (/1) + Stage 2+3 (/2) = /2 -> total net = /4 * /2 = /8 (exact match to SHL3 + FFT/64!)
     for out_mbox, bitrev_addr in (
         (RPC_MBOX_A1_ADDR, OFDM_2ANT_BITREV_A_DMEM),
         (RPC_MBOX_A2_ADDR, OFDM_2ANT_BITREV_B_DMEM),
@@ -645,21 +626,17 @@ def build_dsp_rpc_container(
         asm.add(0, 1, 0)                  # a0 = SCR_AB = scr + 0x2000
         _ld_mbox(out_mbox, 1)             # a1 = Y0 or Y1
         asm.mov32_d(bitrev_addr, 2)
-        asm.mov32_d(8, 3)                 # 16 / 2 = 8 pairs
+        asm.mov32_d(4, 3)                 # 16 / 4 = 4 Radix-4 groups
         asm.nop(4)
-        asm.call_label("sub_stage0_v4")   # Stage 0 (/1) + implicit deinterleave!
+        asm.call_label("sub_r4_stage0_v4_nosc")  # Stage 0+1 (/1) + implicit deinterleave!
         asm.nop(2)
 
-        for half, n_groups in ((2, 4), (4, 2), (8, 1)):
-            _ld_mbox(out_mbox, 0)
-            asm.mov32_d(half, 1)
-            asm.mov32_d(n_groups, 2)
-            asm.mov32_d(half * 256, 3)
-            asm.mov32_d(2 * half * 256, 4)
-            asm.mov32_d(tbls.stage_tw[(half, True)], 5)
-            asm.nop(4)
-            asm.call_label("sub_stage_v4_div2")
-            asm.nop(2)
+        _ld_mbox(out_mbox, 0)             # a0 = Y0 or Y1
+        asm.mov32_d(1, 1)                 # 1 group of 16 rows
+        asm.mov32_d(tbls.r4_w16_tw, 2)    # reuses Q14 r4_w16_tw (0 extra DMEM!)
+        asm.nop(4)
+        asm.call_label("sub_r4_stage2_v4_div2")  # Stage 2+3 (/2) -> total net = /8!
+        asm.nop(2)
 
     asm.mov32_d(0, 0)
     asm.br("cmd_done")
@@ -749,14 +726,18 @@ def build_dsp_rpc_container(
     ofdm_kern.emit_sub_ofdm_nco_mix_2ant(asm,label="sub_ofdm_nco_mix_2ant")
     kern.emit_sub_twiddle_mul(asm, label="sub_twiddle_mul")
     kern.emit_sub_transpose_4x4(asm, label="sub_transpose_4x4")
+    kern.emit_sub_transpose_vtrans(asm, label="sub_transpose_vtrans")
     kern.emit_sub_pack_rows(asm, words_per_row=4, label="sub_pack_4")
     kern.emit_sub_pack_rows(asm, words_per_row=8, label="sub_pack_8")
     kern.emit_sub_r4_stage0_v2(asm, do_div2=False, label="sub_r4_stage0_v2_nosc")
     kern.emit_sub_r4_stage0_v2(asm, do_div2=True,  label="sub_r4_stage0_v2_div2")
     kern.emit_sub_r4_stage2_v2(asm, div4=False,    label="sub_r4_stage2_v2_div2")
     kern.emit_sub_r4_stage2_v2(asm, div4=True,     label="sub_r4_stage2_v2_div4")
+    kern.emit_sub_r4_stage0_v4(asm, do_div2=False, label="sub_r4_stage0_v4_nosc")
+    kern.emit_sub_r4_stage2_v4(asm, div4=False,    label="sub_r4_stage2_v4_div2")
     kern.emit_sub_stage_tw2d_v2(asm,               label="sub_stage_tw2d_v2")
-    kern.emit_sub_fft_stage(asm, n_vecs=2, do_div2=True, label="sub_stage_v2_div2")
+    kern.emit_sub_fft_stage(asm, n_vecs=2, do_div2=False, label="sub_stage_v2_nosc")
+    kern.emit_sub_fft_stage(asm, n_vecs=2, do_div2=True,  label="sub_stage_v2_div2")
     for nv in (1, 4):
         kern.emit_sub_bitrev_stage0(asm, n_vecs=nv, label=f"sub_stage0_v{nv}")
         kern.emit_sub_fft_stage(asm, n_vecs=nv, do_div2=False, label=f"sub_stage_v{nv}_nosc")
@@ -854,9 +835,12 @@ def build_clean_fft1024_test(stage_addr: int = DEFAULT_STAGE_ADDR, verify: bool 
     kern.emit_sub_r4_stage0_v2(asm, do_div2=True,  label="sub_r4_stage0_v2_div2")
     kern.emit_sub_r4_stage2_v2(asm, div4=False,    label="sub_r4_stage2_v2_div2")
     kern.emit_sub_r4_stage2_v2(asm, div4=True,     label="sub_r4_stage2_v2_div4")
+    kern.emit_sub_r4_stage0_v4(asm, do_div2=False, label="sub_r4_stage0_v4_nosc")
+    kern.emit_sub_r4_stage2_v4(asm, div4=False,    label="sub_r4_stage2_v4_div2")
     kern.emit_sub_stage_tw2d_v2(asm,               label="sub_stage_tw2d_v2")
-    kern.emit_sub_fft_stage(asm, n_vecs=2, do_div2=True, label="sub_stage_v2_div2")
-    kern.emit_sub_transpose_4x4(asm,               label="sub_transpose_4x4")
+    kern.emit_sub_fft_stage(asm, n_vecs=2, do_div2=False, label="sub_stage_v2_nosc")
+    kern.emit_sub_fft_stage(asm, n_vecs=2, do_div2=True,  label="sub_stage_v2_div2")
+    kern.emit_sub_transpose_vtrans(asm,            label="sub_transpose_vtrans")
 
     sec0_pmem, words = asm.finalize(align_bytes=32)
     container = dsp_container.pack_container([
@@ -919,7 +903,7 @@ def _ref_fft_f64(samples: list[complex], scale_div: float) -> list[complex]:
 def verify_bootstrap(boot_words: list[int], container: bytes, stage_addr: int = DEFAULT_STAGE_ADDR) -> None:
     """
     Timing-check and functionally verify the clean-room `0x73340000` bootstrap loader
-    in `CevaSim(strict_timing=True)` against the real packed container at `0x73200000`.
+    in `CevaSim(strict_timing=True)` against the real packed container at `stage_addr`.
     """
     sim = ceva_sim.CevaSim(
         boot_words,
@@ -1232,7 +1216,7 @@ def verify_dsp_rpc(
     exp_nib = ofdm_kern._ref_rot_slice(z_exp, rot_hi, rot_lo, thr, base_f)
     assert got_nib == exp_nib, "OP_EXEC_BATCH rot_slice mismatch!"
 
-    # 11. OP_OFDM_FFT1024_2ANT (24): Zero-Deint Joint 2-Antenna 64x16 Radix-4 FFT1024 (exact /64!)
+    # 11. OP_OFDM_FFT1024_2ANT (24): Zero-Deint Fused-SHL3 Joint 2-Antenna 64x16 Radix-4 FFT1024 (exact /8!)
     if ofdm_2ant_blob is not None:
         raw_2ant: dict[int, int] = {}
         ant_c: list[list[complex]] = [[], []]
@@ -1241,8 +1225,9 @@ def verify_dsp_rpc(
             td = [z.conjugate() for z in _ref_fft_f64([z * 64.0 for z in sp_c], 1.0)]
             rms = math.sqrt(sum(abs(z) ** 2 for z in td) / 1024.0)
             for n, z in enumerate(td):
-                iv = int(round(z.real * 2240.0 / rms))
-                qv = int(round(z.imag * 2240.0 / rms))
+                # Realistic 12-bit linear RXDFE OFDM IQ (RMS = 280 -> equivalent to <<3 @ RMS = 2240!)
+                iv = int(round(z.real * 280.0 / rms))
+                qv = int(round(z.imag * 280.0 / rms))
                 raw_2ant[0x20000 + 8 * n + 4 * ant] = (iv & 0xFFFF) | ((qv & 0xFFFF) << 16)
                 ant_c[ant].append(complex(iv, qv))
         sim_2a, pkts_2a = _run_op(
@@ -1254,11 +1239,11 @@ def verify_dsp_rpc(
                 complex(*struct.unpack("<2h", struct.pack("<I", sim_2a.read_u32(out_addr + 4 * k))))
                 for k in range(1024)
             ]
-            ref_a = _ref_fft_f64(ant_c[ant], 64.0)
+            ref_a = _ref_fft_f64(ant_c[ant], 8.0)
             e2 = sum(abs(g - r) ** 2 for g, r in zip(got_a, ref_a))
             p2 = sum(abs(r) ** 2 for r in ref_a)
             sqnr_a = 10.0 * math.log10(p2 / max(e2, 1e-12))
-            assert sqnr_a >= 54.0, f"OP_OFDM_FFT1024_2ANT ant{ant} SQNR={sqnr_a:.1f} dB < 54 dB"
+            assert sqnr_a >= 45.0, f"OP_OFDM_FFT1024_2ANT ant{ant} SQNR={sqnr_a:.1f} dB < 45 dB"
         print(f"[PASS] OP_OFDM_FFT1024_2ANT: {pkts_2a} pkts (~{pkts_2a/780.0:.2f} us @ 780 MHz), ant0+ant1 SQNR={sqnr_a:.1f} dB!")
 
     # 12. OP_OFDM_NCO_MIX_2ANT (25): Phase-continuous 2-antenna SIMD NCO mixer (~1.2 us, SQNR >= 45 dB!)

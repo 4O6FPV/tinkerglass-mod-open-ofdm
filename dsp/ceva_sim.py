@@ -104,6 +104,16 @@ def required_distance(producer: str, consumer: str, strict: bool = True) -> int:
     if producer == "vb_alu":
         if consumer == "vstdw":
             return 1
+        if consumer == "vb_vswasw":
+            # Hardware-verified on Goggles 3 silicon (2026-12-19): VB.vaddsub16 / VB.vshiftw ->
+            # VB.vswasw{8op,pm} requires 4 cycles (dist=3 drops FFT1024 SFDR from 67.8 dB to 3.9 dB!).
+            return 4
+        return 3
+    if producer == "vb_vswasw":
+        # Hardware-verified: VB.vswasw{8op,pm} has 1 cycle longer writeback latency to
+        # LS0.vstdw than VB.vaddsub16 (dist=1 reads the stale pre-vswasw register!).
+        if consumer == "vstdw":
+            return 3 if strict else 2
         return 3
     if producer == "vb_vxor":
         if consumer == "vstdw":
@@ -342,7 +352,7 @@ class CevaSim:
             if pc in stops:
                 break
 
-            next_idx = self._exec_one(idx, pc)
+            next_idx = self._exec_packet(idx, pc)
             self.pkt += 1
 
             if self.halted:
@@ -361,7 +371,7 @@ class CevaSim:
                             f"SQ.bkrep tail violation at PC={self.base_addr + t_idx*2:#x}: "
                             f"expected NOP (0x3CA0), got {self.words[t_idx]:#06x}"
                         )
-                    t_idx = self._exec_one(t_idx, self.base_addr + t_idx * 2)
+                    t_idx = self._exec_packet(t_idx, self.base_addr + t_idx * 2)
                     self.pkt += 1
                 if lf.remaining > 0:
                     lf.remaining -= 1
@@ -376,6 +386,237 @@ class CevaSim:
         if self.pkt >= max_packets and not self.halted and (self.base_addr + idx * 2) not in stops:
             raise SimError(f"Simulation exceeded max_packets={max_packets} at PC={self.base_addr + idx * 2:#x}")
         return self.pkt
+
+    def _unpack_vliw_packet(self, i: int, pkt_len: int) -> list[list[int]]:
+        """
+        Split a multi-issue VLIW packet at `words[i : i + pkt_len]` into a list of
+        standalone sub-op word lists so each can be executed via `_exec_one` with
+        simultaneous read-before-write semantics.
+        """
+        pkt = self.words[i : i + pkt_len]
+        pos = 0
+        has_hdr = (pkt[0] & 0xFF00) == 0x3D00
+        if has_hdr:
+            n16 = ((pkt[0] >> 3) & 7) + 1
+            n32 = pkt[0] & 7
+            pos = 1
+            end32 = 1 + 2 * n32
+        else:
+            # Find where 32-bit slots end
+            end32 = len(pkt)
+            if end32 >= 1 and (pkt[-1] & 0x8000) == 0 and (end32 % 2) == 1:
+                end32 -= 1
+
+        pfx: list[int] | None = None
+        if pos + 2 <= end32 and (pkt[pos] & 0xFF00) == 0xF800:
+            pfx = [pkt[pos], pkt[pos + 1]]
+            pos += 2
+
+        mains: list[list[int]] = []
+        while pos + 2 <= end32:
+            mains.append([pkt[pos] & 0xBFFF, pkt[pos + 1]])
+            pos += 2
+        tails = list(pkt[pos:])
+
+        ops: list[list[int]] = []
+        used_pfx = False
+        used_tail = False
+        ext_tail = tails[0] if (len(tails) == 1 and (tails[0] & 0xF800) == 0x3800) else None
+        for m in mains:
+            op0, op1 = m[0], m[1]
+            # 64-bit F8xx-prefixed ops
+            if pfx is not None and not used_pfx and (
+                (op0 == 0xBFF3 and (op1 & 0xFE00) == 0x5200)
+                or (op0 == 0xBFED and (op1 & 0xE008) == 0x6008)
+                or (op0 & 0xFFFE) in (0xB3B4, 0x8DEC)
+                or (op0 & 0xFF80) == 0x9A80
+                or (op0 & 0xFF00) == 0x9B00
+            ):
+                ops.append(pfx + [op0, op1])
+                used_pfx = True
+                continue
+            # 3-word ops consuming a single (or shared 38Ex) 38xx/3Exx tail
+            if ext_tail is not None:
+                is_38 = (ext_tail & 0xFC00) == 0x3800
+                is_3e = (ext_tail & 0xFFFC) == 0x3E00
+                if is_38 and op0 == 0xBFF2 and (op1 & 0xF000) == 0xD000 and (ext_tail & 0xFFF0) == 0x38E0:
+                    ops.append([op0 | 0x4000, op1, ext_tail])
+                    used_tail = True
+                    continue
+                if is_38 and (op0 & 0xFFF8) == 0x96A8 and (ext_tail & 0xFFF0) == 0x38E0:
+                    ops.append([op0 | 0x4000, op1, 0x38E0])
+                    used_tail = True
+                    continue
+                if not used_tail and is_38 and (
+                    (op0 in (0xBFE4, 0xBFE5, 0xBFE6) and ext_tail == 0x3808)
+                    or ((op0 & 0xDFC0) == 0x8740 and (op1 & 0x7FC7) == 0x4000)
+                ):
+                    ops.append([op0 | 0x4000, op1, ext_tail])
+                    used_tail = True
+                    continue
+                if not used_tail and is_3e and (op0 & 0xFFFE) == 0x87C0 and (op1 & 0x7E07) == 0x4000:
+                    ops.append([op0 | 0x4000, op1, ext_tail])
+                    used_tail = True
+                    continue
+            ops.append([op0, op1])
+
+        if not used_tail:
+            for t in tails:
+                ops.append([t])
+        return ops
+
+    def _exec_packet(self, i: int, pc: int) -> int:
+        """Execute a single-issue or multi-issue VLIW packet at `words[i]`."""
+        pkt_len = asm_mod.packet_word_len(self.words, i)
+        # Fast path: single standalone instruction (no 0x3Dxx header and single op)
+        v = self.words[i]
+        if (v & 0xFF00) != 0x3D00:
+            # Check if single standalone op (most common fast path)
+            if pkt_len <= 2:
+                return self._exec_one(i, pc)
+            if pkt_len == 3 and (self.words[i + 2] & 0xF800) == 0x3800:
+                return self._exec_one(i, pc)
+            if pkt_len == 4 and (v & 0xFF00) == 0xF800:
+                return self._exec_one(i, pc)
+
+        sub_ops = self._unpack_vliw_packet(i, pkt_len)
+        if len(sub_ops) == 1:
+            saved_words = self.words
+            self.words = sub_ops[0]
+            try:
+                res = self._exec_one(0, pc)
+            finally:
+                self.words = saved_words
+            return i + pkt_len if res == len(sub_ops[0]) else res
+
+        # Hardware-verified Goggles 3 silicon VLIW bundle restrictions (2026-12-19):
+        # 1) VB dual-output/vector op bundled with LS1.ld2dw corrupts results on silicon.
+        # 2) 3-way VB (vaddsub16/vswasw) || M0 || M1 corrupts results on silicon.
+        has_ls1_ld2dw = any(len(w) == 2 and (w[0] & 0xBFFF) == 0xA720 for w in sub_ops)
+        has_vb_op = any(
+            (len(w) == 4 and (w[2] & 0xBF00) == 0xBF00)
+            or (len(w) in (2, 3) and (w[0] & 0xBF00) == 0xBF00)
+            for w in sub_ops
+        )
+        has_vb_dual = any(
+            (len(w) == 3 and (w[0] & 0xBFFF) == 0xBFF2 and (w[1] & 0xF000) == 0xD000)
+            or (len(w) == 4 and (w[2] & 0xBFFF) == 0xBFF3 and (w[3] & 0xFE00) == 0x5200)
+            for w in sub_ops
+        )
+        if has_ls1_ld2dw and has_vb_op:
+            raise SimError(
+                f"Silicon-unsafe VLIW bundle at PC={pc:#x}: VB || LS1.ld2dw corrupts output on Goggles 3 hardware"
+            )
+        if has_vb_dual and len(sub_ops) >= 3:
+            n_m = sum(1 for w in sub_ops if len(w) == 2 and (w[0] & 0x9F00) == 0x8000)
+            if n_m >= 2:
+                raise SimError(
+                    f"Silicon-unsafe 3-way VLIW bundle at PC={pc:#x}: VB dual-output || M0 || M1 corrupts output on hardware"
+                )
+
+        # Simultaneous read-before-write execution across all sibling slots in the packet!
+        snap_a = list(self.a)
+        snap_au = list(self.a_unsigned)
+        snap_sc = list(self.sc)
+        snap_vreg = [list(r) for r in self.vreg]
+        snap_vc = list(self.vc)
+        snap_preds = dict(self.preds)
+        snap_lw = dict(self._writes)
+        saved_words = self.words
+
+        delta_a: dict[int, tuple[int, bool]] = {}
+        delta_sc: dict[int, int] = {}
+        delta_vreg_u0: dict[int, list[int]] = {}
+        delta_vreg_u1: dict[int, list[int]] = {}
+        delta_vreg_mask: dict[int, int] = {}
+        delta_vc: dict[int, int] = {}
+        delta_preds: dict[str, bool] = {}
+        delta_lw: dict[str, WriteInfo] = {}
+        branch_target: int | None = None
+
+        try:
+            for op_w in sub_ops:
+                self.a = list(snap_a)
+                self.a_unsigned = list(snap_au)
+                self.sc = list(snap_sc)
+                self.vreg = [list(r) for r in snap_vreg]
+                self.vc = list(snap_vc)
+                self.preds = dict(snap_preds)
+                self._writes = dict(snap_lw)
+                self._last_vu_mask: dict[int, int] = {}
+                self.words = op_w
+                res = self._exec_one(0, pc)
+                if res != len(op_w):
+                    branch_target = res
+
+                # Collect modified registers and new write timestamps
+                for k, wi in self._writes.items():
+                    if wi is not snap_lw.get(k):
+                        if k in delta_lw:
+                            # Allow disjoint vu0 (mask 1) || vu1 (mask 2) loads into the same vreg!
+                            if k.startswith("v") and k[1:].isdigit():
+                                vr = int(k[1:])
+                                cm = self._last_vu_mask.get(vr, 3)
+                                pm = delta_vreg_mask.get(vr, 3)
+                                if (cm & pm) == 0:
+                                    delta_vreg_mask[vr] = pm | cm
+                                    delta_lw[k] = wi
+                                    continue
+                            raise SimError(f"VLIW write-after-write conflict on {k} at PC={pc:#x}")
+                        if k.startswith("v") and k[1:].isdigit():
+                            vr = int(k[1:])
+                            delta_vreg_mask[vr] = self._last_vu_mask.get(vr, 3)
+                        delta_lw[k] = wi
+                for r in range(16):
+                    if self.a[r] != snap_a[r] or self.a_unsigned[r] != snap_au[r]:
+                        delta_a[r] = (self.a[r], self.a_unsigned[r])
+                for r in range(32):
+                    if self.sc[r] != snap_sc[r]:
+                        delta_sc[r] = self.sc[r]
+                for r in range(16):
+                    cm = self._last_vu_mask.get(r)
+                    if cm == 1:
+                        delta_vreg_u0[r] = self.vreg[r][:8]
+                    elif cm == 2:
+                        delta_vreg_u1[r] = self.vreg[r][8:]
+                    elif self.vreg[r] != snap_vreg[r]:
+                        delta_vreg_u0[r] = self.vreg[r][:8]
+                        delta_vreg_u1[r] = self.vreg[r][8:]
+                for r in range(4):
+                    if self.vc[r] != snap_vc[r]:
+                        delta_vc[r] = self.vc[r]
+                for k, pv in self.preds.items():
+                    if pv != snap_preds[k]:
+                        delta_preds[k] = pv
+        finally:
+            self.words = saved_words
+            self._last_vu_mask = {}
+
+        # Commit atomic post-packet state
+        self.a = snap_a
+        self.a_unsigned = snap_au
+        self.sc = snap_sc
+        self.vreg = snap_vreg
+        self.vc = snap_vc
+        self.preds = snap_preds
+        self._writes = snap_lw
+        for r, (val, uflag) in delta_a.items():
+            self.a[r] = val
+            self.a_unsigned[r] = uflag
+        for r, val in delta_sc.items():
+            self.sc[r] = val
+        for r, half in delta_vreg_u0.items():
+            self.vreg[r][:8] = half
+        for r, half in delta_vreg_u1.items():
+            self.vreg[r][8:] = half
+        for r, val in delta_vc.items():
+            self.vc[r] = val
+        for k, pv in delta_preds.items():
+            self.preds[k] = pv
+        for k, wi in delta_lw.items():
+            self._writes[k] = wi
+
+        return branch_target if branch_target is not None else (i + pkt_len)
 
     def _exec_one(self, i: int, pc: int) -> int:
         words = self.words
@@ -451,22 +692,98 @@ class CevaSim:
                         return tidx
                 return i + 4
 
+            # VB.vswasw{8op,pm} va, vb, vd0, vd1
+            if (op0 & 0xBFFF) == 0xBFF3 and (op1 & 0xFE00) == 0x5200 and (e1 & 0x3FFF) == 0x3800:
+                vd1 = (e0 >> 2) & 0xF
+                vd0 = ((e0 & 3) << 2) | ((e1 >> 14) & 3)
+                va = (op1 >> 5) & 0xF
+                vb = (op1 >> 1) & 0xF
+                self._check_read(f"v{va}", pc, "vb_vswasw")
+                self._check_read(f"v{vb}", pc, "vb_vswasw")
+                av, bv = self.vreg[va], self.vreg[vb]
+                out0, out1 = [0] * 16, [0] * 16
+                for j in range(16):
+                    ar, ai = av[j] & 0xFFFF, (av[j] >> 16) & 0xFFFF
+                    br, bi = bv[j] & 0xFFFF, (bv[j] >> 16) & 0xFFFF
+                    # vd0 = (ar + bi, ai - br) = a - j*b; vd1 = (ar - bi, ai + br) = a + j*b
+                    out0[j] = (((ai - br) & 0xFFFF) << 16) | ((ar + bi) & 0xFFFF)
+                    out1[j] = (((ai + br) & 0xFFFF) << 16) | ((ar - bi) & 0xFFFF)
+                self.vreg[vd0] = out0
+                self.vreg[vd1] = out1
+                self._record_write(f"v{vd0}", pc, "vb_vswasw")
+                self._record_write(f"v{vd1}", pc, "vb_vswasw")
+                return i + 4
+
+            # VB.vtransdw{4dw,2op} s0,s1,s2,s3,#col,d0[off],d1[off]
+            if (op0 & 0xBFFF) == 0xBFED and (op1 & 0xE008) == 0x6008:
+                d1 = ((e0 & 3) << 2) | ((e1 >> 14) & 3)
+                s3 = (e1 >> 11) & 7
+                s2 = (e1 >> 4) & 7
+                s1 = e1 & 7
+                d0 = (op1 >> 9) & 0xF
+                s0 = (op1 >> 5) & 0xF
+                col = (((op1 >> 4) & 1) << 2) | (op1 & 3)
+                off = 4 if (op1 & 4) else 0
+                for sr in (s0, s1, s2, s3):
+                    self._check_read(f"v{sr}", pc, "vb")
+                srcs = [self.vreg[s0], self.vreg[s1], self.vreg[s2], self.vreg[s3]]
+                out0 = list(self.vreg[d0])
+                out1 = list(self.vreg[d1])
+                for u_base in (0, 8):
+                    for r in range(4):
+                        out0[u_base + off + r] = srcs[r][u_base + col]
+                        out1[u_base + off + r] = srcs[r][u_base + col + 1]
+                self.vreg[d0] = out0
+                self.vreg[d1] = out1
+                self._record_write(f"v{d0}", pc, "vb_alu")
+                self._record_write(f"v{d1}", pc, "vb_alu")
+                return i + 4
+
         # ---- 3-cell instructions ----
         if rest >= 3:
             w1, w2 = words[i + 1], words[i + 2]
 
-            # VA.vmpyxp{8op,conj} viA, viB, viD
-            if (v & 0xFFF8) == 0xD6A8 and w2 == 0x38E0 and (w1 & 0x00F0) == 0x0010:
+            # VB.vaddsub16{8op} va, vb, vd_sum, vd_dif
+            if v == 0xFFF2 and (w1 & 0xF000) == 0xD000 and (w2 & 0xFFF0) == 0x38E0:
+                va, vb, ds, dd = (w1 >> 8) & 0xF, (w1 >> 4) & 0xF, w1 & 0xF, w2 & 0xF
+                self._check_read(f"v{va}", pc, "vb")
+                self._check_read(f"v{vb}", pc, "vb")
+                av, bv = self.vreg[va], self.vreg[vb]
+                os_, od_ = [0] * 16, [0] * 16
+                for j in range(16):
+                    x, y = av[j], bv[j]
+                    os_[j] = ((((x >> 16) + (y >> 16)) & 0xFFFF) << 16) | (((x & 0xFFFF) + (y & 0xFFFF)) & 0xFFFF)
+                    od_[j] = ((((x >> 16) - (y >> 16)) & 0xFFFF) << 16) | (((x & 0xFFFF) - (y & 0xFFFF)) & 0xFFFF)
+                self.vreg[ds] = os_
+                self.vreg[dd] = od_
+                self._record_write(f"v{ds}", pc, "vb_alu")
+                self._record_write(f"v{dd}", pc, "vb_alu")
+                return i + 3
+
+            # LS0/LS1.vlddw{8dw} (rP)+#imm, viK[0]
+            if (v & 0xDFC0) == 0xC740 and (w1 & 0x7FC7) == 0x4000 and (w2 & 0xFC00) == 0x3800:
+                vk = (((v >> 3) & 3) << 2) | ((v & 1) << 1) | ((w1 >> 15) & 1)
+                ptr = (w1 >> 3) & 7
+                hi10 = w2 & 0x3FF
+                if hi10 & 0x200:
+                    hi10 -= 0x400
+                imm = ((hi10 << 2) | ((v >> 1) & 3)) * 16
+                self._exec_vlddw(vk, ptr, 0, pc, imm_inc=imm)
+                return i + 3
+
+            # VA.vmpyxp{8op[,conj]} viA, viB, viD
+            if (v & 0xFFF8) == 0xD6A8 and w2 == 0x38E0 and (w1 & 0x00E0) == 0x0000:
                 va = ((v & 7) << 1) | ((w1 >> 15) & 1)
                 vb = (w1 >> 8) & 0xF
                 vd = w1 & 0xF
+                is_conj = bool(w1 & 0x0010)
                 self._check_read(f"v{va}", pc, "va")
                 self._check_read(f"v{vb}", pc, "va")
                 vps0 = self.vlbf["vps0"]
                 shift = asm_mod.VPS0_SHIFT_TABLE.get(vps0)
                 if shift is None:
                     if self.check_vps0:
-                        raise SimError(f"VA.vmpyxp{{8op,conj}} at PC={pc:#x} with vps0={vps0} zeroes all outputs on silicon!")
+                        raise SimError(f"VA.vmpyxp{{8op}} at PC={pc:#x} with vps0={vps0} zeroes all outputs on silicon!")
                     self.vreg[vd] = [0] * 16
                 else:
                     res = [0] * 16
@@ -474,8 +791,12 @@ class CevaSim:
                         wa, wb = self.vreg[va][j], self.vreg[vb][j]
                         ra, ia = _s16(wa), _s16(wa >> 16)
                         rb, ib = _s16(wb), _s16(wb >> 16)
-                        re = (ra * rb + ia * ib) >> shift
-                        im = (ia * rb - ra * ib) >> shift
+                        if is_conj:
+                            re = (ra * rb + ia * ib) >> shift
+                            im = (ia * rb - ra * ib) >> shift
+                        else:
+                            re = (ra * rb - ia * ib) >> shift
+                            im = (ra * ib + ia * rb) >> shift
                         res[j] = ((im & 0xFFFF) << 16) | (re & 0xFFFF)
                     self.vreg[vd] = res
                 self._record_write(f"v{vd}", pc, "va")
@@ -492,14 +813,14 @@ class CevaSim:
                     return i + 3
 
             # 3-cell LS0.vstdw{8dw}
-            if (v & 0xFFFE) == 0xC7C0 and (w1 & 0x7F07) == 0x4000 and (w2 & 0xFFFC) == 0x3E00:
+            if (v & 0xFFFE) == 0xC7C0 and (w1 & 0x7E07) == 0x4000 and (w2 & 0xFFFC) == 0x3E00:
                 ptr = (w1 >> 3) & 7
-                use_s0 = (w1 & 0xC0) == 0xC0
+                mb = w1 & 0x1C0
                 if v == 0xC7C1 and (w1 & 0x8000):
                     vk = 12 + (w2 & 3)
                 else:
                     vk = ((v & 1) << 3) | (((w1 >> 15) & 1) << 2) | (w2 & 3)
-                self._exec_vstdw(vk, ptr, use_s0, pc)
+                self._exec_vstdw(vk, ptr, mb, pc)
                 return i + 3
 
         # ---- 1-cell instructions ----
@@ -711,8 +1032,8 @@ class CevaSim:
                 self._record_write(f"sc{dst}", pc, "sc_adds")
                 return i + 2
 
-            # LS0.ld{dw[,u]} (rP)[+], aD
-            if v_np == 0x8720 and (w1 & 0x6187) == 0x0006:
+            # LS0/LS1.ld{dw[,u]} (rP)[+], aD
+            if (v_np & 0xDFFF) == 0x8720 and (w1 & 0x6187) == 0x0006:
                 dreg = (w1 >> 9) & 0xF
                 preg = (w1 >> 3) & 7
                 self._check_read(f"sc{preg}", pc, "ls0_addr")
@@ -724,8 +1045,58 @@ class CevaSim:
                     self._record_write(f"sc{preg}", pc, "post_inc")
                 return i + 2
 
-            # 2-cell LS0.st{dw} aY,(rP)[+][,?PRED]
-            if (v_np & 0xF8FF) == 0x8038 and (w1 & 0x6187) == 0x0006:
+            # LS0/LS1.ld{2dw} (rP)[+|-|+s0..s3], aK, a(K+1)
+            if (v_np & 0xDFFF) == 0x8720 and (w1 & 0xE007) == 0x0002:
+                dreg = (w1 >> 9) & 0xF
+                preg = (w1 >> 3) & 7
+                mcode = (w1 >> 6) & 7
+                self._check_read(f"sc{preg}", pc, "ls0_addr")
+                if 3 <= mcode <= 6:
+                    self._check_read(f"sc{24 + mcode - 3}", pc, "ls0_addr")
+                addr = self.sc[preg]
+                self.a[dreg] = self.read_u32(addr)
+                self.a[dreg + 1] = self.read_u32(addr + 4)
+                self.a_unsigned[dreg] = False
+                self.a_unsigned[dreg + 1] = False
+                self._record_write(f"a{dreg}", pc, "ls0_ld")
+                self._record_write(f"a{dreg + 1}", pc, "ls0_ld")
+                if mcode == 1:
+                    self.sc[preg] = (addr + 8) & M32
+                    self._record_write(f"sc{preg}", pc, "post_inc")
+                elif mcode == 2:
+                    self.sc[preg] = (addr - 8) & M32
+                    self._record_write(f"sc{preg}", pc, "post_inc")
+                elif 3 <= mcode <= 6:
+                    self.sc[preg] = (addr + self.sc[24 + mcode - 3]) & M32
+                    self._record_write(f"sc{preg}", pc, "post_inc")
+                return i + 2
+
+            # LS0/LS1.st{2dw} aK, a(K+1), (rP)[+|-|+s0..s3]
+            if (v_np & 0xDFFF) == 0x8738 and (w1 & 0xE007) == 0x0002:
+                dreg = (w1 >> 9) & 0xF
+                preg = (w1 >> 3) & 7
+                mcode = (w1 >> 6) & 7
+                self._check_read(f"a{dreg}", pc, "ls0_st_val")
+                self._check_read(f"a{dreg + 1}", pc, "ls0_st_val")
+                self._check_read(f"sc{preg}", pc, "ls0_addr")
+                if 3 <= mcode <= 6:
+                    self._check_read(f"sc{24 + mcode - 3}", pc, "ls0_addr")
+                addr = self.sc[preg]
+                self._store_acc_word(dreg, addr)
+                self._store_acc_word(dreg + 1, addr + 4)
+                if mcode == 1:
+                    self.sc[preg] = (addr + 8) & M32
+                    self._record_write(f"sc{preg}", pc, "post_inc")
+                elif mcode == 2:
+                    self.sc[preg] = (addr - 8) & M32
+                    self._record_write(f"sc{preg}", pc, "post_inc")
+                elif 3 <= mcode <= 6:
+                    self.sc[preg] = (addr + self.sc[24 + mcode - 3]) & M32
+                    self._record_write(f"sc{preg}", pc, "post_inc")
+                return i + 2
+
+            # 2-cell LS0/LS1.st{dw} aY,(rP)[+][,?PRED]
+            if (v_np & 0xD8FF) == 0x8038 and (w1 & 0x6187) == 0x0006:
                 p = (v_np >> 8) & 7
                 dreg = (w1 >> 9) & 0xF
                 preg = (w1 >> 3) & 7
@@ -768,14 +1139,15 @@ class CevaSim:
                 self._record_write(f"a{d}", pc, "m_add")
                 return i + 2
 
-            # M0.mac / M0.mpy / M0.mpy{2b}
-            if v_np in (0x89CC, 0x89D8, 0x89E4):
+            # M0/M1.mac / M0/M1.mpy / M0.mpy{2b}
+            if v_np in (0x89CC, 0x8BCC, 0x89D8, 0x8BD8, 0x89E4):
                 a = w1 & 0xF
                 b = (w1 >> 4) & 0xF
                 d = (w1 >> 8) & 0xF
+                is_mac = v_np in (0x89CC, 0x8BCC)
                 self._check_read(f"a{a}", pc, "m_alu")
                 self._check_read(f"a{b}", pc, "m_alu")
-                if v_np == 0x89CC:
+                if is_mac:
                     self._check_read(f"a{d}", pc, "m_alu")
                 va = (self.a[a] >> (0 if (w1 & 0x4000) else 16)) & 0xFFFF
                 vb = (self.a[b] >> (0 if (w1 & 0x8000) else 16)) & 0xFFFF
@@ -785,7 +1157,7 @@ class CevaSim:
                     self.a[d] = (hi << 16) | lo
                 else:
                     prod = _s16(va) * _s16(vb)
-                    self.a[d] = ((self.a[d] + prod) if v_np == 0x89CC else prod) & M32
+                    self.a[d] = ((self.a[d] + prod) if is_mac else prod) & M32
                 self.a_unsigned[d] = False
                 self._record_write(f"a{d}", pc, "m_alu")
                 return i + 2
@@ -839,7 +1211,7 @@ class CevaSim:
                 start_idx = i + 2
                 if end_idx <= start_idx:
                     raise SimError(f"SQ.bkrep at PC={pc:#x} has 1-instruction body (does not loop on silicon!)")
-                _, last_len = asm_mod.decode_one(self.words, end_idx, self.base_addr + end_idx * 2)
+                last_len = asm_mod.packet_word_len(self.words, end_idx)
                 self._loops.append(
                     LoopFrame(
                         start_idx=start_idx,
@@ -864,7 +1236,7 @@ class CevaSim:
             # LS0/LS1.vlddw{8dw}
             if (v_np & 0xDFF8) == 0x8760 and (w1 & 0x4004) == 0x4000:
                 ptr = (w1 >> 3) & 7
-                mb = w1 & 0xC0
+                mb = w1 & 0x1C0
                 if (w1 & 3) == 3 and not (v_np & 0x2000):
                     vk = 12 + (((v_np & 1) << 1) | ((w1 >> 15) & 1))
                 elif (w1 & 3) == 0:
@@ -874,18 +1246,27 @@ class CevaSim:
                 self._exec_vlddw(vk, ptr, mb, pc)
                 return i + 2
 
+            # LS0/LS1.vlddw{8dw,vu0|vu1} (0x87F0..0x87F7 / 0xA7F0..0xA7F7)
+            if (v_np & 0xDFF8) == 0x87F0 and (w1 & 0x4006) == 0x4000:
+                ptr = (w1 >> 3) & 7
+                mb = w1 & 0x1C0
+                vk = ((v_np & 7) << 1) | ((w1 >> 15) & 1)
+                vu = w1 & 1
+                self._exec_vlddw(vk, ptr, mb, pc, vu=vu)
+                return i + 2
+
             # 2-cell LS0.vstdw{8dw[,concat]}
             if v_np == 0x87C2 and (w1 & 0xFFCF) == 0x40C0:
-                self._exec_vstdw(0, (w1 >> 3) & 7, True, pc)
+                self._exec_vstdw(0, (w1 >> 3) & 7, 0x0C0, pc)
                 return i + 2
-            if (v_np & 0xFFFE) == 0x87C0 and (w1 & 0x7F07) == 0x4000:
+            if (v_np & 0xFFFE) == 0x87C0 and (w1 & 0x7E07) == 0x4000:
                 ptr = (w1 >> 3) & 7
-                use_s0 = (w1 & 0xC0) == 0xC0
+                mb = w1 & 0x1C0
                 if v_np == 0x87C1 and (w1 & 0x8000):
                     vk = 12
                 else:
                     vk = ((v_np & 1) << 3) | (((w1 >> 15) & 1) << 2)
-                self._exec_vstdw(vk, ptr, use_s0, pc)
+                self._exec_vstdw(vk, ptr, mb, pc)
                 return i + 2
 
             # 2-cell VB ALU (B < 8)
@@ -897,6 +1278,36 @@ class CevaSim:
                     vd = (w1 >> 9) & 0xF
                     self._exec_vb_alu(name, va, vb, vd, pc)
                     return i + 2
+
+            # VB.vshiftw{8op,ar|lg} (16-bit halfword lanes)
+            if v_np == 0xBFDA and (w1 & 0x801E) == 0x001C:
+                va = (w1 >> 5) & 0xF
+                vd = (w1 >> 9) & 0xF
+                vc = (w1 >> 13) & 3
+                lg = bool(w1 & 1)
+                self._check_read(f"v{va}", pc, "vb")
+                self._check_read(f"vc{vc}", pc, "vb")
+                sh = _s32(self.vc[vc])
+                res = [0] * 16
+                for j in range(16):
+                    x = self.vreg[va][j] & M32
+                    lo = x & 0xFFFF
+                    hi = (x >> 16) & 0xFFFF
+                    if sh >= 0:
+                        lo_r = (lo << sh) & 0xFFFF if sh < 16 else 0
+                        hi_r = (hi << sh) & 0xFFFF if sh < 16 else 0
+                    else:
+                        r = -sh
+                        if lg:
+                            lo_r = (lo >> r) & 0xFFFF if r < 16 else 0
+                            hi_r = (hi >> r) & 0xFFFF if r < 16 else 0
+                        else:
+                            lo_r = (_s16(lo) >> min(r, 15)) & 0xFFFF
+                            hi_r = (_s16(hi) >> min(r, 15)) & 0xFFFF
+                    res[j] = (hi_r << 16) | lo_r
+                self.vreg[vd] = res
+                self._record_write(f"v{vd}", pc, "vb_alu")
+                return i + 2
 
             # VB.vshift{8op,ar|lg}
             if v_np == 0xBFD9 and (w1 & 0x801E) == 0x801C:
@@ -994,35 +1405,57 @@ class CevaSim:
         self.a_unsigned[dst] = False
         self._record_write(f"a{dst}", pc, "s_alu")
 
-    def _exec_vlddw(self, vk: int, ptr: int, mode_bits: int, pc: int) -> None:
+    def _exec_vlddw(
+        self,
+        vk: int,
+        ptr: int,
+        mode_bits: int,
+        pc: int,
+        imm_inc: int | None = None,
+        vu: int | None = None,
+    ) -> None:
         self._check_read(f"sc{ptr}", pc, "ls0_addr")
-        if mode_bits == 0xC0:
-            self._check_read("sc24", pc, "ls0_addr")  # s0
+        s_idx = {0x0C0: 24, 0x100: 25, 0x140: 26, 0x180: 27}.get(mode_bits)
+        if s_idx is not None:
+            self._check_read(f"sc{s_idx}", pc, "ls0_addr")
         addr = self.sc[ptr]
         u0 = [self.read_u32(addr + 4 * k) for k in range(8)]
-        if self.stride0 == 0x0C and self.stride1 == 0:
-            u1 = [self.read_u32(addr + 32 + 4 * k) for k in range(8)]
+        if vu == 0:
+            self.vreg[vk] = u0 + list(self.vreg[vk][8:])
+            if hasattr(self, "_last_vu_mask"):
+                self._last_vu_mask[vk] = 1
+        elif vu == 1:
+            self.vreg[vk] = list(self.vreg[vk][:8]) + u0
+            if hasattr(self, "_last_vu_mask"):
+                self._last_vu_mask[vk] = 2
         else:
-            u1 = list(u0)
-        self.vreg[vk] = u0 + u1
+            if self.stride0 == 0x0C and self.stride1 == 0:
+                u1 = [self.read_u32(addr + 32 + 4 * k) for k in range(8)]
+            else:
+                u1 = list(u0)
+            self.vreg[vk] = u0 + u1
         self._record_write(f"v{vk}", pc, "vlddw")
-        if mode_bits == 0x40:
+        if imm_inc is not None:
+            self.sc[ptr] = (self.sc[ptr] + imm_inc) & M32
+            self._record_write(f"sc{ptr}", pc, "post_inc")
+        elif mode_bits == 0x40:
             self.sc[ptr] = (self.sc[ptr] + 32) & M32
             self._record_write(f"sc{ptr}", pc, "post_inc")
-        elif mode_bits == 0xC0:
-            self.sc[ptr] = (self.sc[ptr] + self.sc[24]) & M32
+        elif s_idx is not None:
+            self.sc[ptr] = (self.sc[ptr] + self.sc[s_idx]) & M32
             self._record_write(f"sc{ptr}", pc, "post_inc")
 
-    def _exec_vstdw(self, vk: int, ptr: int, use_s0: bool, pc: int) -> None:
+    def _exec_vstdw(self, vk: int, ptr: int, mode_bits: int, pc: int) -> None:
         self._check_read(f"v{vk}", pc, "vstdw")
         self._check_read(f"sc{ptr}", pc, "ls0_addr")
-        if use_s0:
-            self._check_read("sc24", pc, "ls0_addr")  # s0
+        s_idx = {0x0C0: 24, 0x100: 25, 0x140: 26, 0x180: 27}.get(mode_bits)
+        if s_idx is not None:
+            self._check_read(f"sc{s_idx}", pc, "ls0_addr")
         addr = self.sc[ptr]
         for k in range(16):
             self.write_u32(addr + 4 * k, self.vreg[vk][k])
-        if use_s0:
-            self.sc[ptr] = (self.sc[ptr] + self.sc[24]) & M32
+        if s_idx is not None:
+            self.sc[ptr] = (self.sc[ptr] + self.sc[s_idx]) & M32
             self._record_write(f"sc{ptr}", pc, "post_inc")
 
     def _exec_vb_alu(self, name: str, va: int, vb: int, vd: int, pc: int) -> None:
@@ -1247,7 +1680,146 @@ def cmd_selftest() -> int:
     except SimError:
         pass
 
-    print("[ok] s2_ceva_sim selftest PASSED (scalar, modg, bkrep, LAT+3, 16-wide SIMD, vmpyxp, hazards)!")
+    # 7. VLIW multi-issue + VB.vaddsub16 + VB.vswasw + VB.vtransdw + dual LS0/LS1 + M0/M1
+    va = asm_mod.CevaAsm(0x1000)
+    va.modg_nosat()
+    va.vec_init()
+    va.mov32_r(0x2000, "r0")
+    va.mov32_r(0x2040, "r1")
+    va.mov32_r(0x2100, "r2")
+    va.mov32_r(0x0040, "s0")
+    va.nop(3)
+    # Dual vector load in 1 cycle: LS0 -> vi0, LS1 -> vi1
+    va.pkt(
+        asm_mod.enc_vlddw(0, "vi0", mode="s0", unit=0),
+        asm_mod.enc_vlddw(1, "vi1", mode="s0", unit=1),
+    )
+    # VB.vaddsub16 -> vi2 = vi0+vi1, vi3 = vi0-vi1
+    va.vaddsub16("vi0", "vi1", "vi2", "vi3")
+    # VB.vswasw -> vi4 = vi0 - j*vi1, vi5 = vi0 + j*vi1 (test vd0<4 in parallel with LS1 load!)
+    va.pkt(
+        asm_mod.enc_vb_vswasw("vi0", "vi1", "vi0", "vi5"),
+        asm_mod.enc_vlddw(0, "vi6", mode="s0", unit=1),
+    )
+    va.nop(2)
+    # Store vi2, vi3, vi0, vi5 (LS0.vstdw || LS1.vlddw)
+    va.vstdw("vi2", 2, mode="s0")
+    va.vstdw("vi3", 2, mode="s0")
+    va.pkt(asm_mod.enc_vstdw("vi0", 2, mode="s0"), asm_mod.enc_vlddw(1, "vi7", mode="s0", unit=1))
+    va.vstdw("vi5", 2, mode="s0")
+    # Dual scalar load + dual M0/M1 MAC in 1 cycle
+    va.mov32_r(0x2000, "r4")
+    va.mov32_r(0x2004, "r5")
+    va.mov32_d(0, 8)
+    va.mov32_d(0, 9)
+    va.nop(3)
+    va.pkt(
+        asm_mod.enc_ldw(4, 0, post_inc=True, unit=0),
+        asm_mod.enc_ldw(5, 1, post_inc=True, unit=1),
+    )
+    va.nop(4)
+    va.pkt(
+        asm_mod.enc_mac(0, False, 0, False, 8, unit=0),
+        asm_mod.enc_mac(0, True, 0, True, 9, unit=1),
+    )
+    va.nop(4)
+    va.add(8, 9, 10)
+    va.nop(1)
+    va.stw(10, 2, post_inc=False)
+    # Dual LS0/LS1 ld{2dw} + st{2dw} with +s1/+s3 stride
+    va.mov32_r(0x2000, "r4")
+    va.mov32_r(0x2008, "r5")
+    va.mov32_r(0x2300, "r6")
+    va.mov32_r(0x2308, "r7")
+    va.mov32_r(16, "s1")
+    va.mov32_r(16, "s3")
+    va.nop(3)
+    va.pkt(asm_mod.enc_ld2dw(4, 0, mode="s1", unit=0), asm_mod.enc_ld2dw(5, 2, mode="s1", unit=1))
+    va.nop(4)
+    va.pkt(asm_mod.enc_st2dw(0, 6, mode="s3", unit=0), asm_mod.enc_st2dw(2, 7, mode="s3", unit=1))
+    va.halt()
+    _, ws_vliw = va.finalize(align_bytes=16)
+
+    vliw_mem: dict[int, int] = {}
+    for k in range(16):
+        ar, ai = 100 + 10 * k, -50 + 7 * k
+        br, bi = 30 - 3 * k, 40 + 5 * k
+        vliw_mem[0x2000 + 4 * k] = ((ai & 0xFFFF) << 16) | (ar & 0xFFFF)
+        vliw_mem[0x2040 + 4 * k] = ((bi & 0xFFFF) << 16) | (br & 0xFFFF)
+    sim_v = CevaSim(ws_vliw, base_addr=0x1000, dmem=vliw_mem)
+    sim_v.run()
+    for k in range(16):
+        ar, ai = 100 + 10 * k, -50 + 7 * k
+        br, bi = 30 - 3 * k, 40 + 5 * k
+        assert sim_v.read_u32(0x2100 + 4 * k) == ((((ai + bi) & 0xFFFF) << 16) | ((ar + br) & 0xFFFF))
+        assert sim_v.read_u32(0x2140 + 4 * k) == ((((ai - bi) & 0xFFFF) << 16) | ((ar - br) & 0xFFFF))
+        assert sim_v.read_u32(0x2180 + 4 * k) == ((((ai - br) & 0xFFFF) << 16) | ((ar + bi) & 0xFFFF))
+        assert sim_v.read_u32(0x21C0 + 4 * k) == ((((ai + br) & 0xFFFF) << 16) | ((ar - bi) & 0xFFFF))
+    assert sim_v.read_u32(0x2200) == 100 * 100 + (-50) * (-50)
+    for k in range(4):
+        assert sim_v.read_u32(0x2300 + 4 * k) == vliw_mem[0x2000 + 4 * k]
+
+    # 8. Wave-3 primitives: vu0||vu1 half-register merge, vstdw +s3, VB.vshiftw (ar/lg), 3-way 38E0 bundle
+    w3 = asm_mod.CevaAsm(0x1000)
+    w3.vec_init(enable_stride=True, include_modg=True)
+    w3.vlbf(1, "vps0")
+    w3.vlbf(3, "vmsn0")
+    w3.mov32_r(0x3000, "r0")   # u0 src (32 B)
+    w3.mov32_r(0x3020, "r1")   # u1 src (32 B)
+    w3.mov32_r(0x3040, "r2")   # Q15 unity vec (64 B)
+    w3.mov32_r(0x3100, "r4")   # dst (s3 = 0x80 stride!)
+    w3.mov32_r(0x20, "s1")
+    w3.mov32_r(0x80, "s3")
+    w3.vmovi(-1, 0)            # vc0 = -1 (ar >> 1)
+    w3.vmovi(3, 1)             # vc1 = +3 (lg << 3)
+    w3.nop(3)
+    # Disjoint vu0 || vu1 write to SAME register vi0 in 1 cycle!
+    w3.pkt(
+        asm_mod.enc_vlddw(0, "vi0", mode="s1", unit=0, vu=0),
+        asm_mod.enc_vlddw(1, "vi0", mode="s1", unit=1, vu=1),
+    )
+    w3.vlddw(2, "vi1", mode="none", unit=0)
+    w3.vshiftw("vi0", 0, "vi2", logical=False)   # ar >> 1
+    w3.vshiftw("vi0", 1, "vi3", logical=True)    # lg << 3
+    w3.nop(2)
+    # 3-way shared-0x38E0 bundle: LS0.vstdw || VB.vaddsub16 || VA.vmpyxp_conj
+    w3.pkt(
+        asm_mod.enc_vstdw("vi0", 4, mode="s3"),                # -> 0x3100 (advances r4 to 0x3180!)
+        asm_mod.enc_vb_vaddsub16("vi2", "vi3", "vi5", "vi0"),  # sum=vi5, dif=vi0 (tail 0x38E0)
+        asm_mod.enc_va_vmpyxp_conj("vi0", "vi1", "vi6"),       # vi6 = vi0 * conj(unity) (tail 0x38E0)
+    )
+    w3.vstdw("vi2", 4, mode="s3")                              # -> 0x3180 (advances r4 to 0x3200!)
+    w3.vstdw("vi3", 4, mode="s3")                              # -> 0x3200
+    w3.vstdw("vi5", 4, mode="s3")                              # -> 0x3280
+    w3.vstdw("vi0", 4, mode="s3")                              # -> 0x3300
+    w3.vstdw("vi6", 4, mode="s3")                              # -> 0x3380 (dist from VA = 5 >= 4!)
+    w3.halt()
+    _, ws_w3 = w3.finalize(align_bytes=16)
+
+    w3_mem: dict[int, int] = {}
+    for k in range(16):
+        lo = (-1000 + 137 * k) & 0xFFFF
+        hi = (2500 - 311 * k) & 0xFFFF
+        w3_mem[0x3000 + 4 * k] = (hi << 16) | lo
+        w3_mem[0x3040 + 4 * k] = 0x00007FFF  # (32767, 0)
+    sim_w3 = CevaSim(ws_w3, base_addr=0x1000, dmem=w3_mem)
+    sim_w3.run()
+    for k in range(16):
+        x = w3_mem[0x3000 + 4 * k]
+        lo_s, hi_s = _s16(x & 0xFFFF), _s16((x >> 16) & 0xFFFF)
+        exp_ar = (((hi_s >> 1) & 0xFFFF) << 16) | ((lo_s >> 1) & 0xFFFF)
+        exp_lg = ((((x >> 16) << 3) & 0xFFFF) << 16) | (((x & 0xFFFF) << 3) & 0xFFFF)
+        exp_sum = ((((exp_ar >> 16) + (exp_lg >> 16)) & 0xFFFF) << 16) | (((exp_ar & 0xFFFF) + (exp_lg & 0xFFFF)) & 0xFFFF)
+        exp_dif = ((((exp_ar >> 16) - (exp_lg >> 16)) & 0xFFFF) << 16) | (((exp_ar & 0xFFFF) - (exp_lg & 0xFFFF)) & 0xFFFF)
+        exp_mpy = (((hi_s * 32767 >> 15) & 0xFFFF) << 16) | ((lo_s * 32767 >> 15) & 0xFFFF)
+        assert sim_w3.read_u32(0x3100 + 4 * k) == x
+        assert sim_w3.read_u32(0x3180 + 4 * k) == exp_ar
+        assert sim_w3.read_u32(0x3200 + 4 * k) == exp_lg
+        assert sim_w3.read_u32(0x3280 + 4 * k) == exp_sum
+        assert sim_w3.read_u32(0x3300 + 4 * k) == exp_dif
+        assert sim_w3.read_u32(0x3380 + 4 * k) == exp_mpy
+
+    print("[ok] ceva_sim selftest PASSED (scalar, modg, bkrep, LAT+3, 16-wide SIMD, vmpyxp, VLIW, vu0/vu1, vshiftw, hazards)!")
     return 0
 
 

@@ -410,16 +410,19 @@ def enc_ldw(
     post_inc: bool = False,
     parallel: bool = False,
     unsigned: bool = True,
+    unit: int = 0,
 ) -> list[int]:
     """
-    32-bit `LS0.ld{dw[,u]} (r0..r7)[+], a0..a15` (`0x8720 0x8X06` unsigned / `0x0X06` signed).
-    Default `unsigned=True` zero-extends 32-bit loads into 40-bit accumulators.
+    32-bit `LS0/LS1.ld{dw[,u]} (r0..r7)[+], a0..a15` (`0x8720`/`0xA720`).
+    Default `unit=0` (LS0), `unsigned=True` zero-extends 32-bit loads into 40-bit accumulators.
     """
     if not (0 <= dreg <= 15):
         raise ValueError(f"dreg out of range (0..15): {dreg}")
     if not (0 <= ptr_reg <= 7):
         raise ValueError(f"LD.W ptr_reg out of range (0..7): {ptr_reg}")
-    op0 = 0xC720 if parallel else 0x8720
+    if unit not in (0, 1):
+        raise ValueError(f"LS unit must be 0 (LS0) or 1 (LS1), got {unit}")
+    op0 = (0xA720 if unit == 1 else 0x8720) | (0x4000 if parallel else 0)
     op1 = (0x8006 if unsigned else 0x0006) | (dreg << 9) | (0x40 if post_inc else 0x00) | (ptr_reg << 3)
     return [op0, op1]
 
@@ -438,14 +441,81 @@ def enc_stw(dreg: int, ptr_reg: int, post_inc: bool = False) -> list[int]:
     return [word]
 
 
-def enc_stw_2cell(dreg: int, ptr_reg: int, post_inc: bool = False, parallel: bool = False) -> list[int]:
-    """2-cell `LS0.st{dw} a0..a15, (r0..r7)[+]` (`0x8738`)."""
+def enc_stw_2cell(
+    dreg: int,
+    ptr_reg: int,
+    post_inc: bool = False,
+    parallel: bool = False,
+    unit: int = 0,
+) -> list[int]:
+    """2-cell `LS0/LS1.st{dw} a0..a15, (r0..r7)[+]` (`0x8738` / `0xA738`)."""
     if not (0 <= dreg <= 15):
         raise ValueError(f"dreg out of range (0..15): {dreg}")
     if not (0 <= ptr_reg <= 7):
         raise ValueError(f"ptr_reg out of range (0..7): {ptr_reg}")
-    op0 = 0xC738 if parallel else 0x8738
+    if unit not in (0, 1):
+        raise ValueError(f"LS unit must be 0 (LS0) or 1 (LS1), got {unit}")
+    op0 = (0xA738 if unit == 1 else 0x8738) | (0x4000 if parallel else 0)
     op1 = 0x0006 | (dreg << 9) | (0x40 if post_inc else 0) | (ptr_reg << 3)
+    return [op0, op1]
+
+
+_LS_2DW_MODES: dict[str, int] = {
+    "none": 0x000,
+    "inc":  0x040,
+    "dec":  0x080,
+    "s0":   0x0C0,
+    "s1":   0x100,
+    "s2":   0x140,
+    "s3":   0x180,
+}
+
+
+def enc_ld2dw(
+    ptr_reg: int,
+    dreg: int,
+    mode: str = "inc",
+    unit: int = 0,
+    parallel: bool = False,
+) -> list[int]:
+    """
+    2-cell `LS0/LS1.ld{2dw} (rP)[+|-|+s0..s3], aK, a(K+1)` (`0x8720` / `0xA720`, `w1[2:0]=0x2`).
+    Loads two consecutive 32-bit words (`8 B`) into `aK` (`[rP+0]`) and `a(K+1)` (`[rP+4]`).
+    """
+    if not (0 <= dreg <= 14):
+        raise ValueError(f"ld2dw dreg out of range (0..14): {dreg}")
+    if not (0 <= ptr_reg <= 7):
+        raise ValueError(f"ld2dw ptr_reg out of range (0..7): {ptr_reg}")
+    if unit not in (0, 1):
+        raise ValueError(f"LS unit must be 0 (LS0) or 1 (LS1), got {unit}")
+    if mode not in _LS_2DW_MODES:
+        raise ValueError(f"ld2dw mode must be one of {sorted(_LS_2DW_MODES)}, got {mode!r}")
+    op0 = (0xA720 if unit == 1 else 0x8720) | (0x4000 if parallel else 0)
+    op1 = 0x0002 | (dreg << 9) | _LS_2DW_MODES[mode] | (ptr_reg << 3)
+    return [op0, op1]
+
+
+def enc_st2dw(
+    dreg: int,
+    ptr_reg: int,
+    mode: str = "inc",
+    unit: int = 0,
+    parallel: bool = False,
+) -> list[int]:
+    """
+    2-cell `LS0/LS1.st{2dw} aK, a(K+1), (rP)[+|-|+s0..s3]` (`0x8738` / `0xA738`, `w1[2:0]=0x2`).
+    Stores two consecutive 32-bit words (`8 B`): `aK` to `[rP+0]` and `a(K+1)` to `[rP+4]`.
+    """
+    if not (0 <= dreg <= 14):
+        raise ValueError(f"st2dw dreg out of range (0..14): {dreg}")
+    if not (0 <= ptr_reg <= 7):
+        raise ValueError(f"st2dw ptr_reg out of range (0..7): {ptr_reg}")
+    if unit not in (0, 1):
+        raise ValueError(f"LS unit must be 0 (LS0) or 1 (LS1), got {unit}")
+    if mode not in _LS_2DW_MODES:
+        raise ValueError(f"st2dw mode must be one of {sorted(_LS_2DW_MODES)}, got {mode!r}")
+    op0 = (0xA738 if unit == 1 else 0x8738) | (0x4000 if parallel else 0)
+    op1 = 0x0002 | (dreg << 9) | _LS_2DW_MODES[mode] | (ptr_reg << 3)
     return [op0, op1]
 
 
@@ -589,10 +659,13 @@ def enc_mac(
     b_hi: bool,
     dst: int,
     mode_bits: int = 0,
+    unit: int = 0,
     parallel: bool = False,
 ) -> list[int]:
-    """`M0.mac aA{l|h},aB{l|h},aD` (`0x89CC`): `aD += aA.half * aB.half` (16x16->32)."""
-    op0 = 0xC9CC if parallel else 0x89CC
+    """`M0/M1.mac aA{l|h},aB{l|h},aD` (`0x89CC`/`0x8BCC`): `aD += aA.half * aB.half` (16x16->32)."""
+    if unit not in (0, 1):
+        raise ValueError(f"unit must be 0 (M0) or 1 (M1), got {unit}")
+    op0 = (0x8BCC if unit == 1 else 0x89CC) | (0x4000 if parallel else 0)
     return [op0, _enc_m0_mul_payload(a, a_hi, b, b_hi, dst, mode_bits=mode_bits)]
 
 
@@ -603,10 +676,13 @@ def enc_mpy(
     b_hi: bool,
     dst: int,
     mode_bits: int = 0,
+    unit: int = 0,
     parallel: bool = False,
 ) -> list[int]:
-    """`M0.mpy aA{l|h},aB{l|h},aD` (`0x89D8`): `aD := aA.half * aB.half` (16x16->32). Verified PMEM `0x0c39a`."""
-    op0 = 0xC9D8 if parallel else 0x89D8
+    """`M0/M1.mpy aA{l|h},aB{l|h},aD` (`0x89D8`/`0x8BD8`): `aD := aA.half * aB.half` (16x16->32)."""
+    if unit not in (0, 1):
+        raise ValueError(f"unit must be 0 (M0) or 1 (M1), got {unit}")
+    op0 = (0x8BD8 if unit == 1 else 0x89D8) | (0x4000 if parallel else 0)
     return [op0, _enc_m0_mul_payload(a, a_hi, b, b_hi, dst, mode_bits=mode_bits)]
 
 
@@ -967,21 +1043,49 @@ def enc_vlddw(
     mode: str = "none",
     unit: int = 0,
     parallel: bool = False,
+    imm: int | None = None,
+    vu: int | None = None,
 ) -> list[int]:
     """
-    `LS0/LS1.vlddw{8dw} (rP)[+|+s0], viK[0]|voK[0]`.
+    `LS0/LS1.vlddw{8dw[,vu0|vu1]} (rP)[+|+s0..s3|+#imm], viK[0]|voK[0]`.
     With `stride0=0x0C, stride1=0`, pulls 64 consecutive bytes across both 8x32-bit units
     from any 4-byte-aligned address.
-      - `mode`: `"none"` (unchanged), `"inc"` (`(rP)+`, rP += 32), `"s0"` (`(rP)+s0`, rP += s0).
-      - `unit`: `0` (`LS0`, `0x8760+`) or `1` (`LS1`, `0xA760+`, `vi0..vi11` only).
-    Verified against stock PMEM `0x07b80` (`8760 4040`) and `0x01c52` (`a760 c0c8`).
+      - `mode`: `"none"`, `"inc"` (`+`), `"s0"`, `"s1"`, `"s2"`, `"s3"`.
+      - `imm` : optional signed 16-byte-aligned post-increment (`-32768..+32752`, `vi0..vi11` only),
+                emitting the 3-cell form `0xC740/0xE740 ... 0x3800..0x3BFF`.
+      - `vu`  : optional `0` (`vu0`, lanes 0..7, 32 B) or `1` (`vu1`, lanes 8..15, 32 B)
+                single-unit 2-cell load (`0x87F0..0x87F7` / `0xA7F0..0xA7F7`, all `vi0..vo3`!).
+      - `unit`: `0` (`LS0`) or `1` (`LS1`).
     """
     if not (0 <= ptr_reg <= 7):
         raise ValueError(f"ptr_reg out of range (0..7): {ptr_reg}")
     if unit not in (0, 1):
         raise ValueError(f"unit must be 0 (LS0) or 1 (LS1), got {unit}")
     v = resolve_vreg(vreg)
-    mode_map = {"none": 0x00, "inc": 0x40, "s0": 0xC0}
+    mode_map = {"none": 0x000, "inc": 0x040, "s0": 0x0C0, "s1": 0x100, "s2": 0x140, "s3": 0x180}
+    if vu is not None:
+        if vu not in (0, 1):
+            raise ValueError(f"vlddw vu must be 0 (vu0) or 1 (vu1), got {vu}")
+        if imm is not None:
+            raise ValueError("vlddw vu0/vu1 does not take imm")
+        if mode not in mode_map:
+            raise ValueError(f"mode must be one of {sorted(mode_map)}, got {mode!r}")
+        base = 0xA7F0 if unit == 1 else 0x87F0
+        op0 = base | (0x4000 if parallel else 0) | (v >> 1)
+        op1 = 0x4000 | ((v & 1) << 15) | mode_map[mode] | (ptr_reg << 3) | vu
+        return [op0, op1]
+    if imm is not None:
+        if v >= 12:
+            raise ValueError("vlddw immediate stride only supports vi0..vi11")
+        if imm % 16 != 0 or not (-32768 <= imm <= 32752):
+            raise ValueError(f"vlddw imm must be a multiple of 16 in [-32768, 32752], got {imm}")
+        imm16 = imm // 16
+        lo2 = imm16 & 3
+        hi10 = (imm16 >> 2) & 0x3FF
+        base = 0xE740 if unit == 1 else 0xC740
+        op0 = base | ((v >> 2) << 3) | (lo2 << 1) | ((v >> 1) & 1)
+        op1 = 0x4000 | ((v & 1) << 15) | (ptr_reg << 3)
+        return [op0, op1, 0x3800 | hi10]
     if mode not in mode_map:
         raise ValueError(f"mode must be one of {sorted(mode_map)}, got {mode!r}")
     if v >= 12:
@@ -992,7 +1096,7 @@ def enc_vlddw(
         op1 = 0x40C3 | ((vo & 1) << 15) | (ptr_reg << 3)
         return [op0, op1]
     if unit == 1 and mode == "inc":
-        raise ValueError("LS1.vlddw{8dw} verified for mode='none' and mode='s0'")
+        raise ValueError("LS1.vlddw{8dw} verified for mode='none' and mode='s0..s3'")
     base = 0xA760 if unit == 1 else 0x8760
     op0 = base | (0x4000 if parallel else 0) | (v >> 1)
     op1 = 0x4000 | ((v & 1) << 15) | mode_map[mode] | (ptr_reg << 3)
@@ -1007,26 +1111,24 @@ def enc_vstdw(
     parallel: bool = False,
 ) -> list[int]:
     """
-    `LS0.vstdw{8dw[,concat]} viK[0]|voK[0], (rP)[+s0]` (stores 64 bytes: unit 0 then unit 1).
-    Emits 2 cells for `K in {0, 4, 8}` (`vi0/vi4/vi8` or `vo0`), or 3 cells with extension
+    `LS0.vstdw{8dw[,concat]} viK[0]|voK[0], (rP)[+s0..s3]` (stores 64 bytes: unit 0 then unit 1).
+    Emits 2 cells for `K in {0, 4, 8, 12}` (`vi0/vi4/vi8/vo0`), or 3 cells with extension
     `0x3E00 | (K & 3)` for all other registers.
     Verified against stock PMEM `0x01d36` (`87c0 40c0`).
     """
     if not (0 <= ptr_reg <= 7):
         raise ValueError(f"ptr_reg out of range (0..7): {ptr_reg}")
     v = resolve_vreg(vreg)
-    mode_map = {"none": 0x00, "s0": 0xC0}
+    mode_map = {"none": 0x000, "s0": 0x0C0, "s1": 0x100, "s2": 0x140, "s3": 0x180}
     if mode not in mode_map:
-        raise ValueError(f"vstdw mode must be 'none' or 's0', got {mode!r}")
+        raise ValueError(f"vstdw mode must be one of {sorted(mode_map)}, got {mode!r}")
     if concat:
         if v != 0 or mode != "s0":
             raise ValueError("LS0.vstdw{8dw,concat} verified for vi0[0], (rP)+s0")
         return [0xC7C2 if parallel else 0x87C2, 0x40C0 | (ptr_reg << 3)]
     if v >= 12:
-        if mode != "s0":
-            raise ValueError("vstdw from vo0..vo3 verified for mode='s0'")
         vo = v - 12
-        op1 = 0xC0C0 | (ptr_reg << 3)
+        op1 = 0xC000 | mode_map[mode] | (ptr_reg << 3)
         if vo == 0:
             return [0xC7C1 if parallel else 0x87C1, op1]
         return [0xC7C1, op1, 0x3E00 | vo]
@@ -1061,6 +1163,26 @@ def enc_vb_alu(
     if b < 8:
         return [op0 | (0x4000 if parallel else 0), c1]
     return [op0 | 0x4000, c1, 0x3808]
+
+
+def enc_vb_vshiftw(
+    va: int | str,
+    vc: int,
+    vd: int | str,
+    logical: bool = False,
+    parallel: bool = False,
+) -> list[int]:
+    """
+    2-cell `VB.vshiftw{8op,ar|lg} vA[0], vcC, vD[0]` (`0xBFDA`):
+    shifts all 32 independent 16-bit halfword lanes (16 complex int16 samples) by signed
+    `vc[C]` (>0 left, <0 right). Zero extension word — bundles cleanly with LS0/LS1/VA!
+    """
+    a, d = resolve_vreg(va), resolve_vreg(vd)
+    if not (0 <= vc <= 3):
+        raise ValueError(f"vc out of range (0..3): {vc}")
+    op0 = 0xFFDA if parallel else 0xBFDA
+    op1 = (vc << 13) | (d << 9) | (a << 5) | (0x1D if logical else 0x1C)
+    return [op0, op1]
 
 
 def enc_vb_vshift(
@@ -1124,20 +1246,313 @@ def enc_vb_vmova_vu(vu: int, parallel: bool = False) -> list[int]:
     raise ValueError(f"vu must be 0 or 1, got {vu}")
 
 
-def enc_va_vmpyxp_conj(va: int | str, vb: int | str, vd: int | str) -> list[int]:
+def enc_va_vmpyxp(va: int | str, vb: int | str, vd: int | str, conj: bool = True) -> list[int]:
     """
-    `VA.vmpyxp{8op,conj} viA[0], viB[0], viD[0]` (`0xD6A8+(A>>1), ..., 0x38E0`).
-    Computes 16 packed int16 complex products `viD[j] = (viA[j] * conj(viB[j])) >> shift(vps0)`
-    across both units (low 16 bits = real/I, high 16 bits = imag/Q).
-    Requires `vps0` configured via `enc_vlbf(vps0, 'vps0')` (avoid 6, 7, 16!) and `vmsn0=3`.
-    Verified against stock PMEM `0x13c4a` (`d6a8 011a 38e0`).
+    `VA.vmpyxp{8op[,conj]} viA[0], viB[0], viD[0]` (`0xD6A8+(A>>1), ..., 0x38E0`).
+    Computes 16 packed int16 complex products across both units:
+      - `conj=True` : `viD[j] = (viA[j] * conj(viB[j])) >> shift(vps0)`
+      - `conj=False`: `viD[j] = (viA[j] * viB[j]) >> shift(vps0)`
     """
     a, b, d = resolve_vreg(va), resolve_vreg(vb), resolve_vreg(vd)
     if not (a < 12 and b < 12 and d < 12):
-        raise ValueError(f"VA.vmpyxp{{8op,conj}} verified on vi0..vi11, got ({va}, {vb}, {vd})")
+        raise ValueError(f"VA.vmpyxp{{8op}} verified on vi0..vi11, got ({va}, {vb}, {vd})")
     op0 = 0xD6A8 | (a >> 1)
-    op1 = ((a & 1) << 15) | (b << 8) | 0x10 | d
+    op1 = ((a & 1) << 15) | (b << 8) | (0x10 if conj else 0x00) | d
     return [op0, op1, 0x38E0]
+
+
+def enc_va_vmpyxp_conj(va: int | str, vb: int | str, vd: int | str) -> list[int]:
+    """`VA.vmpyxp{8op,conj} viA[0], viB[0], viD[0]`."""
+    return enc_va_vmpyxp(va, vb, vd, conj=True)
+
+
+def enc_vb_vaddsub16(
+    va: int | str,
+    vb: int | str,
+    vd_sum: int | str,
+    vd_dif: int | str,
+) -> list[int]:
+    """
+    `VB.vaddsub16{8op} vA[0], vB[0], vD_sum[0], vD_dif[0]` (`0xFFF2, 0xDxyz, 0x38Ew`).
+    Simultaneously computes 16-wide packed int16 `vD_sum = vA + vB` and `vD_dif = vA - vB`
+    in a single cycle (32 independent 16-bit lanes).
+    """
+    a, b = resolve_vreg(va), resolve_vreg(vb)
+    ds, dd = resolve_vreg(vd_sum), resolve_vreg(vd_dif)
+    return [0xFFF2, 0xD000 | (a << 8) | (b << 4) | ds, 0x38E0 | dd]
+
+
+def enc_vb_vswasw(
+    va: int | str,
+    vb: int | str,
+    vd0: int | str,
+    vd1: int | str,
+    parallel: bool = False,
+) -> list[int]:
+    """
+    `VB.vswasw{8op,pm} vA[0], vB[0], vD0[0], vD1[0]` (`0xF8xx, YYYY, 0xBFF3/0xFFF3, 0x52zz`).
+    Simultaneous +/-j radix-4 butterfly combine across 16 complex int16 lanes:
+      - `vD0 = (vA.re + vB.im, vA.im - vB.re)`  (`vA - j * vB`)
+      - `vD1 = (vA.re - vB.im, vA.im + vB.re)`  (`vA + j * vB`)
+    """
+    a, b = resolve_vreg(va), resolve_vreg(vb)
+    d0, d1 = resolve_vreg(vd0), resolve_vreg(vd1)
+    w0 = 0xF800 | (d1 << 2) | (d0 >> 2)
+    w1 = ((d0 & 3) << 14) | 0x3800
+    w2 = 0xFFF3 if parallel else 0xBFF3
+    w3 = 0x5200 | (a << 5) | (b << 1)
+    return [w0, w1, w2, w3]
+
+
+def enc_vb_vtransdw(
+    s0: int | str,
+    s1: int | str,
+    s2: int | str,
+    s3: int | str,
+    col: int,
+    d0: int | str,
+    d1: int | str,
+    off4: int = 0,
+    parallel: bool = False,
+) -> list[int]:
+    """
+    `VB.vtransdw{4dw,2op} s0,s1,s2,s3,#col,d0[off4*4],d1[off4*4]`.
+    In-register 4x2 dword transpose per 8-lane vector unit: extracts columns `col` and `col+1`
+    from rows `s0..s3` (`s1..s3` in `vi0..vi7`, `col` in `0..6` even) into `d0[off..off+3]`
+    and `d1[off..off+3]` (`off4=0` -> `[0..3]`, `off4=1` -> `[4..7]`).
+    """
+    r0, r1, r2, r3 = resolve_vreg(s0), resolve_vreg(s1), resolve_vreg(s2), resolve_vreg(s3)
+    rd0, rd1 = resolve_vreg(d0), resolve_vreg(d1)
+    if not (0 <= r1 <= 7 and 0 <= r2 <= 7 and 0 <= r3 <= 7):
+        raise ValueError(f"vtransdw s1..s3 must be vi0..vi7, got ({s1}, {s2}, {s3})")
+    if not (0 <= col <= 6 and col % 2 == 0):
+        raise ValueError(f"vtransdw col must be 0, 2, 4, or 6, got {col}")
+    if off4 not in (0, 1):
+        raise ValueError(f"vtransdw off4 must be 0 or 1, got {off4}")
+    w0 = 0xF800 | ((rd1 >> 2) & 3)
+    w1 = ((rd1 & 3) << 14) | (r3 << 11) | (r2 << 4) | r1
+    w2 = 0xFFED if parallel else 0xBFED
+    w3 = 0x6000 | (rd0 << 9) | (r0 << 5) | (((col >> 2) & 1) << 4) | 0x0008 | (off4 << 2) | (col & 3)
+    return [w0, w1, w2, w3]
+
+
+def enc_va_vsqax(va: int | str, vd: int | str, parallel: bool = False) -> list[int]:
+    """`VA.vsqax{8op} viA[0], viD[0]` (`0xAF78`/`0xEF78`): 16x complex squared norm."""
+    a, d = resolve_vreg(va), resolve_vreg(vd)
+    if not (a < 12 and d < 12):
+        raise ValueError(f"VA.vsqax requires vi0..vi11, got ({va}, {vd})")
+    return [0xEF78 if parallel else 0xAF78, (a << 11) | 0x0070 | d]
+
+
+def enc_va_vsqacx(va: int | str, vo_dst: int | str, parallel: bool = False) -> list[int]:
+    """`VA.vsqacx{8op} viA[0], voM[0]` (`0xAFA1`/`0xEFA1`): accumulate 16x complex |z|^2 into voM."""
+    a, d = resolve_vreg(va), resolve_vreg(vo_dst)
+    if a >= 12 or d < 12:
+        raise ValueError(f"VA.vsqacx requires vi0..vi11 -> vo0..vo3, got ({va}, {vo_dst})")
+    return [0xEFA1 if parallel else 0xAFA1, 0xC000 | (a << 8) | (d - 12)]
+
+
+def enc_vb_vclr(vo_dst: int | str, parallel: bool = False) -> list[int]:
+    """`VB.vclr{8op} voM[0]` (`0xBFF4 0x559C|(M<<5)`): zero all 16 lanes of voM."""
+    d = resolve_vreg(vo_dst)
+    if d < 12:
+        raise ValueError(f"VB.vclr requires vo0..vo3, got {vo_dst}")
+    return [0xFFF4 if parallel else 0xBFF4, 0x559C | ((d - 12) << 5)]
+
+
+def enc_vb_vaddint(va: int | str, parallel: bool = False) -> list[int]:
+    """`VB.vaddint{1op} viA[0], vo0[0]` (`0xBFF3 0x5800|(A<<5)`): horizontal lane sum into vo0."""
+    a = resolve_vreg(va)
+    if a >= 12:
+        raise ValueError(f"VB.vaddint requires vi0..vi11, got {va}")
+    return [0xFFF3 if parallel else 0xBFF3, 0x5800 | (a << 5)]
+
+
+def enc_vliw_hdr(pc: int, n32: int, n16: int) -> int:
+    """
+    Encode a CEVA-XC4500 `0x3Dxx` multi-issue VLIW bundle header.
+      - `n32`: count of 32-bit word-pairs (0..7)
+      - `n16`: count of 16-bit halfwords / tails (1..7; packet length = 1 + n16 + 2*n32 halfwords)
+      - `bits[7:6]`: 32-byte fetch-line crossing code from `(pc % 32) + total_bytes`:
+          0x00 (< 32), 0x40 (> 32, crosses), 0x80 (== 32, ends on boundary).
+    """
+    if not (0 <= n32 <= 7):
+        raise ValueError(f"VLIW n32 out of range (0..7): {n32}")
+    if not (1 <= n16 <= 7):
+        raise ValueError(f"VLIW n16 out of range (1..7): {n16}")
+    total_bytes = (1 + n16 + 2 * n32) * 2
+    end_off = (pc % 32) + total_bytes
+    cross = 0 if end_off < 32 else (2 if end_off == 32 else 1)
+    return 0x3D00 | (cross << 6) | ((n16 - 1) << 3) | n32
+
+
+def _split_vliw_op(words: list[int]) -> tuple[list[int] | None, list[int] | None, list[int]]:
+    """Split a single encoded op into `(prefix_32, main_32, tail_16_list)`."""
+    n = len(words)
+    if n == 1:
+        return None, None, [words[0]]
+    if n == 2:
+        return None, [words[0] & 0xBFFF, words[1]], []
+    if n == 3:
+        return None, [words[0] & 0xBFFF, words[1]], [words[2]]
+    if n == 4 and (words[0] & 0xFF00) == 0xF800:
+        return [words[0], words[1]], [words[2] & 0xBFFF, words[3]], []
+    raise ValueError(f"Unsupported op shape for VLIW bundling: {[hex(w) for w in words]}")
+
+
+def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
+    """
+    Pack 1 or more encoded CEVA-XC4500 instructions into a single-cycle VLIW packet.
+    Validates shared-extension bit constraints (`38xx`/`3Exx`/`F8xx`) so bundled slots
+    never silently corrupt each other's register or addressing fields.
+    """
+    if not ops:
+        raise ValueError("bundle_vliw requires at least 1 op")
+    if len(ops) == 1:
+        return list(ops[0])
+
+    prefixes: list[list[int]] = []
+    mains: list[list[int]] = []
+    tails: list[int] = []
+    for op in ops:
+        pfx, main, t16 = _split_vliw_op(op)
+        if pfx is not None:
+            prefixes.append(pfx)
+        if main is not None:
+            mains.append(main)
+        tails.extend(t16)
+
+    if len(prefixes) > 1:
+        raise ValueError("At most one 32-bit F8xx prefix (vswasw/vtransdw) allowed per VLIW packet")
+
+    # Allow VB.vaddsub16 (38E0..38EF) and VA.vmpyxp (38E0) to share a single 38Ex tail!
+    shared_38e = False
+    if len(tails) == 2 and all((t & 0xFFF0) == 0x38E0 for t in tails):
+        has_vas = any((m[0] & 0xBFFF) == 0xBFF2 and (m[1] & 0xF000) == 0xD000 for m in mains)
+        has_vm = any((m[0] & 0xBFF8) == 0x96A8 for m in mains)
+        if has_vas and has_vm and 0x38E0 in tails:
+            merged = tails[0] if tails[0] != 0x38E0 else tails[1]
+            tails = [merged]
+            shared_38e = True
+
+    if len(tails) > 1 and not all((t & 0xF800) != 0x3800 for t in tails):
+        raise ValueError(
+            "Multiple 38xx/3Exx extension tails in one VLIW packet require dedicated F6xx packing; "
+            "split into packets with at most one extension tail."
+        )
+
+    # Validate single extension-tail / F8xx-prefix sharing against LS0/LS1/SC slots
+    if len(tails) == 1 and (tails[0] & 0xF800) == 0x3800:
+        tail = tails[0]
+        is_38 = (tail & 0xFC00) == 0x3800
+        for idx_m, m in enumerate(mains):
+            op0 = m[0] & 0xBFFF
+            # SC.adds (0xB390..0xB393) consumes a shared 38xx tail as high immediate bits,
+            # corrupting both the SC immediate and the sibling VA/VB instruction!
+            # (3Exx tails used by LS0.vstdw low-2-bit reg ext do NOT collide with SC.adds.)
+            if (op0 & 0xFFFC) == 0xB390 and is_38:
+                raise ValueError(
+                    f"VLIW conflict: SC.adds cannot share 0x{tail:04x} extension tail"
+                )
+            # LS1.vlddw (0xA76x / 0xA7Fx) reads 38xx bits [7:5] as g-reg + lane offset
+            if ((op0 & 0xFFF8) == 0xA760 or (op0 & 0xFFF8) == 0xA7F0) and is_38 and (tail & 0x00E0):
+                raise ValueError(
+                    f"VLIW conflict: LS1.vlddw cannot share 0x{tail:04x} tail (corrupts ptr/lane)"
+                )
+            # LS0.vlddw (0x876x / 0x87Fx) reads 38xx low 4 bits as lane offset and must follow single VA/VB
+            if ((op0 & 0xFFF8) == 0x8760 or (op0 & 0xFFF8) == 0x87F0) and is_38:
+                if shared_38e:
+                    raise ValueError(
+                        "VLIW conflict: LS0.vlddw degrades VB.vaddsub16 || VA.vmpyxp to {1op} when sharing 38Ex"
+                    )
+                if (tail & 0x000F) != 0:
+                    raise ValueError(
+                        f"VLIW conflict: LS0.vlddw cannot share 0x{tail:04x} tail with non-zero low nibble"
+                    )
+                if idx_m == 0:
+                    raise ValueError(
+                        "VLIW order: place VA/VB before LS0.vlddw when sharing a 0x38xx tail (avoids rowstr)"
+                    )
+            # LS0.vstdw (0x87Cx) shares 38xx bit 3 (r->g) and bits [1:0] (vreg[1:0]),
+            # and must precede VA/VB so VA/VB keeps {8op} instead of {1op}.
+            if (op0 & 0xFFFE) == 0x87C0 and is_38:
+                if (tail & 0x000B) != 0:
+                    raise ValueError(
+                        f"VLIW conflict: LS0.vstdw (base reg % 4 == 0) cannot share 0x{tail:04x} (bits 3,1,0 must be 0)"
+                    )
+                if idx_m != 0:
+                    raise ValueError(
+                        "VLIW order: place LS0.vstdw before VA/VB when sharing a 0x38xx tail (avoids {1op})"
+                    )
+
+    if prefixes:
+        pfx = prefixes[0]
+        for m in mains:
+            op0 = m[0] & 0xBFFF
+            # SC.adds (0xB390..0xB393) cannot share an F8xx prefix (decoder interprets as 20-bit ext imm)
+            if (op0 & 0xFFFC) == 0xB390:
+                raise ValueError(
+                    "VLIW conflict: SC.adds cannot share an F8xx prefix with VB.vswasw/vtransdw/mov32"
+                )
+            # Check vswasw F8xx vs LS0.vstdw/LS0.vlddw/LS1.vlddw
+            if any((x[0] & 0xBFFF) == 0xBFF3 and (x[1] & 0xFE00) == 0x5200 for x in mains):
+                if (op0 & 0xFFFE) == 0x87C0 and (pfx[0] & 0x000B) != 0:
+                    raise ValueError(
+                        "VLIW conflict: VB.vswasw with vd0>=4 or (vd1&2)!=0 corrupts LS0.vstdw vreg/r->g"
+                    )
+                if (op0 & 0xFFF8) == 0x8760:
+                    raise ValueError("VLIW conflict: VB.vswasw cannot share F8xx prefix with LS0.vlddw")
+                if (op0 & 0xFFF8) == 0xA760 and (pfx[0] & 0x0003) != 0:
+                    raise ValueError(
+                        "VLIW conflict: VB.vswasw with vd0>=4 shifts LS1.vlddw destination lane offset"
+                    )
+            # Check vtransdw F8xx vs LS0.vstdw/LS1.vlddw (shares pfx[0]&0xB / &3)
+            if any((x[0] & 0xBFFF) == 0xBFED for x in mains):
+                if (op0 & 0xFFFE) == 0x87C0 and (pfx[0] & 0x000B) != 0:
+                    raise ValueError(
+                        "VLIW conflict: VB.vtransdw F8xx bits 3,1,0 corrupt LS0.vstdw vreg/r->g"
+                    )
+                if (op0 & 0xFFF8) == 0xA760 and (pfx[0] & 0x0003) != 0:
+                    raise ValueError(
+                        "VLIW conflict: VB.vtransdw with d1>=4 shifts LS1.vlddw destination lane offset"
+                    )
+
+    # Reject LS0.vlddw || LS1.vlddw || SC.adds (bit 14 on LS1 triggers {rowstr} on LS0.vlddw!)
+    if len(mains) >= 3:
+        ops0 = [m[0] & 0xBFFF for m in mains]
+        has_ls0_vld = any((o & 0xFFF8) in (0x8760, 0x87F0) for o in ops0)
+        has_ls1_vld = any((o & 0xFFF8) in (0xA760, 0xA7F0) for o in ops0)
+        has_sc_adds = any((o & 0xFFFC) == 0xB390 for o in ops0)
+        if has_ls0_vld and has_ls1_vld and has_sc_adds:
+            raise ValueError(
+                "VLIW conflict: LS0.vlddw || LS1.vlddw || SC.adds turns LS0.vlddw into {rowstr}"
+            )
+
+    # Pure 32-bit or 32-bit + single 16-bit tail (no 0x3Dxx header required)
+    if len(tails) <= 1 and (not tails or (tails[0] & 0xF800) == 0x3800):
+        out: list[int] = []
+        if prefixes:
+            out.extend(prefixes[0])
+        for i, m in enumerate(mains):
+            is_last = (i == len(mains) - 1) and not tails
+            out.append(m[0] if is_last else (m[0] | 0x4000))
+            out.append(m[1])
+        if tails:
+            out.append(tails[0])
+        return out
+
+    # General 0x3Dxx multi-16-bit bundle (16-bit scalar instructions + optional 32-bit slots)
+    n32 = len(prefixes) + len(mains)
+    n16 = len(tails)
+    hdr = enc_vliw_hdr(pc, n32, n16)
+    out = [hdr]
+    if prefixes:
+        out.extend(prefixes[0])
+    for m in mains:
+        out.append(m[0] | 0x4000)
+        out.append(m[1])
+    out.extend(tails)
+    return out
 
 
 def enc_va_vmpy_vi1_vi2_vi4(a_elem: int = 0, b_hi: bool = False) -> list[int]:
@@ -1255,11 +1670,42 @@ class CevaAsm:
         post_inc: bool = False,
         parallel: bool = False,
         unsigned: bool = True,
+        unit: int = 0,
     ) -> None:
-        self.emit(enc_ldw(ptr_reg, dreg, post_inc=post_inc, parallel=parallel, unsigned=unsigned))
+        self.emit(enc_ldw(ptr_reg, dreg, post_inc=post_inc, parallel=parallel, unsigned=unsigned, unit=unit))
 
     def stw(self, dreg: int, ptr_reg: int, post_inc: bool = False) -> None:
         self.emit(enc_stw(dreg, ptr_reg, post_inc=post_inc))
+
+    def stw_2cell(
+        self,
+        dreg: int,
+        ptr_reg: int,
+        post_inc: bool = False,
+        parallel: bool = False,
+        unit: int = 0,
+    ) -> None:
+        self.emit(enc_stw_2cell(dreg, ptr_reg, post_inc=post_inc, parallel=parallel, unit=unit))
+
+    def ld2dw(
+        self,
+        ptr_reg: int,
+        dreg: int,
+        mode: str = "inc",
+        unit: int = 0,
+        parallel: bool = False,
+    ) -> None:
+        self.emit(enc_ld2dw(ptr_reg, dreg, mode=mode, unit=unit, parallel=parallel))
+
+    def st2dw(
+        self,
+        dreg: int,
+        ptr_reg: int,
+        mode: str = "inc",
+        unit: int = 0,
+        parallel: bool = False,
+    ) -> None:
+        self.emit(enc_st2dw(dreg, ptr_reg, mode=mode, unit=unit, parallel=parallel))
 
     def stw_r(self, src_r: int, ptr_reg: int, post_inc: bool = False) -> None:
         self.emit(enc_stw_r(src_r, ptr_reg, post_inc=post_inc))
@@ -1290,11 +1736,11 @@ class CevaAsm:
     def sub_imm(self, a: int, imm8: int, dst: int, parallel: bool = False) -> None:
         self.emit(enc_sub_imm(a, imm8, dst, parallel=parallel))
 
-    def mac(self, a: int, a_hi: bool, b: int, b_hi: bool, dst: int, mode_bits: int = 0) -> None:
-        self.emit(enc_mac(a, a_hi, b, b_hi, dst, mode_bits=mode_bits))
+    def mac(self, a: int, a_hi: bool, b: int, b_hi: bool, dst: int, mode_bits: int = 0, unit: int = 0) -> None:
+        self.emit(enc_mac(a, a_hi, b, b_hi, dst, mode_bits=mode_bits, unit=unit))
 
-    def mpy(self, a: int, a_hi: bool, b: int, b_hi: bool, dst: int, mode_bits: int = 0) -> None:
-        self.emit(enc_mpy(a, a_hi, b, b_hi, dst, mode_bits=mode_bits))
+    def mpy(self, a: int, a_hi: bool, b: int, b_hi: bool, dst: int, mode_bits: int = 0, unit: int = 0) -> None:
+        self.emit(enc_mpy(a, a_hi, b, b_hi, dst, mode_bits=mode_bits, unit=unit))
 
     def mpy2b(self, a: int, a_hi: bool, b: int, b_hi: bool, dst: int) -> None:
         self.emit(enc_mpy2b(a, a_hi, b, b_hi, dst))
@@ -1343,8 +1789,10 @@ class CevaAsm:
         mode: str = "none",
         unit: int = 0,
         parallel: bool = False,
+        imm: int | None = None,
+        vu: int | None = None,
     ) -> None:
-        self.emit(enc_vlddw(ptr_reg, vreg, mode=mode, unit=unit, parallel=parallel))
+        self.emit(enc_vlddw(ptr_reg, vreg, mode=mode, unit=unit, parallel=parallel, imm=imm, vu=vu))
 
     def vstdw(
         self,
@@ -1355,6 +1803,16 @@ class CevaAsm:
         parallel: bool = False,
     ) -> None:
         self.emit(enc_vstdw(vreg, ptr_reg, mode=mode, concat=concat, parallel=parallel))
+
+    def vshiftw(
+        self,
+        va: int | str,
+        vc: int,
+        vd: int | str,
+        logical: bool = False,
+        parallel: bool = False,
+    ) -> None:
+        self.emit(enc_vb_vshiftw(va, vc, vd, logical=logical, parallel=parallel))
 
     def vb_alu(self, op: str, va: int | str, vb: int | str, vd: int | str, parallel: bool = False) -> None:
         self.emit(enc_vb_alu(op, va, vb, vd, parallel=parallel))
@@ -1389,8 +1847,46 @@ class CevaAsm:
     def vmova_a0_vc0(self) -> None:
         self.emit(enc_vb_vmova_a0_vc0())
 
+    def vmpyxp(self, va: int | str, vb: int | str, vd: int | str, conj: bool = True) -> None:
+        self.emit(enc_va_vmpyxp(va, vb, vd, conj=conj))
+
     def vmpyxp_conj(self, va: int | str, vb: int | str, vd: int | str) -> None:
         self.emit(enc_va_vmpyxp_conj(va, vb, vd))
+
+    def vaddsub16(self, va: int | str, vb: int | str, vd_sum: int | str, vd_dif: int | str) -> None:
+        self.emit(enc_vb_vaddsub16(va, vb, vd_sum, vd_dif))
+
+    def vswasw(self, va: int | str, vb: int | str, vd0: int | str, vd1: int | str) -> None:
+        self.emit(enc_vb_vswasw(va, vb, vd0, vd1))
+
+    def vtransdw(
+        self,
+        s0: int | str,
+        s1: int | str,
+        s2: int | str,
+        s3: int | str,
+        col: int,
+        d0: int | str,
+        d1: int | str,
+        off4: int = 0,
+    ) -> None:
+        self.emit(enc_vb_vtransdw(s0, s1, s2, s3, col, d0, d1, off4=off4))
+
+    def vsqax(self, va: int | str, vd: int | str) -> None:
+        self.emit(enc_va_vsqax(va, vd))
+
+    def vsqacx(self, va: int | str, vo_dst: int | str) -> None:
+        self.emit(enc_va_vsqacx(va, vo_dst))
+
+    def vclr(self, vo_dst: int | str) -> None:
+        self.emit(enc_vb_vclr(vo_dst))
+
+    def vaddint(self, va: int | str) -> None:
+        self.emit(enc_vb_vaddint(va))
+
+    def pkt(self, *ops: list[int]) -> None:
+        """Emit 1 or more encoded instructions as a single multi-issue VLIW packet."""
+        self.emit(bundle_vliw(list(ops), self.pc))
 
     # Hardware zero-overhead loops, branches, calls, interrupts, CPM
     def mov_lci0(self, areg: int, pred: int | str = 0x1F) -> None:
@@ -1490,7 +1986,7 @@ class CevaAsm:
                     f"SQ.bkrep {target!r} has a 1-instruction (or empty) body at "
                     f"PC={self.base_addr + idx * 2:#x}; silicon does not loop 1-instruction bodies!"
                 )
-            _, last_len = decode_one(out, end_idx, self.base_addr + end_idx * 2)
+            last_len = packet_word_len(out, end_idx)
             tail_idx = end_idx + last_len
             if not allow_loop_tail:
                 tail = out[tail_idx : tail_idx + 2]
@@ -1507,6 +2003,39 @@ class CevaAsm:
 
 
 # ---- Disassembler -----------------------------------------------------------
+
+def packet_word_len(words: list[int], i: int) -> int:
+    """Return total 16-bit halfword length of the VLIW packet starting at `words[i]`."""
+    n = len(words)
+    if i >= n:
+        return 0
+    v = words[i]
+    # 0x3Dxx multi-issue bundle header: 1 + n16 + 2*n32 halfwords
+    if (v & 0xFF00) == 0x3D00:
+        n16 = ((v >> 3) & 7) + 1
+        n32 = v & 7
+        return min(1 + n16 + 2 * n32, n - i)
+    # Walk 32-bit slots while bit 14 (`0x4000`) is set, plus optional 16-bit tail
+    pos = i
+    if (v & 0xFF00) == 0xF800 and pos + 2 <= n:
+        pos += 2
+    if pos >= n:
+        return pos - i
+    if (words[pos] & 0x8000) == 0:
+        return 1
+    while pos + 2 <= n:
+        w = words[pos]
+        pos += 2
+        if (w & 0x4000) == 0:
+            return pos - i
+        if pos >= n:
+            return pos - i
+        nxt = words[pos]
+        if (nxt & 0x8000) == 0:
+            # Single 16-bit tail/instruction terminates non-0x3Dxx packet
+            return (pos + 1) - i
+    return pos - i
+
 
 def _decode_m0_mul_args(w1: int) -> tuple[str, str, str, int]:
     a = w1 & 0xF
@@ -1562,14 +2091,53 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
                 p_s = "" if pred == 0x1F else f", ?{BR_PRED_NAMES.get(pred, f'p{pred:02x}')}"
                 return f"{par}SQ.br{{{'t' if sub == 1 else 'nt'}}} {addr:#010x}{p_s}", 4
 
+        if (op0 & 0xBFFF) == 0xBFF3 and (op1 & 0xFE00) == 0x5200 and (e1 & 0x3FFF) == 0x3800:
+            vd1 = (e0 >> 2) & 0xF
+            vd0 = ((e0 & 3) << 2) | ((e1 >> 14) & 3)
+            va = (op1 >> 5) & 0xF
+            vb = (op1 >> 1) & 0xF
+            return (
+                f"{par}VB.vswasw{{8op,pm}} {format_vreg(va)}, {format_vreg(vb)}, "
+                f"{format_vreg(vd0)}, {format_vreg(vd1)}"
+            ), 4
+        if (op0 & 0xBFFF) == 0xBFED and (op1 & 0xE008) == 0x6008:
+            d1 = ((e0 & 3) << 2) | ((e1 >> 14) & 3)
+            s3 = (e1 >> 11) & 7
+            s2 = (e1 >> 4) & 7
+            s1 = e1 & 7
+            d0 = (op1 >> 9) & 0xF
+            s0 = (op1 >> 5) & 0xF
+            col = (((op1 >> 4) & 1) << 2) | (op1 & 3)
+            off = 4 if (op1 & 4) else 0
+            return (
+                f"{par}VB.vtransdw{{4dw,2op}} {format_vreg(s0)},{format_vreg(s1)},{format_vreg(s2)},{format_vreg(s3)},"
+                f"#{col:#x},{format_vreg(d0)[:-3]}[{off}],{format_vreg(d1)[:-3]}[{off}]"
+            ), 4
+
     # 3-cell vector / parallel instructions
     if rest >= 3:
         w1, w2 = words[i + 1], words[i + 2]
-        if (v & 0xFFF8) == 0xD6A8 and w2 == 0x38E0 and (w1 & 0x00F0) == 0x0010:
+        if v == 0xFFF2 and (w1 & 0xF000) == 0xD000 and (w2 & 0xFFF0) == 0x38E0:
+            va, vb, ds, dd = (w1 >> 8) & 0xF, (w1 >> 4) & 0xF, w1 & 0xF, w2 & 0xF
+            return (
+                f"   VB.vaddsub16{{8op}} {format_vreg(va)}, {format_vreg(vb)}, "
+                f"{format_vreg(ds)}, {format_vreg(dd)}"
+            ), 3
+        if (v & 0xDFC0) == 0xC740 and (w1 & 0x7FC7) == 0x4000 and (w2 & 0xFC00) == 0x3800:
+            unit = "LS1" if (v & 0x2000) else "LS0"
+            vk = (((v >> 3) & 3) << 2) | ((v & 1) << 1) | ((w1 >> 15) & 1)
+            ptr = (w1 >> 3) & 7
+            hi10 = w2 & 0x3FF
+            if hi10 & 0x200:
+                hi10 -= 0x400
+            imm = ((hi10 << 2) | ((v >> 1) & 3)) * 16
+            return f"   {unit}.vlddw{{8dw}} (r{ptr})+{imm:#x}, {format_vreg(vk)}", 3
+        if (v & 0xFFF8) == 0xD6A8 and w2 == 0x38E0 and (w1 & 0x00E0) == 0x0000:
             va = ((v & 7) << 1) | ((w1 >> 15) & 1)
             vb = (w1 >> 8) & 0xF
             vd = w1 & 0xF
-            return f"   VA.vmpyxp{{8op,conj}} {format_vreg(va)}, {format_vreg(vb)}, {format_vreg(vd)}", 3
+            cj = ",conj" if (w1 & 0x0010) else ""
+            return f"   VA.vmpyxp{{8op{cj}}} {format_vreg(va)}, {format_vreg(vb)}, {format_vreg(vd)}", 3
         if v == 0xEE04 and w2 == 0x38E4:
             if w1 == 0x4080:
                 return "   VA.vmpy{8op} vi1[0]l, vi2[0]l, vi4[0]", 3
@@ -1699,19 +2267,33 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
             src = SC_REG_NAMES.get(w1 & 0x1F, f"sc{w1 & 0x1F}")
             dst = SC_REG_NAMES.get((w1 >> 5) & 0x1F, f"sc{(w1 >> 5) & 0x1F}")
             return f"{par}SC.adds {src}, #{(w1 >> 10) & 0x3F:#x}, {dst}", 2
-        if v_np == 0x8720 and (w1 & 0x6187) == 0x0006:
+        if (v_np & 0xDFFF) == 0x8720 and (w1 & 0x6187) == 0x0006:
+            unit = "LS1" if (v_np & 0x2000) else "LS0"
             dreg = (w1 >> 9) & 0xF
             preg = (w1 >> 3) & 7
             inc = "+" if (w1 & 0x40) else ""
             u = ",u" if (w1 & 0x8000) else ""
-            return f"{par}LS0.ld{{dw{u}}} (r{preg}){inc}, a{dreg}", 2
-        if (v_np & 0xF8FF) == 0x8038 and (w1 & 0x6187) == 0x0006:
+            return f"{par}{unit}.ld{{dw{u}}} (r{preg}){inc}, a{dreg}", 2
+        if (v_np & 0xDFFF) == 0x8720 and (w1 & 0xE007) == 0x0002:
+            unit = "LS1" if (v_np & 0x2000) else "LS0"
+            dreg = (w1 >> 9) & 0xF
+            preg = (w1 >> 3) & 7
+            ms = {0: "", 1: "+", 2: "-", 3: "+s0", 4: "+s1", 5: "+s2", 6: "+s3"}.get((w1 >> 6) & 7, "+?")
+            return f"{par}{unit}.ld{{2dw}} (r{preg}){ms}, a{dreg}, a{dreg + 1}", 2
+        if (v_np & 0xDFFF) == 0x8738 and (w1 & 0xE007) == 0x0002:
+            unit = "LS1" if (v_np & 0x2000) else "LS0"
+            dreg = (w1 >> 9) & 0xF
+            preg = (w1 >> 3) & 7
+            ms = {0: "", 1: "+", 2: "-", 3: "+s0", 4: "+s1", 5: "+s2", 6: "+s3"}.get((w1 >> 6) & 7, "+?")
+            return f"{par}{unit}.st{{2dw}} a{dreg}, a{dreg + 1}, (r{preg}){ms}", 2
+        if (v_np & 0xD8FF) == 0x8038 and (w1 & 0x6187) == 0x0006:
+            unit = "LS1" if (v_np & 0x2000) else "LS0"
             p = (v_np >> 8) & 7
             dreg = (w1 >> 9) & 0xF
             preg = (w1 >> 3) & 7
             inc = "+" if (w1 & 0x40) else ""
             p_s = "" if p == 7 else f", ?{SC_PRED_NAMES[p]}"
-            return f"{par}LS0.st{{dw}} a{dreg}, (r{preg}){inc}{p_s}", 2
+            return f"{par}{unit}.st{{dw}} a{dreg}, (r{preg}){inc}{p_s}", 2
         if v_np in (0x89E6, 0x8BE6):
             unit = "M1" if v_np == 0x8BE6 else "M0"
             op = "add" if (w1 & 0x4000) else "sub"
@@ -1721,11 +2303,25 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
             op = "add" if v_np == 0x89E9 else "sub"
             imm8 = (((w1 >> 12) & 0xF) << 4) | ((w1 >> 4) & 0xF)
             return f"{par}M0.{op} a{w1 & 0xF}, #{imm8:#x}, a{(w1 >> 8) & 0xF}", 2
-        if v_np in (0x89CC, 0x89D8, 0x89E4):
-            mnem = {0x89CC: "M0.mac", 0x89D8: "M0.mpy", 0x89E4: "M0.mpy{2b}"}[v_np]
+        if v_np in (0x89CC, 0x8BCC, 0x89D8, 0x8BD8, 0x89E4):
+            mnem = {
+                0x89CC: "M0.mac",
+                0x8BCC: "M1.mac",
+                0x89D8: "M0.mpy",
+                0x8BD8: "M1.mpy",
+                0x89E4: "M0.mpy{2b}",
+            }[v_np]
             sa, sb, sd, mode = _decode_m0_mul_args(w1)
             ms = f" [m={mode}]" if mode else ""
             return f"{par}{mnem} {sa}, {sb}, {sd}{ms}", 2
+        if v_np == 0xAF78 and (w1 & 0x07F0) == 0x0070:
+            return f"{par}VA.vsqax{{8op}} {format_vreg((w1 >> 11) & 0xF)}, {format_vreg(w1 & 0xF)}", 2
+        if v_np == 0xAFA1 and (w1 & 0xF0FC) == 0xC000:
+            return f"{par}VA.vsqacx{{8op}} {format_vreg((w1 >> 8) & 0xF)}, vo{w1 & 3}[0]", 2
+        if v_np == 0xBFF4 and (w1 & 0xFF9F) == 0x559C:
+            return f"{par}VB.vclr{{8op}} vo{(w1 >> 5) & 3}[0]", 2
+        if v_np == 0xBFF3 and (w1 & 0xFE1F) == 0x5800:
+            return f"{par}VB.vaddint{{1op}} {format_vreg((w1 >> 5) & 0xF)}, vo0[0]", 2
         if v_np == 0x89EA and (w1 & 0xF00F) in (0xC000, 0x6000):
             mnem = "M0.abs{dw}" if (w1 & 0xF000) == 0xC000 else "M0.neg"
             return f"{par}{mnem} a{(w1 >> 4) & 0xF}, a{(w1 >> 8) & 0xF}", 2
@@ -1753,19 +2349,25 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
         if (v_np & 0xDFF8) == 0x8760 and (w1 & 0x4004) == 0x4000:
             unit = "LS1" if (v_np & 0x2000) else "LS0"
             ptr = (w1 >> 3) & 7
-            mb = w1 & 0xC0
-            mode = "+s0" if mb == 0xC0 else ("+" if mb == 0x40 else "")
+            mode = {0x000: "", 0x040: "+", 0x0C0: "+s0", 0x100: "+s1", 0x140: "+s2", 0x180: "+s3"}.get(w1 & 0x1C0, "")
             if (w1 & 3) == 3 and unit == "LS0":
                 vo = ((v_np & 1) << 1) | ((w1 >> 15) & 1)
                 return f"{par}LS0.vlddw{{8dw}} (r{ptr}){mode}, vo{vo}[0]", 2
             if (w1 & 3) == 0:
                 vk = ((v_np & 7) << 1) | ((w1 >> 15) & 1)
                 return f"{par}{unit}.vlddw{{8dw}} (r{ptr}){mode}, {format_vreg(vk)}", 2
+        if (v_np & 0xDFF8) == 0x87F0 and (w1 & 0x4006) == 0x4000:
+            unit = "LS1" if (v_np & 0x2000) else "LS0"
+            ptr = (w1 >> 3) & 7
+            vu_s = "vu1" if (w1 & 1) else "vu0"
+            mode = {0x000: "", 0x040: "+", 0x0C0: "+s0", 0x100: "+s1", 0x140: "+s2", 0x180: "+s3"}.get(w1 & 0x1C0, "")
+            vk = ((v_np & 7) << 1) | ((w1 >> 15) & 1)
+            return f"{par}{unit}.vlddw{{8dw,{vu_s}}} (r{ptr}){mode}, {format_vreg(vk)}", 2
         if v_np == 0x87C2 and (w1 & 0xFFCF) == 0x40C0:
             return f"{par}LS0.vstdw{{8dw,concat}} vi0[0], (r{(w1 >> 3) & 7})+s0", 2
-        if (v_np & 0xFFFE) == 0x87C0 and (w1 & 0x7F07) == 0x4000:
+        if (v_np & 0xFFFE) == 0x87C0 and (w1 & 0x7E07) == 0x4000:
             ptr = (w1 >> 3) & 7
-            mode = "+s0" if (w1 & 0xC0) == 0xC0 else ""
+            mode = {0x000: "", 0x0C0: "+s0", 0x100: "+s1", 0x140: "+s2", 0x180: "+s3"}.get(w1 & 0x1C0, "")
             if v_np == 0x87C1 and (w1 & 0x8000):
                 return f"{par}LS0.vstdw{{8dw}} vo0[0], (r{ptr}){mode}", 2
             vk = ((v_np & 1) << 3) | (((w1 >> 15) & 1) << 2)
@@ -1777,6 +2379,12 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
                 vb = (w1 & 3) | (((w1 >> 13) & 1) << 2)
                 vd = (w1 >> 9) & 0xF
                 return f"{par}VB.{name}{{8op}} {format_vreg(va)}, {format_vreg(vb)}, {format_vreg(vd)}", 2
+        if v_np == 0xBFDA and (w1 & 0x801E) == 0x001C:
+            lg = "lg" if (w1 & 1) else "ar"
+            return (
+                f"{par}VB.vshiftw{{8op,{lg}}} {format_vreg((w1 >> 5) & 0xF)}, "
+                f"vc{(w1 >> 13) & 3}, {format_vreg((w1 >> 9) & 0xF)}"
+            ), 2
         if v_np == 0xBFD9 and (w1 & 0x801E) == 0x801C:
             lg = "lg" if (w1 & 1) else "ar"
             return (

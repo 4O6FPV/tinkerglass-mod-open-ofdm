@@ -54,42 +54,86 @@ def emit_sub_ofdm_gather(asm: ca.CevaAsm, label: str = "sub_ofdm_gather") -> Non
       a2 = count        (multiple of 4 >= 4, e.g. 64 or 152)
       a3 = idx_tbl_dmem (array of `a2` uint32 byte offsets into `src_fft_dmem`, multiples of 4)
     """
+    # 4-bin double-buffered VLIW gather: 8 pkts/4 bins = 2.0 pkts/bin (down from 15 pkts/4 bins!)
     asm.label(label)
     asm.mov_d_to_r(1, 1)                 # r1 = dst_dmem
     asm.mov_d_to_r(3, 3)                 # r3 = idx_tbl_dmem
-    asm.shift(2, -2, 4, logical=True)    # a4 = count / 4
+    asm.shift(2, -2, 13, logical=True)   # a13 = n_quads = count / 4 (>= 1)
     asm.nop(4)
-    asm.sub_imm(4, 1, 4)                 # a4 = (count / 4) - 1
-    asm.nop(7)                           # dist(sub_imm -> mov_lci0) >= 8
-    asm.mov_lci0(4)
-    asm.nop(3)                           # dist(mov_lci0 -> bkrep) >= 4
+    asm.sub_imm(13, 1, 14)               # a14 = n_quads - 1
+    asm.sub_imm(13, 2, 15)               # a15 = n_quads - 2
+    asm.ld2dw(3, 9, mode="inc", unit=0)  # Quad 0 offsets -> a9, a10
+    asm.ld2dw(3, 11, mode="inc", unit=0) # Quad 0 offsets -> a11, a12
+    asm.nop(2)
+    asm.cmp_eq_zero(14, pr=0)            # pr0 = (count == 4)
+    asm.pkt(ca.enc_add(0, 9, 9, unit=0), ca.enc_add(0, 10, 10, unit=1))
+    asm.pkt(ca.enc_add(0, 11, 11, unit=0), ca.enc_add(0, 12, 12, unit=1))
+    asm.br(f"{label}_q1", cc="pr0")      # if count == 4, finish Quad 0 only
+    asm.nop(1)
+    asm.mov_d_to_r(2, 9)                 # r2 = q0_addr0
+    asm.mov_d_to_r(4, 10)                # r4 = q0_addr1
+    asm.mov_d_to_r(5, 11)                # r5 = q0_addr2
+    asm.mov_d_to_r(6, 12)                # r6 = q0_addr3
+    # count >= 8: preload Quad 1 offsets into a1..a4 (zero OOB!)
+    asm.pkt(ca.enc_ld2dw(3, 1, mode="inc", unit=0), ca.enc_cmp_eq_zero(15, pr=0))  # pr0 = (count == 8)
+    asm.ld2dw(3, 3, mode="inc", unit=0)
+    asm.sub_imm(13, 3, 13)               # a13 = n_quads - 3 (lci0 for n_quads >= 3)
+    asm.br(f"{label}_q2", cc="pr0")
+    asm.nop(6)                           # dist sub_imm(13) -> mov_lci0 >= 8!
+    asm.mov_lci0(13)
+    asm.nop(3)
 
+    # Steady-state 8 pkts / 4 bins (ZERO NOPs, ZERO OOB reads!)
     endl = f"{label}_end"
     asm.bkrep(endl)
-    asm.ldw(3, 5, post_inc=True, unsigned=False)
-    asm.ldw(3, 6, post_inc=True, unsigned=False)
-    asm.ldw(3, 7, post_inc=True, unsigned=False)
-    asm.ldw(3, 8, post_inc=True, unsigned=False)
-    asm.nop(1)                           # dist(ldw a5 -> add a5) = 5
-    asm.add(0, 5, 5)
-    asm.add(0, 6, 6)
-    asm.add(0, 7, 7)
-    asm.add(0, 8, 8)
-    asm.nop(1)                           # dist(add a5 -> mov_d_to_r) = 5
-    asm.mov_d_to_r(2, 5)
-    asm.mov_d_to_r(4, 6)
-    asm.mov_d_to_r(5, 7)
-    asm.mov_d_to_r(6, 8)                 # dist(mov r2 -> ldw r2) = 4 >= 3
-    asm.ldw(2, 5, post_inc=False, unsigned=False)
-    asm.ldw(4, 6, post_inc=False, unsigned=False)
-    asm.ldw(5, 7, post_inc=False, unsigned=False)
-    asm.ldw(6, 8, post_inc=False, unsigned=False)
-    asm.nop(1)                           # dist(ldw a5 -> stw a5) = 5
-    asm.stw(5, 1, post_inc=True)
-    asm.stw(6, 1, post_inc=True)
-    asm.stw(7, 1, post_inc=True)
+    asm.pkt(ca.enc_ldw(2, 5, post_inc=False, unsigned=False, unit=0),
+            ca.enc_ldw(4, 6, post_inc=False, unsigned=False, unit=1),
+            ca.enc_add(0, 1, 9, unit=0), ca.enc_add(0, 2, 10, unit=1))       # pkt 0: bin0,1 || next addr0,1
+    asm.pkt(ca.enc_ld2dw(3, 1, mode="inc", unit=1),
+            ca.enc_add(0, 3, 11, unit=0), ca.enc_add(0, 4, 12, unit=1))      # pkt 1: q+2 off0,1 || next addr2,3
+    asm.pkt(ca.enc_ldw(5, 7, post_inc=False, unsigned=False, unit=0),
+            ca.enc_ldw(6, 8, post_inc=False, unsigned=False, unit=1))        # pkt 2: bin2,3 (r5 dist=4, r6 dist=3!)
+    asm.ld2dw(3, 3, mode="inc", unit=1)                                      # pkt 3: q+2 off2,3
+    asm.mov_d_to_r(2, 9)                                                     # pkt 4: next r2 (a9 dist=4)
+    asm.pkt(ca.enc_st2dw(5, 1, mode="inc", unit=0), ca.enc_mov_a_to_sc(10, "r4"))  # pkt 5: st bin0,1 || next r4
+    asm.mov_d_to_r(5, 11)                                                    # pkt 6: next r5
     asm.label(endl)
-    asm.stw(8, 1, post_inc=True)
+    asm.pkt(ca.enc_st2dw(7, 1, mode="inc", unit=0), ca.enc_mov_a_to_sc(12, "r6"))  # pkt 7: st bin2,3 || next r6
+    asm.nop(2)
+
+    # Epilogue for last 2 quads (r2,r4,r5,r6 = second-to-last quad; a1..a4 = last quad offsets)
+    asm.label(f"{label}_q2")
+    asm.nop(2)                           # ensure r6 dist >= 3 & a3,a4 dist >= 5 on count == 8 path
+    asm.pkt(ca.enc_ldw(2, 5, post_inc=False, unsigned=False, unit=0),
+            ca.enc_ldw(4, 6, post_inc=False, unsigned=False, unit=1),
+            ca.enc_add(0, 1, 9, unit=0), ca.enc_add(0, 2, 10, unit=1))
+    asm.pkt(ca.enc_ldw(5, 7, post_inc=False, unsigned=False, unit=0),
+            ca.enc_ldw(6, 8, post_inc=False, unsigned=False, unit=1),
+            ca.enc_add(0, 3, 11, unit=0), ca.enc_add(0, 4, 12, unit=1))
+    asm.nop(3)
+    asm.pkt(ca.enc_st2dw(5, 1, mode="inc", unit=0), ca.enc_mov_a_to_sc(9, "r2"))
+    asm.pkt(ca.enc_st2dw(7, 1, mode="inc", unit=0), ca.enc_mov_a_to_sc(10, "r4"))
+    asm.mov_d_to_r(5, 11)
+    asm.mov_d_to_r(6, 12)
+    asm.br(f"{label}_last")
+    asm.nop(2)
+
+    asm.label(f"{label}_q1")
+    asm.nop(2)
+    asm.mov_d_to_r(2, 9)
+    asm.mov_d_to_r(4, 10)
+    asm.mov_d_to_r(5, 11)
+    asm.mov_d_to_r(6, 12)
+
+    asm.label(f"{label}_last")
+    asm.nop(2)                           # ensure r6 dist >= 3
+    asm.pkt(ca.enc_ldw(2, 5, post_inc=False, unsigned=False, unit=0),
+            ca.enc_ldw(4, 6, post_inc=False, unsigned=False, unit=1))
+    asm.pkt(ca.enc_ldw(5, 7, post_inc=False, unsigned=False, unit=0),
+            ca.enc_ldw(6, 8, post_inc=False, unsigned=False, unit=1))
+    asm.nop(3)
+    asm.st2dw(5, 1, mode="inc", unit=0)
+    asm.st2dw(7, 1, mode="inc", unit=0)
     asm.nop(2)
     asm.ret()
     asm.nop(2)
@@ -116,50 +160,55 @@ def emit_sub_ofdm_mrc_combine(asm: ca.CevaAsm, label: str = "sub_ofdm_mrc_combin
 
     asm.mov_d_to_r(5, 0)
     asm.nop(2)
-    asm.ldw(5, 1, post_inc=True, unsigned=False)  # a1 = y0
-    asm.ldw(5, 2, post_inc=True, unsigned=False)  # a2 = w0
-    asm.ldw(5, 3, post_inc=True, unsigned=False)  # a3 = y1
-    asm.ldw(5, 4, post_inc=True, unsigned=False)  # a4 = w1
-    asm.ldw(5, 6, post_inc=True, unsigned=False)  # a6 = z
-    asm.ldw(5, 7, post_inc=True, unsigned=False)  # a7 = n_bins
-    asm.nop(4)
-
-    asm.mov_d_to_r(0, 1)                 # r0 = y0
-    asm.mov_d_to_r(1, 2)                 # r1 = w0
-    asm.mov_d_to_r(2, 3)                 # r2 = y1
-    asm.mov_d_to_r(3, 4)                 # r3 = w1
-    asm.mov_d_to_r(4, 6)                 # r4 = z
-    asm.shift(7, -5, 7, logical=True)    # a7 = n_bins / 32
-    asm.nop(4)
-    asm.sub_imm(7, 1, 7)                 # a7 = (n_bins / 32) - 1
-    asm.nop(7)
-    asm.mov_lci0(7)
+    asm.ld2dw(5, 1, mode="inc", unit=0)           # a1 = y0, a2 = w0
+    asm.ld2dw(5, 3, mode="inc", unit=0)           # a3 = y1, a4 = w1
+    asm.ld2dw(5, 6, mode="inc", unit=0)           # a6 = z,  a7 = n_bins
     asm.nop(3)
+    asm.mov_d_to_r(0, 1)                          # r0 = y0
+    asm.mov_d_to_r(1, 2)                          # r1 = w0
+    asm.shift(7, -5, 7, logical=True)             # a7 = n_bins / 32 (>= 1)
+    asm.mov_d_to_r(2, 3)                          # r2 = y1
+    asm.mov_d_to_r(3, 4)                          # r3 = w1
+    asm.mov_d_to_r(4, 6)                          # r4 = z
+    asm.nop(1)
+    asm.sub_imm(7, 1, 8)                          # a8 = (n_bins / 32) - 1
+    asm.sub_imm(7, 2, 7)                          # a7 = (n_bins / 32) - 2 (lci0 for >= 2 pairs!)
+    asm.nop(4)
+    asm.cmp_eq_zero(8, pr=0)                      # pr0 = (n_bins == 32)
+    asm.nop(2)
+    asm.mov_lci0(7)                               # dist sub_imm(7) = 8 >= 8
+    # Prologue: compute pair 0 products (P0_A=vi4, P1_A=vi5, P0_B=vi6, P1_B=vi7)
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(1, "vi1", mode="s0", unit=1))
+    asm.pkt(ca.enc_vlddw(2, "vi2", mode="s0", unit=0), ca.enc_vlddw(3, "vi3", mode="s0", unit=1))
+    asm.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi1", "vi4"), ca.enc_vlddw(0, "vi10", mode="s0", unit=0))
+    asm.pkt(ca.enc_va_vmpyxp_conj("vi2", "vi3", "vi5"), ca.enc_vlddw(1, "vi11", mode="s0", unit=0))
+    asm.pkt(ca.enc_vlddw(2, "vi8", mode="s0", unit=0), ca.enc_vlddw(3, "vi9", mode="s0", unit=1))
+    asm.vmpyxp_conj("vi10", "vi11", "vi6")
+    asm.vmpyxp_conj("vi8", "vi9", "vi7")
+    asm.br(f"{label}_epi", cc="pr0")
+    asm.nop(2)                                    # dist vi5 -> vadd16 >= 5!
 
+    # Software-pipelined 8 pkts / 32 bins (ZERO NOPs, down from 13 pkts / 32 bins!)
     endl = f"{label}_end"
     asm.bkrep(endl)
-    # Vector A (bins 0..15): load Y0, W0, Y1, W1 -> vi0..vi3
-    asm.vlddw(0, "vi0", mode="s0", unit=1)
-    asm.vlddw(1, "vi1", mode="s0", unit=1)
-    asm.vlddw(2, "vi2", mode="s0", unit=1)
-    asm.vlddw(3, "vi3", mode="s0", unit=1)
-    asm.vmpyxp_conj("vi0", "vi1", "vi4") # vi4 = Y0_A * conj(W0_A) >> 15
-    asm.vmpyxp_conj("vi2", "vi3", "vi5") # vi5 = Y1_A * conj(W1_A) >> 15
-    # Vector B (bins 16..31): load Y0, W0, Y1, W1 -> vi6..vi9 (hides VA->VB latency of A!)
-    asm.vlddw(0, "vi6", mode="s0", unit=1)
-    asm.vlddw(1, "vi7", mode="s0", unit=1)
-    asm.vlddw(2, "vi8", mode="s0", unit=1)
-    asm.vlddw(3, "vi9", mode="s0", unit=1)
-    asm.vmpyxp_conj("vi6", "vi7", "vi10") # vi10 = Y0_B * conj(W0_B) >> 15
-    asm.vmpyxp_conj("vi8", "vi9", "vi11") # vi11 = Y1_B * conj(W1_B) >> 15
-    # Combine A (dist from vi5 = 7 >= 5!) & store A
-    asm.vadd16("vi4", "vi5", "vi4")
-    asm.vstdw("vi4", 4, mode="s0")
-    asm.nop(2)                           # dist(vi11 -> vadd16) = 5!
-    # Combine B & store B
-    asm.vadd16("vi10", "vi11", "vi10")
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(1, "vi1", mode="s0", unit=1))     # pkt 0: cur Y0_A, W0_A
+    asm.pkt(ca.enc_vb_alu("vadd16", "vi4", "vi5", "vi8"), ca.enc_vlddw(2, "vi2", mode="s0", unit=0),
+            ca.enc_vlddw(3, "vi3", mode="s0", unit=1))                                                 # pkt 1: prev Z_A=vi8 || cur Y1_A, W1_A
+    asm.pkt(ca.enc_vstdw("vi8", 4, mode="s0"), ca.enc_va_vmpyxp_conj("vi0", "vi1", "vi4"))            # pkt 2: st prev Z_A || cur P0_A=vi4
+    asm.pkt(ca.enc_vlddw(0, "vi10", mode="s0", unit=0), ca.enc_vlddw(1, "vi11", mode="s0", unit=1))   # pkt 3: cur Y0_B, W0_B
+    asm.pkt(ca.enc_va_vmpyxp_conj("vi2", "vi3", "vi5"), ca.enc_vlddw(2, "vi8", mode="s0", unit=0))    # pkt 4: cur P1_A=vi5 || cur Y1_B
+    asm.pkt(ca.enc_vb_alu("vadd16", "vi6", "vi7", "vi0"), ca.enc_vlddw(3, "vi9", mode="s0", unit=0))  # pkt 5: prev Z_B=vi0 || cur W1_B
+    asm.pkt(ca.enc_vstdw("vi0", 4, mode="s0"), ca.enc_va_vmpyxp_conj("vi10", "vi11", "vi6"))          # pkt 6: st prev Z_B || cur P0_B=vi6
     asm.label(endl)
-    asm.vstdw("vi10", 4, mode="s0")
+    asm.vmpyxp_conj("vi8", "vi9", "vi7")                                                               # pkt 7: cur P1_B=vi7
+    asm.nop(2)
+
+    asm.label(f"{label}_epi")
+    asm.nop(2)                                    # ensure vi7 dist >= 5 on both paths!
+    asm.vadd16("vi4", "vi5", "vi8")
+    asm.vstdw("vi8", 4, mode="s0")
+    asm.vadd16("vi6", "vi7", "vi0")
+    asm.vstdw("vi0", 4, mode="s0")
     asm.nop(2)
     asm.ret()
     asm.nop(2)
@@ -174,10 +223,12 @@ def emit_sub_vshl3_fast(asm: ca.CevaAsm, label: str = "sub_vshl3_fast") -> None:
       a1 = dst_dmem (64B aligned, may equal src_dmem)
       a2 = n_bins   (multiple of 32 >= 32, e.g. 1024)
     """
+    # Single-cycle 16-bit VB.vshiftw{8op,lg}(vc0=+3): 4 pkts / 32 bins = 2.0 pkts/vec!
     asm.label(label)
     asm.mov_d_to_r(0, 0)
     asm.mov_d_to_r(1, 1)
     asm.mov32_r(0x40, "s0")
+    asm.vmovi(3, 0)                      # vc0 = +3 -> exact modular 16-bit << 3!
     asm.shift(2, -5, 3, logical=True)    # a3 = n_bins / 32
     asm.nop(4)
     asm.sub_imm(3, 1, 3)
@@ -188,16 +239,8 @@ def emit_sub_vshl3_fast(asm: ca.CevaAsm, label: str = "sub_vshl3_fast") -> None:
     endl = f"{label}_end"
     asm.bkrep(endl)
     asm.vlddw(0, "vi0", mode="s0", unit=1)
-    asm.vlddw(0, "vi1", mode="s0", unit=1)
-    asm.vadd16("vi0", "vi0", "vi0")      # <<1 (A)
-    asm.vadd16("vi1", "vi1", "vi1")      # <<1 (B)
-    asm.nop(1)                           # dist(A -> A) = 3
-    asm.vadd16("vi0", "vi0", "vi0")      # <<2 (A)
-    asm.vadd16("vi1", "vi1", "vi1")      # <<2 (B)
-    asm.nop(1)                           # dist(A -> A) = 3
-    asm.vadd16("vi0", "vi0", "vi0")      # <<3 (A)
-    asm.vadd16("vi1", "vi1", "vi1")      # <<3 (B)
-    asm.vstdw("vi0", 1, mode="s0")
+    asm.pkt(ca.enc_vb_vshiftw("vi0", 0, "vi0", logical=True), ca.enc_vlddw(0, "vi1", mode="s0", unit=1))
+    asm.pkt(ca.enc_vstdw("vi0", 1, mode="s0"), ca.enc_vb_vshiftw("vi1", 0, "vi1", logical=True))
     asm.label(endl)
     asm.vstdw("vi1", 1, mode="s0")
     asm.nop(2)
@@ -231,20 +274,16 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
     asm.vlbf(1, "vps0")                  # Q15: >> 15
     asm.vlbf(3, "vmsn0")                 # signed vector multiply
 
-    # Load 8 control words from param block at a0 (r5)
+    # Load 8 control words from param block at a0 (r5) via 4x ld2dw
     asm.mov_d_to_r(5, 0)
     asm.nop(2)
-    asm.ldw(5, 1, post_inc=True, unsigned=False)    # a1 = z_mrc_dmem
-    asm.ldw(5, 2, post_inc=True, unsigned=False)    # a2 = nib_out_dmem
-    asm.ldw(5, 3, post_inc=True, unsigned=False)    # a3 = scratch_dmem
-    asm.ldw(5, 4, post_inc=True, unsigned=False)    # a4 = rot_hi_u32
-    asm.ldw(5, 5, post_inc=True, unsigned=False)    # a5 = rot_lo_u32
-    asm.ldw(5, 6, post_inc=True, unsigned=False)    # a6 = thr_i32
-    asm.ldw(5, 7, post_inc=True, unsigned=False)    # a7 = base_f
-    asm.ldw(5, 8, post_inc=False, unsigned=False)   # a8 = drot_32_u32 (0 => 0x00007fff unity)
+    asm.ld2dw(5, 1, mode="inc", unit=0)             # a1 = z_mrc_dmem,  a2 = nib_out_dmem
+    asm.ld2dw(5, 3, mode="inc", unit=0)             # a3 = scratch_dmem, a4 = rot_hi_u32
+    asm.ld2dw(5, 5, mode="inc", unit=0)             # a5 = rot_lo_u32,  a6 = thr_i32
+    asm.ld2dw(5, 7, mode="inc", unit=0)             # a7 = base_f,      a8 = drot_32_u32
     asm.nop(4)
 
-    # Broadcast drot_32_u32 -> scratch[0..15] (unused low 64 B of scratch_dmem, r4 = scratch_dmem)
+    # Broadcast drot_32_u32 -> scratch[0..15] (r4 = scratch_dmem)
     asm.cmp_eq_zero(8, pr=0)
     asm.mov_d_to_r(4, 3)                 # r4 = scratch_dmem (constant pointer to drot_32 vector)
     asm.nop(1)
@@ -264,106 +303,93 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
     asm.nop(2)
     asm.vstdw("vi2", 4, mode="none")     # scratch[0..15] = broadcast(drot_32_u32)
 
-    # Vector constants:
-    #   vc1 = +16, vc2 = -16, vc3 = -31
-    #   vo2 = thr_i32, vo3 = 0xFFFFFFFF
-    #   vi11 = active rot (loaded with rot_hi for Pass 1A, rot_lo for Pass 1B; VA requires vi0..vi11!)
-    asm.vmovi(16, 1)
-    asm.vmovi(-16, 2)
-    asm.vmovi(-31, 3)
-
-    asm.mov_a_to_a(0, 6)                 # thr_i32 -> vo2
+    # Packed 16-bit SIMD slicer constants (bit-exact for ALL int16 including -32768!):
+    #   vc0 = -15, vc1 = -16, vc2 = +16, vc3 = +2
+    #   vo2 = broadcast((thr << 16) | (thr & 0xFFFF))
+    #   vo3 = broadcast(0x00010001)
+    asm.shift(6, 16, 9, logical=True)    # a9 = thr << 16
+    asm.nop(4)
+    asm.shift(9, -16, 10, logical=True)  # a10 = thr & 0xFFFF
+    asm.nop(4)
+    asm.add(9, 10, 0)                    # a0 = (thr << 16) | (thr & 0xFFFF)
     asm.nop(4)
     asm.vmova_a0_vc0()
     asm.nop(2)
     asm.vfill(0, "vo2")
 
-    asm.mov32_d(1, 0)                    # +1 -> vo3 (bit0 = 1 + sr, bit1 = 1 + si)
+    asm.mov32_d(0x00010001, 0)           # {+1, +1} -> vo3
     asm.nop(4)
     asm.vmova_a0_vc0()
     asm.nop(2)
     asm.vfill(0, "vo3")
 
+    asm.vmovi(-16, 1)                    # vc1 = -16
+    asm.vmovi(16, 2)                     # vc2 = +16
+    asm.vmovi(2, 3)                      # vc3 = +2
     asm.mov32_r(0x40, "s0")              # 64 B stride (16 bins / vector)
 
     def _emit_2vec_pass(pass_tag: str, n_pairs: int) -> None:
-        """Process `n_pairs` pairs of 16-bin vectors (32 bins/iter) using vi0..vi5 (A) + vi6..vi10,vo0 (B)."""
+        """
+        Packed 16-bit SIMD derotation + 16-QAM slicer (37 pkts/pair vs 57 pkts/pair!).
+        Uses exact int16 identity: for s = x>>15 in {0,-1}, |x| > thr <=> (thr+s) - (x^s) < 0,
+        which NEVER overflows int16 even at x = -32768!
+        """
+        asm.vmovi(-15, 0)                # vc0 = -15
         asm.mov32_d(n_pairs - 1, 8)
         asm.nop(7)
         asm.mov_lci0(8)
         asm.nop(3)
         endl = f"{label}_vec_{pass_tag}"
         asm.bkrep(endl)
-        # Load & complex-derotate A and B (all operands in vi0..vi11!), then step vi11 *= exp(+j*32*dg)
-        asm.vlddw(0, "vi0", mode="s0", unit=1)
-        asm.vlddw(0, "vi6", mode="s0", unit=1)
-        asm.vlddw(4, "vi2", mode="none", unit=0)      # vi2 = drot_32 (unit=0, r4=scratch_dmem)
-        asm.vmpyxp_conj("vi0", "vi11", "vi1")         # vi1 = z_rot_A
-        asm.vmpyxp_conj("vi6", "vi11", "vi7")         # vi7 = z_rot_B
-        asm.vmpyxp_conj("vi11", "vi2", "vi11")        # vi11 *= conj(drot_32) = exp(+j*32*dg) for next pair!
-        asm.nop(2)                                    # dist(vi1 -> VB) = 5, dist(vi7 -> VB) = 4 -> check!
-        # Sign-extended 32-bit re (vi0/vi6) and im (vi1/vi7)
-        asm.vshift("vi1", 1, "vi0", logical=False)    # vi0 = re_A << 16
-        asm.vshift("vi7", 1, "vi6", logical=False)    # vi6 = re_B << 16
-        asm.vshift("vi1", 2, "vi1", logical=False)    # vi1 = im_A
-        asm.vshift("vi7", 2, "vi7", logical=False)    # vi7 = im_B
-        asm.vshift("vi0", 2, "vi0", logical=False)    # vi0 = re_A
-        asm.vshift("vi6", 2, "vi6", logical=False)    # vi6 = re_B
-        # Sign masks: sr -> vi2/vi8, si -> vi3/vi9
-        asm.vshift("vi1", 3, "vi3", logical=False)    # si_A = im_A >> 31 (0 or -1)
-        asm.vshift("vi7", 3, "vi9", logical=False)    # si_B = im_B >> 31 (0 or -1)
-        asm.vshift("vi0", 3, "vi2", logical=False)    # sr_A = re_A >> 31 (0 or -1)
-        asm.vshift("vi6", 3, "vi8", logical=False)    # sr_B = re_B >> 31 (0 or -1)
-        # Branchless 32-bit abs: |x| = (x ^ s) - s -> vi4/vi10 (|re|), vi5/vo0 (|im|)
-        asm.vxor("vi1", "vi3", "vi5")
-        asm.vxor("vi7", "vi9", "vo0")
-        asm.vxor("vi0", "vi2", "vi4")
-        asm.vxor("vi6", "vi8", "vi10")
-        asm.vsub32("vi5", "vi3", "vi5")               # vi5  = |im_A|
-        asm.vsub32("vo0", "vi9", "vo0")               # vo0  = |im_B|
-        asm.vsub32("vi4", "vi2", "vi4")               # vi4  = |re_A|
-        asm.vsub32("vi10", "vi8", "vi10")             # vi10 = |re_B|
-        # thr - |im| -> vi5/vo0, thr - |re| -> vi4/vi10
-        asm.vsub32("vo2", "vi5", "vi5")
-        asm.vsub32("vo2", "vo0", "vo0")
-        asm.vsub32("vo2", "vi4", "vi4")
-        asm.vsub32("vo2", "vi10", "vi10")
-        # Extract 0/1 bits: bit3/bit2 via logical >> 31; bit1/bit0 via 1 + sign_mask (1 op each!)
-        asm.vshift("vi5", 3, "vi5", logical=True)     # bit3_A (|im| > thr)
-        asm.vshift("vo0", 3, "vo0", logical=True)     # bit3_B
-        asm.vshift("vi4", 3, "vi4", logical=True)     # bit2_A (|re| > thr)
-        asm.vshift("vi10", 3, "vi10", logical=True)   # bit2_B
-        asm.vadd32("vi3", "vo3", "vi3")               # bit1_A = 1 + si_A (im >= 0)
-        asm.vadd32("vi9", "vo3", "vi9")               # bit1_B
-        asm.vadd32("vi2", "vo3", "vi2")               # bit0_A = 1 + sr_A (re >= 0)
-        asm.vadd32("vi8", "vo3", "vi8")               # bit0_B
-        # Parallel 2-bit pair + single-op <<2 nibble combine -> vi5 (A), vo0 (B) (all dist >= 3!)
-        asm.vadd32("vi5", "vi5", "vi5")               # 2*b3_A
-        asm.vadd32("vo0", "vo0", "vo0")               # 2*b3_B
-        asm.vadd32("vi3", "vi3", "vi3")               # 2*b1_A
-        asm.vadd32("vi9", "vi9", "vi9")               # 2*b1_B
-        asm.vadd32("vi5", "vi4", "vi5")               # hi_A = 2*b3 + b2
-        asm.vadd32("vo0", "vi10", "vo0")              # hi_B = 2*b3 + b2
-        asm.vadd32("vi3", "vi2", "vi3")               # lo_A = 2*b1 + b0
-        asm.vadd32("vi9", "vi8", "vi9")               # lo_B = 2*b1 + b0
-        asm.vshift("vi5", 0, "vi5", logical=True)     # hi_A << 2 (vc0 = +2)
-        asm.vshift("vo0", 0, "vo0", logical=True)     # hi_B << 2 (vc0 = +2)
-        asm.nop(1)                                    # dist(vi5 -> vadd32) = 3!
-        asm.vadd32("vi5", "vi3", "vi5")               # nibble A (0..15)
-        asm.vadd32("vo0", "vi9", "vo0")               # nibble B (0..15)
-        asm.vstdw("vi5", 1, mode="s0")
+        # Load & complex-derotate A (vi1) and B (vi7), step vi11 *= exp(+j*32*dg)
+        asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(4, "vi2", mode="none", unit=1))
+        asm.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi11", "vi1"), ca.enc_vlddw(0, "vi6", mode="s0", unit=0))
+        asm.vmpyxp_conj("vi6", "vi11", "vi7")             # vi7 = z_rot_B
+        asm.vmpyxp_conj("vi11", "vi2", "vi11")            # vi11 *= conj(drot_32)
+        asm.nop(2)                                        # dist(vi1 -> VB) = 5!
+        # Packed 16-bit sign masks {sr, si} in {0, -1} (1 cycle/vec via VB.vshiftw!)
+        asm.vshiftw("vi1", 0, "vi3", logical=False)       # 0: vi3 = {sr_A, si_A}
+        asm.vshiftw("vi7", 0, "vi9", logical=False)       # 1: vi9 = {sr_B, si_B}
+        asm.nop(1)                                        # 2: vi3 dist=3 at pkt 3
+        asm.vxor("vi1", "vi3", "vi4")                     # 3: vi4 = A ^ sA
+        asm.vxor("vi7", "vi9", "vi10")                    # 4: vi10 = B ^ sB
+        asm.vadd16("vo2", "vi3", "vi5")                   # 5: vi5 = thr + sA
+        asm.vadd16("vo2", "vi9", "vo0")                   # 6: vo0 = thr + sB
+        asm.vadd16("vi3", "vo3", "vi3")                   # 7: vi3 = {b0_A, b1_A}
+        asm.vsub16("vi5", "vi4", "vi5")                   # 8: vi5 = thr - |A| (sign bit = {b2,b3})
+        asm.vsub16("vo0", "vi10", "vo0")                  # 9: vo0 = thr - |B|
+        asm.vadd16("vi9", "vo3", "vi9")                   # 10: vi9 = {b0_B, b1_B}
+        asm.vshiftw("vi5", 0, "vi5", logical=True)        # 11: vi5 = {b2_A, b3_A} (dist=3!)
+        asm.vshiftw("vo0", 0, "vo0", logical=True)        # 12: vo0 = {b2_B, b3_B}
+        asm.nop(1)                                        # 13
+        asm.vshiftw("vi5", 3, "vi5", logical=True)        # 14: vi5 = {4*b2_A, 4*b3_A} (vc3=+2)
+        asm.vshiftw("vo0", 3, "vo0", logical=True)        # 15: vo0 = {4*b2_B, 4*b3_B}
+        asm.nop(1)                                        # 16
+        asm.vadd16("vi5", "vi3", "vi5")                   # 17: vi5 = {lo=4*b2+b0, hi=4*b3+b1}
+        asm.vadd16("vo0", "vi9", "vo0")                   # 18: vo0 = {lo=4*b2+b0, hi=4*b3+b1}
+        asm.nop(1)                                        # 19
+        # Combine lo16 + 2*hi16 -> 32-bit nibble (lo16 <= 5 -> logical >>15 is EXACT 2*hi16!)
+        asm.vshift("vi5", 0, "vi4", logical=True)         # 20: vi4  = 2*hi_A (vc0=-15)
+        asm.vshift("vo0", 0, "vi10", logical=True)        # 21: vi10 = 2*hi_B (vc0=-15)
+        asm.vshift("vi5", 2, "vi5", logical=True)         # 22: vi5  = lo_A << 16 (vc2=+16)
+        asm.vshift("vo0", 2, "vo0", logical=True)         # 23: vo0  = lo_B << 16 (vc2=+16)
+        asm.nop(1)                                        # 24: vi5 dist=3 at pkt 25
+        asm.vshift("vi5", 1, "vi5", logical=True)         # 25: vi5  = lo_A (vc1=-16)
+        asm.vshift("vo0", 1, "vo0", logical=True)         # 26: vo0  = lo_B (vc1=-16)
+        asm.nop(1)                                        # 27: vi5 dist=3 at pkt 28
+        asm.vadd32("vi5", "vi4", "vi4")                   # 28: vi4  = nibble A (0..15)
+        asm.vadd32("vo0", "vi10", "vo0")                  # 29: vo0  = nibble B (0..15)
+        asm.vstdw("vi4", 1, mode="s0")                    # 30
         asm.label(endl)
-        asm.vstdw("vo0", 1, mode="s0")
+        asm.vstdw("vo0", 1, mode="s0")                    # 31
         asm.nop(2)
 
     # Pass 1A: Positive carriers (bins 0..479 = 30 vecs = 15 pairs) -> scratch[1024..1503] (+4096 B)
-    # Written directly after bin 1023 so scratch[base_f .. base_f+888] is contiguous with ZERO copy!
     asm.mov_a_to_a(0, 4)                 # rot_hi -> vi11
     asm.nop(4)
     asm.vmova_a0_vc0()
     asm.nop(2)
     asm.vfill(0, "vi11")
-    asm.vmovi(2, 0)                      # vc0 = +2 for hi << 2 in _emit_2vec_pass
     asm.mov_d_to_r(0, 1)                 # r0 = z_mrc_dmem + 0
     asm.mov32_d(4096, 9)
     asm.nop(4)
@@ -379,121 +405,216 @@ def emit_sub_ofdm_rot_slice(asm: ca.CevaAsm, label: str = "sub_ofdm_rot_slice") 
     asm.vmova_a0_vc0()
     asm.nop(2)
     asm.vfill(0, "vi11")
-    asm.vmovi(2, 0)                      # vc0 = +2 for hi << 2 in _emit_2vec_pass
     asm.mov32_d(544 * 4, 9)
     asm.nop(4)
-    asm.add(1, 9, 10)                    # a10 = z_mrc_dmem + 2176
-    asm.add(3, 9, 11)                    # a11 = scratch_dmem + 2176
+    asm.pkt(ca.enc_add(1, 9, 10, unit=0), ca.enc_add(3, 9, 11, unit=1))
     asm.nop(4)
     asm.mov_d_to_r(0, 10)                # r0 = &z_mrc[544]
     asm.mov_d_to_r(1, 11)                # r1 = &scratch[544]
     asm.nop(2)
     _emit_2vec_pass("lo", 15)
 
-    # Part 2: Software-pipelined 2-word (16-nibble) zero-wrap packer!
-    #   55 pairs = 110 words (880 carriers) + 1 odd word (8 carriers) + 1 tail carrier (j=888) = 889!
-    #   Pipelining previous Word B's final `bor(12,8) + stw(8)` into the next pair's `ldw(0..7)`
-    #   slashes loop body from 56 -> 48 packets/pair (only 2 NOPs vs 9 NOPs)!
+    # Part 2: Pure-SIMD 32B-aligned vu0||vu1 + VB.vtransdw{4dw,2op} nibble packer (~500 pkts vs ~1850 pkts!)
+    #   base_align = base_f & ~7 (32B aligned!), r = base_f & 7 (0..7 nibbles).
+    #   7 chunks x 16 words = 112 words (896 nibbles >= r + 889) -> W'[0..111] at scratch[0..447] (64B aligned!).
+    asm.shift(7, -3, 8, logical=True)    # a8 = base_f >> 3
+    asm.nop(4)
+    asm.shift(8, 3, 8, logical=True)     # a8 = base_align = base_f & ~7 (multiple of 8 words = 32 B!)
+    asm.nop(4)
+    asm.sub(7, 8, 9)                     # a9 = r = base_f & 7 (0..7)
+    asm.shift(8, 2, 8, logical=True)     # a8 = base_align * 4
+    asm.nop(4)
+    asm.mov32_d(256, 11)                 # a11 = 256 B
+    asm.add(3, 8, 8)                     # a8 = &scratch[base_align] (32B aligned!)
+    asm.mov32_d(6, 10)                   # 7 chunks (lci0 = 6)
+    asm.mov32_r(0x40, "s0")              # s0 = 64 B
+    asm.mov32_r(0x20, "s1")              # s1 = 32 B
+    asm.mov32_r(288, "s2")               # s2 = 288 B (7*32 + 288 = 512 B/chunk!)
+    asm.vmovi(4, 0)                      # vc0 = +4
+    asm.vmovi(8, 1)                      # vc1 = +8
+    asm.vmovi(16, 2)                     # vc2 = +16
+    asm.add(8, 11, 11)                   # a11 = &scratch[base_align] + 256 (32B aligned!)
+    asm.mov_d_to_r(2, 8)                 # r2 = &scratch[base_align]
+    asm.mov_d_to_r(4, 3)                 # r4 = &scratch[0] (64B aligned W'[0..111]!)
+    asm.mov_lci0(10)
+    asm.nop(2)
+    asm.mov_d_to_r(3, 11)                # r3 = &scratch[base_align] + 256 (a11 dist=5!)
+    asm.nop(2)
+
+    # Stage 2A: 7 chunks x 36 pkts = 252 pkts -> W'[0..111] in scratch[0..447]
+    pack_simd_end = f"{label}_psimd_end"
+    asm.bkrep(pack_simd_end)
+    for k in range(7):
+        asm.pkt(ca.enc_vlddw(2, f"vi{k}", mode="s1", unit=0, vu=0),
+                ca.enc_vlddw(3, f"vi{k}", mode="s1", unit=1, vu=1))
+    asm.pkt(ca.enc_vlddw(2, "vi7", mode="s2", unit=0, vu=0),
+            ca.enc_vlddw(3, "vi7", mode="s2", unit=1, vu=1))
+    asm.vtransdw(0, 1, 2, 3, 0, "vi8",  "vi9",  0)
+    asm.vtransdw(0, 1, 2, 3, 2, "vi10", "vi11", 0)
+    asm.vtransdw(0, 1, 2, 3, 4, "vo0",  "vo1",  0)
+    asm.vtransdw(0, 1, 2, 3, 6, "vo2",  "vo3",  0)
+    asm.vtransdw(4, 5, 6, 7, 0, "vi8",  "vi9",  1)   # vi8=n0, vi9=n1
+    asm.vtransdw(4, 5, 6, 7, 2, "vi10", "vi11", 1)   # vi10=n2, vi11=n3
+    asm.vtransdw(4, 5, 6, 7, 4, "vo0",  "vo1",  1)   # vo0=n4, vo1=n5
+    asm.vtransdw(4, 5, 6, 7, 6, "vo2",  "vo3",  1)   # vo2=n6, vo3=n7
+    asm.vshift("vi9",  0, "vi9",  logical=True)      # n1 << 4
+    asm.vshift("vi11", 0, "vi11", logical=True)      # n3 << 4
+    asm.vshift("vo1",  0, "vo1",  logical=True)      # n5 << 4
+    asm.vshift("vo3",  0, "vo3",  logical=True)      # n7 << 4
+    asm.vadd32("vi8",  "vi9",  "vi8")                # p01
+    asm.vadd32("vi10", "vi11", "vi10")               # p23
+    asm.vadd32("vo2",  "vo3",  "vo2")                # p67
+    asm.vadd32("vo0",  "vo1",  "vo0")                # p45
+    asm.vshift("vi10", 1, "vi10", logical=True)      # p23 << 8
+    asm.vshift("vo2",  1, "vo2",  logical=True)      # p67 << 8
+    asm.nop(1)                                       # vi10 dist=3
+    asm.vadd32("vi8",  "vi10", "vi8")                # q03
+    asm.vadd32("vo0",  "vo2",  "vo0")                # q47
+    asm.nop(2)                                       # vo0 dist=3
+    asm.vshift("vo0",  2, "vo0",  logical=True)      # q47 << 16
+    asm.nop(2)                                       # vo0 dist=3
+    asm.vadd32("vi8",  "vo0",  "vi8")                # W'[16c..16c+15]
+    asm.label(pack_simd_end)
+    asm.vstdw("vi8", 4, mode="s0")
+    asm.nop(2)
+
+    # Stage 2B: 4*r-bit funnel shift + 4B-aligned output to nib_out_dmem (a2), Word 111 &= 0xF!
+    asm.cmp_eq_zero(9, pr=0)             # pr0 = (r == 0)
     asm.mov_d_to_r(1, 2)                 # r1 = nib_out_dmem
-    asm.shift(7, 2, 7, logical=True)     # a7 = base_f * 4
-    asm.nop(4)
-    asm.add(3, 7, 7)                     # a7 = &scratch[base_f]
-    asm.mov32_d(53, 9)                   # 54 pipelined iterations after 1 prologue pair = 55 pairs!
-    asm.nop(4)
-    asm.mov_d_to_r(2, 7)                 # r2 = &scratch[base_f]
+    asm.mov32_d(0, 12)                   # a12 = 0
+    asm.br(f"{label}_r0", cc="pr0")
     asm.nop(2)
-    asm.mov_lci0(9)
+
+    # Path r > 0: SIMD lo = W' >>> (4*r) -> scratch[512..959], hi = W' << (32-4*r) -> scratch[0..447]
+    asm.shift(9, 2, 10, logical=True)    # a10 = 4*r
+    asm.mov32_d(32, 11)
+    asm.mov32_d(512, 13)
+    asm.nop(2)
+    asm.pkt(ca.enc_sub(12, 10, 0, unit=0), ca.enc_sub(11, 10, 11, unit=1))  # a0=-4*r, a11=32-4*r
+    asm.add(3, 13, 13)                   # a13 = scratch + 512 (lo buf, 64B aligned!)
+    asm.mov32_d(6, 14)                   # lci0 = 6 (7 vecs)
     asm.nop(3)
-
-    # Prologue (Pair 0): compute & store Word A0; leave B0[0..3] in a8 and B0[4..7] in a12
-    for r in range(8):
-        asm.ldw(2, r, post_inc=True, unsigned=False)
-    for i in range(1, 8):
-        asm.shift(i, i * 4, i, logical=True)
-    for r in range(8, 16):
-        asm.ldw(2, r, post_inc=True, unsigned=False)
-    asm.bor(1, 0)
-    asm.bor(3, 2)
-    asm.bor(5, 4)
-    asm.bor(7, 6)
-    for i in range(1, 8):
-        asm.shift(8 + i, i * 4, 8 + i, logical=True)
-    asm.bor(2, 0)
-    asm.bor(6, 4)
-    asm.bor(9, 8)
-    asm.bor(11, 10)
-    asm.bor(13, 12)
-    asm.bor(15, 14)
-    asm.bor(4, 0)                        # a0 = Word A0
-    asm.nop(1)
-    asm.bor(10, 8)                       # a8 = B0[0..3]
-    asm.nop(1)
-    asm.bor(14, 12)                      # a12 = B0[4..7]
-    asm.stw(0, 1, post_inc=True)         # *nib_out++ = Word A0 (dist from bor 4,0 = 5!)
-
-    # Steady-state pipelined loop (54 pairs: completes prev Word B while packing current Word A & B!)
-    pack2_end = f"{label}_pack2_end"
-    asm.bkrep(pack2_end)
-    for r in range(5):
-        asm.ldw(2, r, post_inc=True, unsigned=False)
-    asm.bor(12, 8)                       # a8 = prev Word B (dist from prev bor 14,12 >= 7!)
-    for r in range(5, 8):
-        asm.ldw(2, r, post_inc=True, unsigned=False)
-    asm.shift(1, 4, 1, logical=True)
-    asm.shift(2, 8, 2, logical=True)
-    asm.stw(8, 1, post_inc=True)         # *nib_out++ = prev Word B (dist from bor 12,8 = 6!)
-    for i in range(3, 8):
-        asm.shift(i, i * 4, i, logical=True)
-    for r in range(8, 16):
-        asm.ldw(2, r, post_inc=True, unsigned=False)
-    asm.bor(1, 0)
-    asm.bor(3, 2)
-    asm.bor(5, 4)
-    asm.bor(7, 6)
-    for i in range(1, 8):
-        asm.shift(8 + i, i * 4, 8 + i, logical=True)
-    asm.bor(2, 0)                        # a0 = A[0..3]
-    asm.bor(6, 4)                        # a4 = A[4..7]
-    asm.bor(9, 8)
-    asm.bor(11, 10)
-    asm.bor(13, 12)
-    asm.bor(15, 14)
-    asm.bor(4, 0)                        # a0 = Word A (dist from bor 6,4 = 5!)
-    asm.nop(1)
-    asm.bor(10, 8)                       # a8 = B[0..3] (dist from bor 11,10 = 5!)
-    asm.nop(1)
-    asm.bor(14, 12)                      # a12 = B[4..7] (dist from bor 15,14 = 5!)
-    asm.label(pack2_end)
-    asm.stw(0, 1, post_inc=True)         # *nib_out++ = Word A (dist from bor 4,0 = 5!)
-    asm.nop(4)
-    asm.bor(12, 8)                       # Epilogue: final Word B (Pair 54)
-    asm.nop(4)
-    asm.stw(8, 1, post_inc=True)         # *nib_out++ = Word B54
+    asm.vmova_a0_vc0()                   # vc0 = -4*r
+    asm.mov_d_to_r(0, 3)                 # r0 = scratch + 0 (W')
+    asm.mov_d_to_r(2, 13)                # r2 = scratch + 512 (lo)
+    asm.mov_lci0(14)                     # a14 dist = 7 >= 7!
+    asm.nop(3)
+    lo_end = f"{label}_lo_end"
+    asm.bkrep(lo_end)
+    asm.vlddw(0, "vi0", mode="s0", unit=1)
+    asm.vshift("vi0", 0, "vi0", logical=True)
+    asm.label(lo_end)
+    asm.vstdw("vi0", 2, mode="s0")
     asm.nop(2)
 
-    # Word 110 (carriers j = 880..887)
-    for r in range(8):
-        asm.ldw(2, r, post_inc=True, unsigned=False)
-    for i in range(1, 8):
-        asm.shift(i, i * 4, i, logical=True)
-    asm.bor(1, 0)
-    asm.bor(3, 2)
-    asm.bor(5, 4)
+    asm.mov_a_to_a(0, 11)                # a0 = 32 - 4*r
+    asm.mov_d_to_r(0, 3)                 # r0 = scratch + 0 (W')
+    asm.mov_d_to_r(2, 3)                 # r2 = scratch + 0 (hi, in-place!)
+    asm.mov_lci0(14)
     asm.nop(1)
-    asm.bor(7, 6)
-    asm.nop(1)
-    asm.bor(2, 0)
+    asm.vmova_a0_vc0()                   # vc0 = 32 - 4*r
+    asm.nop(3)
+    hi_end = f"{label}_hi_end"
+    asm.bkrep(hi_end)
+    asm.vlddw(0, "vi0", mode="s0", unit=1)
+    asm.vshift("vi0", 0, "vi0", logical=True)
+    asm.label(hi_end)
+    asm.vstdw("vi0", 2, mode="s0")
     asm.nop(2)
-    asm.bor(6, 4)
-    asm.nop(4)
-    asm.bor(4, 0)
-    asm.nop(4)
-    asm.stw(0, 1, post_inc=True)
+    asm.stw_2cell(12, 2, post_inc=False) # hi[112] = 0 (at scratch + 448!)
 
-    # Word 111: final carrier j = 888 (low nibble, upper 7 nibbles = 0)
-    asm.ldw(2, 5, post_inc=False, unsigned=False)
+    # Combine W[i] = lo[i] + hi[i+1] for i=0..110 (4-word pipelined, 9 pkts/4 words!), W[111] = lo[111] & 0xF
+    asm.add_imm(3, 4, 14)                # a14 = &hi[1] = scratch + 4
+    asm.mov32_d(25, 15)                  # 26 pipelined quads after 1 prologue quad = 27 quads = 108 words!
+    asm.mov_d_to_r(2, 13)                # r2 = &lo[0]
     asm.nop(4)
-    asm.stw(5, 1, post_inc=True)
+    asm.mov_d_to_r(3, 14)                # r3 = &hi[1] (a14 dist=6 >= 4)
+    asm.mov_lci0(15)                     # a15 dist=7 >= 7!
+    asm.nop(3)
+    # Prologue quad (Words 0..3 -> a12..a15)
+    asm.pkt(ca.enc_ldw(2, 4, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 8, post_inc=True, unsigned=False, unit=1))
+    asm.pkt(ca.enc_ldw(2, 5, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 9, post_inc=True, unsigned=False, unit=1))
+    asm.pkt(ca.enc_ldw(2, 6, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 10, post_inc=True, unsigned=False, unit=1))
+    asm.pkt(ca.enc_ldw(2, 7, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 11, post_inc=True, unsigned=False, unit=1))
+    asm.nop(2)
+    asm.pkt(ca.enc_add(4, 8, 12, unit=0), ca.enc_add(5, 9, 13, unit=1))
+    asm.nop(1)                           # dist a7,a11 = 5!
+    asm.pkt(ca.enc_add(6, 10, 14, unit=0), ca.enc_add(7, 11, 15, unit=1))
+    asm.nop(2)                           # dist a12..a15 >= 5 at pkt 4!
+    comb_end = f"{label}_comb_end"
+    asm.bkrep(comb_end)
+    asm.pkt(ca.enc_ldw(2, 4, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 8, post_inc=True, unsigned=False, unit=1))   # 0
+    asm.pkt(ca.enc_ldw(2, 5, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 9, post_inc=True, unsigned=False, unit=1))   # 1
+    asm.pkt(ca.enc_ldw(2, 6, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 10, post_inc=True, unsigned=False, unit=1))  # 2
+    asm.pkt(ca.enc_ldw(2, 7, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 11, post_inc=True, unsigned=False, unit=1))  # 3
+    asm.stw_2cell(12, 1, post_inc=True)                                                                                         # 4
+    asm.stw_2cell(13, 1, post_inc=True)                                                                                         # 5
+    asm.pkt(ca.enc_stw_2cell(14, 1, post_inc=True), ca.enc_add(4, 8, 12, unit=0), ca.enc_add(5, 9, 13, unit=1))                 # 6
+    asm.stw_2cell(15, 1, post_inc=True)                                                                                         # 7
+    asm.label(comb_end)
+    asm.pkt(ca.enc_add(6, 10, 14, unit=0), ca.enc_add(7, 11, 15, unit=1))                                                       # 8
+    asm.nop(2)
+    # Epilogue: store Quad 26 (Words 104..107) + Words 108..110 + masked Word 111!
+    asm.pkt(ca.enc_ldw(2, 4, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 8, post_inc=True, unsigned=False, unit=1))
+    asm.pkt(ca.enc_ldw(2, 5, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 9, post_inc=True, unsigned=False, unit=1))
+    asm.pkt(ca.enc_ldw(2, 6, post_inc=True, unsigned=False, unit=0), ca.enc_ldw(3, 10, post_inc=True, unsigned=False, unit=1))
+    asm.ldw(2, 7, post_inc=True, unsigned=False)    # lo[111]
+    asm.stw_2cell(12, 1, post_inc=True)             # W[104]
+    asm.stw_2cell(13, 1, post_inc=True)             # W[105]
+    asm.pkt(ca.enc_stw_2cell(14, 1, post_inc=True), ca.enc_add(4, 8, 12, unit=0), ca.enc_add(5, 9, 13, unit=1))
+    asm.pkt(ca.enc_stw_2cell(15, 1, post_inc=True), ca.enc_add(6, 10, 14, unit=0))
+    asm.shift(7, 28, 15, logical=True)              # isolate low nibble of lo[111] (a7 dist=5!)
+    asm.nop(4)
+    asm.shift(15, -28, 15, logical=True)            # W[111] = lo[111] & 0xF (zeroes trailing 7 nibbles!)
+    asm.stw_2cell(12, 1, post_inc=True)             # W[108]
+    asm.stw_2cell(13, 1, post_inc=True)             # W[109]
+    asm.stw_2cell(14, 1, post_inc=True)             # W[110]
+    asm.nop(2)                                      # a15 dist = 5!
+    asm.stw_2cell(15, 1, post_inc=True)             # W[111]
+    asm.br(f"{label}_done")
+    asm.nop(2)
+
+    # Path r == 0: W'[0..111] at scratch[0..447] already nibble-aligned! Fast 4B-safe copy + mask Word 111
+    asm.label(f"{label}_r0")
+    asm.mov_d_to_r(2, 3)                 # r2 = scratch + 0 (64B aligned -> safe for ld2dw!)
+    asm.mov32_d(12, 15)                  # 13 iters x 8 words = 104 words + 8-word epilogue = 112 words!
+    asm.nop(6)
+    asm.mov_lci0(15)
+    asm.nop(3)
+    asm.ld2dw(2, 4, mode="inc", unit=0)  # Preload Words 0..3
+    asm.ld2dw(2, 6, mode="inc", unit=0)
+    asm.nop(3)
+    r0_end = f"{label}_r0_end"
+    asm.bkrep(r0_end)
+    asm.pkt(ca.enc_stw_2cell(4, 1, post_inc=True), ca.enc_ld2dw(2, 8, mode="inc", unit=1))
+    asm.pkt(ca.enc_stw_2cell(5, 1, post_inc=True), ca.enc_ld2dw(2, 10, mode="inc", unit=1))
+    asm.stw_2cell(6, 1, post_inc=True)
+    asm.stw_2cell(7, 1, post_inc=True)
+    asm.nop(1)                           # a8,a9 dist=5
+    asm.pkt(ca.enc_stw_2cell(8, 1, post_inc=True), ca.enc_ld2dw(2, 4, mode="inc", unit=1))
+    asm.pkt(ca.enc_stw_2cell(9, 1, post_inc=True), ca.enc_ld2dw(2, 6, mode="inc", unit=1))
+    asm.stw_2cell(10, 1, post_inc=True)
+    asm.stw_2cell(11, 1, post_inc=True)
+    asm.label(r0_end)
+    asm.nop(1)                           # a4,a5 dist=5!
+    asm.nop(2)
+    # Epilogue: store Words 104..107 (already in a4..a7), load Words 108..111, mask Word 111 &= 0xF!
+    asm.pkt(ca.enc_stw_2cell(4, 1, post_inc=True), ca.enc_ld2dw(2, 8, mode="inc", unit=1))
+    asm.pkt(ca.enc_stw_2cell(5, 1, post_inc=True), ca.enc_ld2dw(2, 10, mode="inc", unit=1))
+    asm.stw_2cell(6, 1, post_inc=True)
+    asm.stw_2cell(7, 1, post_inc=True)
+    asm.nop(2)                           # a11 dist=5!
+    asm.shift(11, 28, 11, logical=True)  # isolate low nibble of Word 111
+    asm.stw_2cell(8, 1, post_inc=True)   # Word 108
+    asm.stw_2cell(9, 1, post_inc=True)   # Word 109
+    asm.stw_2cell(10, 1, post_inc=True)  # Word 110
+    asm.nop(1)                           # a11 dist = 5!
+    asm.shift(11, -28, 11, logical=True) # Word 111 &= 0xF (zero trailing 7 nibbles!)
+    asm.nop(4)                           # a11 dist = 5!
+    asm.stw_2cell(11, 1, post_inc=True)  # Word 111
+
+    asm.label(f"{label}_done")
+    asm.mov32_r(0x40, "s0")              # restore standard s0 = 64 B!
     asm.nop(2)
     asm.ret()
     asm.nop(2)
@@ -529,12 +650,15 @@ def emit_sub_ofdm_nco_mix_2ant(asm: ca.CevaAsm, label: str = "sub_ofdm_nco_mix_2
     asm.label(label)
     asm.vlbf(1, "vps0")                  # Q15: >> 15
     asm.vlbf(3, "vmsn0")                 # signed vector multiply
-    asm.mov32_r(0x40, "s0")              # 64 B vector stride (8 dual-ant samples / vec)
+    asm.mov32_r(0x40, "s0")              # 64 B vector stride (LS0.vstdw +s0)
+    asm.mov32_r(0x80, "s1")              # 128 B dual-load stride (even/odd vecs via LS0/LS1!)
 
-    asm.mov_d_to_r(0, 0)                 # r0 = raw_2ant_dmem (read ptr)
-    asm.mov_d_to_r(1, 0)                 # r1 = raw_2ant_dmem (write ptr)
+    asm.mov_d_to_r(0, 0)                 # r0 = raw_2ant_dmem + 0  (even vecs read)
+    asm.mov_d_to_r(1, 0)                 # r1 = raw_2ant_dmem + 0  (write ptr)
     asm.mov_d_to_r(2, 1)                 # r2 = vbase_dmem
-    asm.nop(2)
+    asm.add_imm(0, 64, 5)                # a5 = raw_2ant_dmem + 64 (odd vecs read)
+    asm.nop(3)
+    asm.mov_d_to_r(3, 5)                 # r3 = raw_2ant_dmem + 64
 
     # Load vbase0 (+0x00) -> vi6, vbase1 (+0x40) -> vi7
     asm.vlddw(2, "vi6", mode="s0", unit=0)
@@ -553,30 +677,41 @@ def emit_sub_ofdm_nco_mix_2ant(asm: ca.CevaAsm, label: str = "sub_ofdm_nco_mix_2
     asm.nop(2)
     asm.vfill(0, "vi9")
 
-    # Initial rotating phasors:
-    #   vi10 = vbase0 * conj(rot0) = exp(+j * (phi_0 + (0..7)*dphi))
-    #   vi11 = vbase1 * conj(rot0) = exp(+j * (phi_0 + (8..15)*dphi))
+    # Double-pumped rotating phasors stepped by step32 = step16^2 (via VA.vmpyxp!) -> ZERO VA dependency stalls!
+    #   vi10 = ph0a = vbase0 * conj(rot0)
+    #   vi11 = ph1a = vbase1 * conj(rot0)
+    #   vi8  = ph0b = ph0a   * conj(step16)
+    #   vi7  = ph1b = ph1a   * conj(step16)
+    #   vi6  = step32 = step16 * step16 (non-conj VA.vmpyxp -> half the phase rounding error!)
     asm.nop(2)
-    asm.vmpyxp_conj("vi6", "vi8", "vi10")
-    asm.vmpyxp_conj("vi7", "vi8", "vi11")
-    asm.mov32_d(63, 4)                   # 64 iters x 2 vecs = 128 vecs = 1024 dual-ant samples
-    asm.nop(7)
-    asm.mov_lci0(4)
-    asm.nop(3)
+    asm.vmpyxp_conj("vi6", "vi8", "vi10")            # pkt 0: ph0a
+    asm.vmpyxp_conj("vi7", "vi8", "vi11")            # pkt 1: ph1a
+    asm.vmpyxp("vi9", "vi9", "vi6", conj=False)      # pkt 2: step32 = step16^2 (non-conj, max re = 32766)
+    asm.vmovi(1, 0)                                  # pkt 3: vc0 = 0x00000001 ({re=+1, im=0})
+    asm.mov32_d(31, 4)                               # pkt 4: 32 iters x 4 vecs = 128 vecs = 1024 dual-ant samples!
+    asm.vmpyxp_conj("vi10", "vi9", "vi8")            # pkt 5: ph0b
+    asm.pkt(ca.enc_va_vmpyxp_conj("vi11", "vi9", "vi7"), ca.enc_vb_vfill(0, "vi0"))  # pkt 6: ph1b || vi0={+1,0}
+    asm.nop(2)                                       # pkt 7..8: vi0 dist=3, vi6 dist=7 at pkt 9!
+    asm.vadd16("vi6", "vi0", "vi6")                  # pkt 9: round step32.re (+1 LSB, never overflows 32767!)
+    asm.nop(1)                                       # pkt 10: a4 dist=7 at pkt 11!
+    asm.mov_lci0(4)                                  # pkt 11
+    asm.nop(3)                                       # dist vi7 >= 9, vi6 >= 6, mov_lci0 -> bkrep = 4!
 
     endl = f"{label}_end"
     asm.bkrep(endl)
-    asm.vlddw(0, "vi0", mode="s0", unit=1)
-    asm.vlddw(0, "vi1", mode="s0", unit=1)
-    asm.nop(2)
-    asm.vmpyxp_conj("vi0", "vi10", "vi2")
-    asm.vmpyxp_conj("vi1", "vi11", "vi3")
-    asm.vmpyxp_conj("vi10", "vi9", "vi10")
-    asm.vmpyxp_conj("vi11", "vi9", "vi11")
-    asm.nop(1)
-    asm.vstdw("vi2", 1, mode="s0")
+    # 4-vec VLIW loop with double-pumped phasors: 11 pkts / 4 vecs (ZERO NOPs, down from 14 pkts!)
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s1", unit=0), ca.enc_vlddw(3, "vi3", mode="s1", unit=1))     # pkt 0: even0, odd0
+    asm.pkt(ca.enc_va_vmpyxp_conj("vi2", "vi10", "vi0"), ca.enc_vlddw(0, "vi1", mode="s1", unit=0))   # pkt 1: out0=vi0 || even1=vi1
+    asm.pkt(ca.enc_va_vmpyxp_conj("vi3", "vi11", "vi4"), ca.enc_vlddw(3, "vi5", mode="s1", unit=0))   # pkt 2: out1=vi4 || odd1=vi5
+    asm.vmpyxp_conj("vi10", "vi6", "vi10")                                                             # pkt 3: step ph0a
+    asm.vmpyxp_conj("vi11", "vi6", "vi11")                                                             # pkt 4: step ph1a
+    asm.pkt(ca.enc_vstdw("vi0", 1, mode="s0"), ca.enc_va_vmpyxp_conj("vi1", "vi8", "vi2"))            # pkt 5: st out0 (dist=4!) || out2=vi2
+    asm.pkt(ca.enc_vstdw("vi4", 1, mode="s0"), ca.enc_va_vmpyxp_conj("vi5", "vi7", "vi3"))            # pkt 6: st out1 (dist=4!) || out3=vi3
+    asm.vmpyxp_conj("vi8",  "vi6", "vi8")                                                              # pkt 7: step ph0b
+    asm.vmpyxp_conj("vi7",  "vi6", "vi7")                                                              # pkt 8: step ph1b
+    asm.vstdw("vi2", 1, mode="s0")                                                                     # pkt 9: st out2 (dist=4!)
     asm.label(endl)
-    asm.vstdw("vi3", 1, mode="s0")
+    asm.vstdw("vi3", 1, mode="s0")                                                                     # pkt 10: st out3 (dist=4!)
     asm.nop(2)
     asm.ret()
     asm.nop(2)
@@ -764,7 +899,7 @@ def verify_ofdm_kernels() -> None:
     drot_32 = (int(round(math.cos(drot_ang) * 32767.0)), int(round(-math.sin(drot_ang) * 32767.0)))
     drot_u32 = (drot_32[0] & 0xFFFF) | ((drot_32[1] & 0xFFFF) << 16)
 
-    for sh in (-6, 0, +6):
+    for sh in (-6, -5, 0, +6):
         base_f = (1 + sh - 444) & 1023
         for test_drot, test_u32 in (((32767, 0), 0), (drot_32, drot_u32)):
             sim2 = cs.CevaSim(words2, base_addr=0x000002D0, strict_timing=True)
