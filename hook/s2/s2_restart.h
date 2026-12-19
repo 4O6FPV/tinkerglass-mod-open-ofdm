@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * s2_restart.h — Standalone stream catch-up, skip-ahead, and keep-shift helpers.
- * Ported from lukdmine/tinkerglass-hdzero (users/lukdmine/hdzero-dsp).
+ * Ported from lukdmine's Sparrow2 DSP tracking work.
  */
 #ifndef S2_RESTART_H
 #define S2_RESTART_H

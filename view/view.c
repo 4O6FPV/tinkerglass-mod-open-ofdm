@@ -2,17 +2,18 @@
 /*
  * open_ofdm_view — OpenOFDM 5.8 GHz digital FPV receiver & band scanner for DJI Goggles 3 (tinkerglass).
  *
+ * All RF/OFDM demodulation runs strictly on the Sparrow2 radio (AP + CP/L1C + clean-room CEVA-XC DSP),
+ * streaming compact 480 B/symbol packets over USB 3.0 (1209:5332). The E3T host handles only thin frame
+ * assembly, Viterbi OSD, row-streaming NEON IDCT + 16:9 upscale, 100 Hz beam-raced VIDEO0 display, and HUD.
+ *
  * Modes:
  *   open_ofdm_view -f <mhz> [--band narrow|wide] [--gain <db>] [--osd 0|1]
- *       Opens a full-screen VIDEO0 display immediately, loads the Sparrow2 receive hook,
- *       tunes to <mhz>, streams 20.48 MS/s IQ44, decodes OpenOFDM OFDM to NV12, and listens
- *       to BACK (exit) and UP/DOWN (step OpenOFDM channels live).
  *   open_ofdm_view scan [--gain <db>] [--out <scan-results.txt>]
- *       Sweeps every OpenOFDM channel the Sparrow2 can tune (ofdm_channels.h), measures RF power & OpenOFDM
- *       OFDM cyclic-prefix correlation, and writes scan-results.txt.
- *   open_ofdm_view --replay <file.cs16 | OFDM_DUMP file> [--rate <hz>] [--band narrow|wide] [--offset <hz>] [--ppm <out.ppm>]
- *       A file of the radio's frames (OFDM_DUMP=<file> on a live run, or test_ofdm_e2e's) goes the live path.
- *   open_ofdm_view load <hook.bin> | stock
+ *   open_ofdm_view live-eval -f <mhz> [--sec S] [--video0] [--save-best/mid/worst ...]
+ *   open_ofdm_view demod-batch <file.iq> [--ant1|--ant2] [--live-fe] -o <out.s2sym|->
+ *   open_ofdm_view --replay <file.s2sym|-> [--band narrow|wide] [--qa] [--video0] [--ppm <out.ppm>]
+ *   open_ofdm_view dsp-test
+ *   open_ofdm_view load-s2 <ap.bin> <cp.bin> | load-s2-lite <ap.bin> <l1c.bin> | stock
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -38,22 +39,28 @@
 #include "tg_open_ofdm_contract.h"
 #include "tg_status.h"
 
+#include "beam.h"
+#include "hud.h"
+#include "later.h"
+#include "load.h"
 #include "ofdm_blocks.h"
 #include "ofdm_channels.h"
 #include "ofdm_frontend.h"
 #include "ofdm_hud.h"
-#include "ofdm_iq.h"
 #include "ofdm_nv12_qa.h"
-#include "hud.h"
-#include "later.h"
-#include "load.h"
-#include "radio.h"
+#include "picstream.h"
+#include "rec_switch.h"
 #include "s2_radio.h"
 #include "screen.h"
 #include "settings.h"
+#include "upscale.h"
 #include "../hook/dsp_offload.h"
 
+#define S2_RATE_WIDE   27000000u
+#define S2_RATE_NARROW 17000000u
+
 static volatile int g_stop = 0;
+static volatile int g_keys_quit = 0;
 static volatile int g_ch_delta = 0;
 
 static void on_sig(int sig) {
@@ -96,7 +103,7 @@ static void *key_thread(void *arg) {
     if (fd_b >= 0) { pfds[nfds].fd = fd_b; pfds[nfds].events = POLLIN; nfds++; }
     if (fd_u >= 0 && fd_u != fd_b) { pfds[nfds].fd = fd_u; pfds[nfds].events = POLLIN; nfds++; }
 
-    while (!g_stop && nfds > 0) {
+    while (!g_stop && !g_keys_quit && nfds > 0) {
         if (poll(pfds, (nfds_t)nfds, 150) <= 0) continue;
         for (int k = 0; k < nfds; k++) {
             if (!(pfds[k].revents & POLLIN)) continue;
@@ -121,10 +128,13 @@ static void keys_start(void) {
 }
 
 static void keys_stop(void) {
-    if (g_key_started) { pthread_join(g_key_th, NULL); g_key_started = 0; }
+    if (g_key_started) { g_keys_quit = 1; pthread_join(g_key_th, NULL); g_key_started = 0; g_keys_quit = 0; }
 }
 
-/* ---- Status file for tinkerglass console Home ---- */
+/* ---- Status file for tinkerglass console Home & DVR AUX switch ---- */
+static int g_rec_by_osd = 0;                               /* setting: anybody's picture could carry the sign */
+static rec_switch_t g_rec_switch = { -1, -1, 0 };          /* main thread: pilot's record switch (entry.c reads it) */
+
 static void write_home_status(const char *tone, const char *value, const char *detail,
                               const char *short_word, int level) {
     const char *run_dir = getenv("TG_RUN_DIR");
@@ -133,30 +143,29 @@ static void write_home_status(const char *tone, const char *value, const char *d
     snprintf(path, sizeof path, "%s/status", run_dir);
     tg_status_self(self, sizeof self);
     snprintf(body, sizeof body,
-             "%stone=%s\nvalue=%s\ndetail=%s\nshort=%s\nlevel=%d\npill=signal %s - %d\nhud_battery=%d\n",
-             self, tone, value, detail, short_word, level, tone, level, hud_battery_known());
+             "%stone=%s\nvalue=%s\ndetail=%s\nshort=%s\nlevel=%d\npill=signal %s - %d\nhud_battery=%d\nrecord=%d\n",
+             self, tone, value, detail, short_word, level, tone, level, hud_battery_known(), g_rec_switch.is);
     if (g_later.running) later(LATER_STATUS, path, body);
     else tg_status_store(path, body);
 }
 
 /* ---- Live screen helper ---- */
 typedef struct {
-    int      screen_w, screen_h;
-    int      screen_ok;
-    pthread_mutex_t screen_mu;
-    int      freq_mhz;
-    ofdm_band_t band;
-    ofdm_frontend_t *fe;             /* of the current tune; on_live_frame runs on its worker */
-    uint64_t shown_frames;
-    uint64_t last_frame_us;
-    uint64_t tuned_us;
+    int              screen_w, screen_h;
+    int              screen_ok;
+    pthread_mutex_t  screen_mu;
+    int              freq_mhz;
+    ofdm_band_t      band;
+    ofdm_frontend_t *fe;
+    uint64_t         shown_frames;
+    uint64_t         last_frame_us;
+    uint64_t         tuned_us;
 } live_ctx_t;
 
-/* What the status screen shows besides its headline; NULL before the stream runs */
 typedef struct {
     int      gain_db;
     uint32_t peak;
-    int      sync, locked, video; /* acquisition steps reached */
+    int      sync, locked, video;
     double   evm_db, cp;
 } live_info_t;
 
@@ -164,18 +173,19 @@ static int link_bars(double evm_db) {
     return evm_db < -16.5 ? 4 : evm_db < -13.5 ? 3 : evm_db < -10.5 ? 2 : 1;
 }
 
-/* Rough input level: same scale as the scan's estimate */
 static int est_dbm(uint32_t peak, int gain_db) {
     return (int)(-95.0 + 20.0 * log10(peak > 1u ? (double)peak : 1.0) - (double)gain_db);
 }
 
-/* Lock-free snapshot read every 200 ms by the HUD overlay thread (single writer: run_live loop). */
-static uint64_t g_hud_word;   /* peak (0..15) | (gain+128)<<16 | ant<<24 | locked<<26 | mode_id<<28 */
+/* Lock-free snapshot read every 200 ms by the HUD overlay thread. */
+static uint64_t g_hud_word;   /* peak (0..15) | (gain+128)<<16 | ant_mask<<24 | locked<<28 | mode_id<<29 */
 static int      g_hud_evm10;
 static int      g_hud_ch_idx = -1;
 static uint32_t g_hud_ant_pwr[4];
 static int      g_show_osd = 1;
 static int      g_diversity = 1;
+static int      g_aspect = 0;      /* 0 = 16:9 fullscreen (1920x1080), 1 = native 1:1 */
+static int      g_early = 1;       /* hand pictures to the display before their last rows are written */
 static int      g_div_changed = 0;
 
 static int hud_mode_id(const ofdm_mode_t *mode) {
@@ -191,7 +201,7 @@ static const char *hud_mode_tag(int id) {
     return T[id & 3];
 }
 
-static void hud_update_state(uint32_t peak, int gain_db, int ant, int locked, const ofdm_mode_t *mode,
+static void hud_update_state(uint32_t peak, int gain_db, unsigned ant_mask, int locked, const ofdm_mode_t *mode,
                              double evm_db, int ch_idx) {
     const uint32_t pk = peak > 0xffffu ? 0xffffu : peak;
     int g = gain_db + 128;
@@ -199,9 +209,9 @@ static void hud_update_state(uint32_t peak, int gain_db, int ant, int locked, co
     if (g > 255) g = 255;
     const uint64_t w = (uint64_t)pk
                      | ((uint64_t)(uint32_t)g << 16)
-                     | ((uint64_t)((unsigned)ant & 3u) << 24)
-                     | ((uint64_t)(locked ? 1u : 0u) << 26)
-                     | ((uint64_t)(unsigned)hud_mode_id(mode) << 28);
+                     | ((uint64_t)(ant_mask & 0xfu) << 24)
+                     | ((uint64_t)(locked ? 1u : 0u) << 28)
+                     | ((uint64_t)(unsigned)hud_mode_id(mode) << 29);
     __atomic_store_n(&g_hud_evm10, (int)lrint(evm_db * 10.0), __ATOMIC_RELAXED);
     __atomic_store_n(&g_hud_ch_idx, ch_idx, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hud_word, w, __ATOMIC_RELEASE);
@@ -211,12 +221,12 @@ static void hud_sample(hud_in_t *in) {
     const uint64_t w = __atomic_load_n(&g_hud_word, __ATOMIC_ACQUIRE);
     const uint32_t peak = (uint32_t)(w & 0xffffu);
     const int gain = (int)((w >> 16) & 0xffu) - 128;
-    const unsigned ant = (unsigned)((w >> 24) & 3u);
-    const int locked = (int)((w >> 26) & 1u);
-    const int mode_id = (int)((w >> 28) & 3u);
+    const unsigned ants = (unsigned)((w >> 24) & 0xfu);
+    const int locked = (int)((w >> 28) & 1u);
+    const int mode_id = (int)((w >> 29) & 3u);
     const int ch = __atomic_load_n(&g_hud_ch_idx, __ATOMIC_RELAXED);
     memset(in, 0, sizeof *in);
-    in->ants = 1u << ant;
+    in->ants = ants ? ants : (1u << 2);
     for (int a = 0; a < 4; a++) in->ant_pwr[a] = __atomic_load_n(&g_hud_ant_pwr[a], __ATOMIC_RELAXED);
     in->locked = locked;
     in->video = locked;
@@ -229,6 +239,9 @@ static void hud_sample(hud_in_t *in) {
 static void on_hud_settings(const ofdm_settings_t *set) {
     __atomic_store_n(&g_show_osd, set->osd, __ATOMIC_RELAXED);
     const int old = __atomic_exchange_n(&g_diversity, set->diversity, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_aspect, set->aspect, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_early, set->early, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rec_by_osd, set->rec_switch, __ATOMIC_RELAXED);
     if (old != set->diversity) __atomic_store_n(&g_div_changed, 1, __ATOMIC_RELAXED);
 }
 
@@ -251,8 +264,6 @@ static void ensure_screen(live_ctx_t *ctx, int w, int h) {
     }
 }
 
-/* Laid out like the OpenOFDM goggles' own menu: a dark status bar, a grey panel with red rules left and right, and its
- * scan page's white progress bar with a green fill (here: how far the receiver got, RF -> SYNC -> LOCK -> VIDEO). */
 static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_t tone,
                                const char *subline, const live_info_t *in) {
     pthread_mutex_lock(&ctx->screen_mu);
@@ -273,7 +284,6 @@ static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_
 
     hud_fill(Y, UV, W, H, S, 0, 0, W, H, HUD_BG);
 
-    /* status bar */
     hud_fill(Y, UV, W, H, S, 0, 0, W, 40, HUD_BAR);
     hud_text(Y, W, H, S, 14, 10, 3, "OPENOFDM", 235);
     snprintf(t, sizeof t, "RF: OPENOFDM %s", label);
@@ -281,18 +291,15 @@ static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_
     snprintf(t, sizeof t, "%s", ctx->band == OFDM_BAND_NARROW ? "540P60 NARROW" : "WIDE 27M");
     hud_text(Y, W, H, S, W - 14 - hud_text_w(t, 2), 13, 2, t, 235);
 
-    /* panel and its cyan accent rules */
     hud_fill(Y, UV, W, H, S, px, 40, pw, H - 40, HUD_PANEL);
     hud_fill(Y, UV, W, H, S, px, 40, 2, H - 40, HUD_CYAN);
     hud_fill(Y, UV, W, H, S, px + pw - 2, 40, 2, H - 40, HUD_CYAN);
 
-    /* the channel and its frequency */
     hud_text(Y, W, H, S, ix, 66, 8, label, 235);
     snprintf(t, sizeof t, "%d MHZ", ctx->freq_mhz);
     hud_text(Y, W, H, S, ix + hud_text_w(label, 8) + 28, 74, 3, t, 235);
     if (ch >= 0) hud_text(Y, W, H, S, ix + hud_text_w(label, 8) + 28, 108, 2, OFDM_CH[ch].band, 150);
 
-    /* the progress bar, then the headline and what to do */
     int steps = 0;
     if (in) {
         const int rf = est_dbm(in->peak, in->gain_db) > -85;
@@ -309,7 +316,6 @@ static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_
     if (subline) hud_text(Y, W, H, S, ix, 260, 2, subline, 235);
 
     if (in) {
-        /* signal: the goggles' bars, and the numbers */
         const int dbm = est_dbm(in->peak, in->gain_db);
         const int lvl = dbm > -45 ? 5 : dbm > -55 ? 4 : dbm > -65 ? 3 : dbm > -75 ? 2 : dbm > -85 ? 1 : 0;
         hud_text(Y, W, H, S, ix, 318, 2, "SIGNAL", 150);
@@ -325,53 +331,70 @@ static void draw_status_screen(live_ctx_t *ctx, const char *headline, hud_color_
         hud_text(Y, W, H, S, ix, 364, 2, t, 150);
     }
 
-    /* the key line, at the panel's foot */
     hud_fill(Y, UV, W, H, S, ix, H - 58, iw, 2, HUD_LINE);
     hud_text(Y, W, H, S, ix, H - 40, 2, "UP/DOWN  CHANNEL      BACK  EXIT", 150);
     screen_push(b);
     pthread_mutex_unlock(&ctx->screen_mu);
 }
 
-/* The flight controller's OSD (MSP DisplayPort) in the 5x7 font: letters, digits and the few signs it has;
- * Betaflight's own symbols (arrows, battery, ...) are left out. */
-static void draw_osd(screen_buf_t *b, const ofdm_mode_t *mode, const ofdm_osd_t *o) {
-    if (o->cols <= 0 || o->rows <= 0) return;
-    const int cw = mode->w / o->cols, chh = mode->h / o->rows;
+/* The flight controller's OSD (MSP DisplayPort) in the 5x7 font. */
+static int osd_shows(uint16_t v) {
+    return (v >= '0' && v <= '9') || (v >= 'A' && v <= 'Z') || (v && v < 128 && strchr(".:-/%()+=", (int)v));
+}
+
+/* Only rows top..top+n of a w x h picture, y = the first of them; y NULL: is there anything to draw? */
+static int draw_osd_rows(uint8_t *y, int stride, int w, int h, const ofdm_osd_t *o, int top, int n) {
+    if (o->cols <= 0 || o->rows <= 0) return 0;
+    const int cw = w / o->cols, chh = h / o->rows;
     int scale = cw / 6 < chh / 8 ? cw / 6 : chh / 8;
     if (scale < 1) scale = 1;
     for (int r = 0; r < o->rows && r < OFDM_OSD_ROWS; r++) {
+        const int y0 = r * chh + (chh - 7 * scale) / 2 - top;
+        if (y0 + 7 * scale + 1 <= 0 || y0 - 1 >= n) continue;
         for (int c = 0; c < o->cols && c < OFDM_OSD_COLS; c++) {
             const uint16_t v = o->cell[r][c];
-            if (!((v >= '0' && v <= '9') || (v >= 'A' && v <= 'Z') || (v && strchr(".:-/%()+=", (int)v)))) continue;
+            if (!osd_shows(v) || (c && __atomic_load_n(&g_rec_by_osd, __ATOMIC_RELAXED) && rec_switch_at(o, r, c - 1))) continue;
+            if (!y) return 1;
             const char s[2] = { (char)v, 0 };
-            hud_text_rim(b->y, mode->w, mode->h, b->stride, c * cw + (cw - 5 * scale) / 2,
-                         r * chh + (chh - 7 * scale) / 2, scale, s, 235);
+            hud_text_rim(y, w, n, stride, c * cw + (cw - 5 * scale) / 2, y0, scale, s, 235);
         }
     }
+    return 0;
 }
 
-/* Picture decoding on its own thread: 3-slot FIFO ring driven per complete frame so the equalizer
- * only takes one lock per frame (~60/s) instead of 90 row locks, and decodes directly from the slot
- * without overwriting an in-progress frame. */
-#define PIC_SLOTS 3
+/* ---- Row-streaming picture worker + 100 Hz beam racing (picstream.h, beam.h) ---- */
 typedef struct {
-    uint8_t          *cells[PIC_SLOTS];  /* OFDM_MAX_STREAM each */
-    const ofdm_mode_t *mode[PIC_SLOTS];
-    ofdm_osd_t         osd[PIC_SLOTS];
-    size_t            n_cells[PIC_SLOTS];
-    unsigned          wr, rd;
-    int               stop;
-    uint64_t          replaced;
-    pthread_mutex_t   mu;
-    pthread_cond_t    cv;
-    live_ctx_t       *lctx;
+    pic_stream_t    ps;
+    live_ctx_t     *lctx;
+    pthread_mutex_t mu;
+    uint32_t        n_pic, us_tail, us_tail_max, us_push, us_cpu, n_early, n_late, n_sync;
+    int64_t         us_sync;
 } pic_worker_t;
 
-static void first_in_line(int prio);
+static void first_in_line(int prio) {
+    const struct sched_param sp = { .sched_priority = prio };
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) setpriority(PRIO_PROCESS, 0, -10);
+}
+
+/* Debugging: while shot.req exists, the next picture is written as it goes to the panel (NV12, w x h in the name). */
+#define SHOT_DIR "/data/tinkerglass/run/open_ofdm/"
+static int g_shot = 0;
+
+static void shot_write(const screen_buf_t *b, int w, int h) {
+    char path[96];
+    snprintf(path, sizeof path, SHOT_DIR "shot_%dx%d.nv12", w, h);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    for (int y = 0; y < h; y++) fwrite(b->y + (size_t)y * (size_t)b->stride, 1, (size_t)w, f);
+    for (int y = 0; y < h / 2; y++) fwrite(b->uv + (size_t)y * (size_t)b->stride, 1, (size_t)w, f);
+    fclose(f);
+}
 
 static void finish_picture(live_ctx_t *ctx, screen_buf_t *b, const ofdm_mode_t *mode,
                            const ofdm_osd_t *osd) {
-    if (__atomic_load_n(&g_show_osd, __ATOMIC_RELAXED)) draw_osd(b, mode, osd);
+    if (osd && __atomic_load_n(&g_show_osd, __ATOMIC_RELAXED))
+        draw_osd_rows(b->y, b->stride, mode->w, mode->h, osd, 0, mode->h);
+    if (mode && __atomic_exchange_n(&g_shot, 0, __ATOMIC_RELAXED)) shot_write(b, mode->w, mode->h);
     pthread_mutex_lock(&ctx->screen_mu);
     screen_push(b);
     __atomic_fetch_add(&ctx->shown_frames, 1u, __ATOMIC_RELAXED);
@@ -392,102 +415,189 @@ static void pin_core(int core) {
     sched_setaffinity(0, sizeof cs, &cs);
 }
 
+static screen_buf_t *pic_screen(live_ctx_t *ctx, int w, int h) {
+    screen_buf_t *b = NULL;
+    for (int i = 0; i < 8 && !b; i++) {
+        if (i) usleep(500);
+        pthread_mutex_lock(&ctx->screen_mu);
+        ensure_screen(ctx, w, h);
+        const int ok = ctx->screen_ok && ctx->screen_w == w && ctx->screen_h == h;
+        if (ok) b = screen_get();
+        pthread_mutex_unlock(&ctx->screen_mu);
+        if (!ok) break;
+    }
+    return b;
+}
+
+typedef struct { ofdm_osd_t osd; int w, h, on; } pic_osd_t;
+
+static int pic_osd_rows(void *ctx, uint8_t *y, int stride, int top, int n) {
+    const pic_osd_t *o = (const pic_osd_t *)ctx;
+    return o->on ? draw_osd_rows(y, stride, o->w, o->h, &o->osd, top, n) : 0;
+}
+
+typedef struct {
+    live_ctx_t   *ctx;
+    screen_buf_t *b;
+    int           on, rows, lh, row_us, pushed;
+    uint64_t      sync;
+} pic_early_t;
+
+static void pic_row_done(void *vctx, int row) {
+    pic_early_t *e = (pic_early_t *)vctx;
+    if (!e->on) return;
+    if (e->pushed) { screen_rows(e->b, row * e->lh, (row + 1) * e->lh); return; }
+    const uint64_t now = now_us();
+    beam_t bm;
+    screen_beam(&bm);
+    if (!beam_go(&bm, now, now + (uint64_t)((e->rows - 1 - row) * e->row_us))) return;
+    e->sync = beam_next(&bm, now);
+    e->pushed = 1;
+    finish_picture(e->ctx, e->b, NULL, NULL);
+}
+
 static void *pic_worker_fn(void *arg) {
     pic_worker_t *w = (pic_worker_t *)arg;
-    pin_core(-1);                                           /* free to run on Core 0 without inheriting caller affinity */
-    const struct sched_param sp = { .sched_priority = 0 };   /* keep fan/compositor (dji_sys/dji_glasses) responsive */
-    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
-    setpriority(PRIO_PROCESS, 0, -10);
-    screen_buf_t *cur = NULL;
-    int cur_w = 0, cur_h = 0;
+    pin_core(-1);
+    first_in_line(4);
+    struct sched_param sp;
+    int pol = SCHED_OTHER;
+    pthread_getschedparam(pthread_self(), &pol, &sp);
+    if (pol != SCHED_FIFO) fprintf(stderr, "open_ofdm: picture thread is not real-time, using two\n");
+    const int sc_stride = (OFDM_MAX_W + 255) & ~255;
+    uint8_t *sc_y = NULL, *sc_uv = NULL;
+    pic_job_t job;
+    pic_job_start(&job, pol != SCHED_FIFO);
+    static pic_osd_t po;
+    memset(&po, 0, sizeof po);
+    job.over = pic_osd_rows;
+    job.over_ctx = &po;
+    pic_early_t early = { .ctx = w->lctx };
+    job.row_done = pic_row_done;
+    job.row_ctx = &early;
+    job.hide = NULL;
 
-    for (;;) {
-        pthread_mutex_lock(&w->mu);
-        while (w->wr == w->rd && !w->stop) pthread_cond_wait(&w->cv, &w->mu);
-        if (w->stop && w->wr == w->rd) {
+    pic_slot_t *s;
+    while ((s = ps_claim(&w->ps)) != NULL) {
+        const ofdm_mode_t *mode = s->mode;
+        int fill = __atomic_load_n(&g_aspect, __ATOMIC_RELAXED) == 0;
+        const int bands = !fill || bands_ok(mode);
+        if (!bands && !sc_y) {
+            sc_y  = (uint8_t *)malloc((size_t)sc_stride * (size_t)OFDM_MAX_H);
+            sc_uv = (uint8_t *)malloc((size_t)sc_stride * (size_t)(OFDM_MAX_H / 2));
+            if (!sc_y || !sc_uv) { free(sc_y); free(sc_uv); sc_y = sc_uv = NULL; }
+        }
+        if (!bands && !sc_y) fill = 0;
+        ofdm_mode_t shown_mode = *mode;
+        if (fill) { shown_mode.w = 1920; shown_mode.h = 1080; }
+
+        int ok = 0;
+        uint32_t cpu = 0;
+        screen_buf_t *cur = NULL;
+        if (ps_wait(s, 0)) {
+            cur = pic_screen(w->lctx, shown_mode.w, shown_mode.h);
+            po.w = shown_mode.w; po.h = shown_mode.h;
+            po.on = __atomic_load_n(&g_show_osd, __ATOMIC_RELAXED);
+            early.b = cur;
+            early.pushed = 0;
+            early.rows = mode->rows;
+            early.lh = 8 * 1080 / mode->h;
+            early.row_us = (mode->frame - mode->picture_from) * (mode->band == OFDM_BAND_WIDE ? 40 : 63) / mode->rows + 1;
+            early.on = fill && __atomic_load_n(&g_early, __ATOMIC_RELAXED) && !__atomic_load_n(&g_shot, __ATOMIC_RELAXED);
+            if (cur && (bands || !fill)) {
+                ok = pic_job_run(&job, s, cur->y, cur->uv, cur->stride, fill);
+                cpu = __atomic_load_n(&job.cpu_us, __ATOMIC_RELAXED);
+            } else if (cur && (ps_wait(s, 0xffff) & PS_DONE)) {
+                ofdm_decode_frame_nv12(mode, s->cells, s->n_cells, sc_y, sc_uv, sc_stride);
+                nv12_upscale(sc_y, sc_uv, sc_stride, mode->w, mode->h, cur->y, cur->uv, cur->stride, 1920, 1080);
+                ok = 1;
+            }
+        }
+        if (ok) {
+            const uint64_t t_end = s->t_done, t_drawn = now_us();
+            const int was_early = early.pushed && bands;
+            if (!was_early) {
+                beam_t bm;
+                finish_picture(w->lctx, cur, &shown_mode, (bands || !fill) ? NULL : &s->osd);
+                screen_beam(&bm);
+                early.sync = beam_next(&bm, now_us());
+            }
+            const uint64_t t = now_us();
+            const uint32_t tail = t > t_end ? (uint32_t)(t - t_end) : 0u;
+            pthread_mutex_lock(&w->mu);
+            w->n_pic++;
+            w->n_early += (uint32_t)was_early;
+            w->n_late += was_early && t_drawn > early.sync + BEAM_LAST;
+            if (early.sync) { w->n_sync++; w->us_sync += (int64_t)early.sync - (int64_t)t_end; }
+            w->us_tail += tail;
+            w->us_push += (uint32_t)(t - t_drawn);
+            w->us_cpu += cpu;
+            if (tail > w->us_tail_max) w->us_tail_max = tail;
             pthread_mutex_unlock(&w->mu);
-            break;
+            po.osd = s->osd;
+        } else if (cur && !(early.on && early.pushed)) {
+            pthread_mutex_lock(&w->lctx->screen_mu);
+            screen_put_back(cur);
+            pthread_mutex_unlock(&w->lctx->screen_mu);
         }
-        const unsigned s = w->rd % PIC_SLOTS;
-        const ofdm_mode_t *mode = w->mode[s];
-        const size_t nc = w->n_cells[s];
-        const ofdm_osd_t osd_snap = w->osd[s];
-        pthread_mutex_unlock(&w->mu);
-
-        if (mode) {
-            if (cur && (cur_w != mode->w || cur_h != mode->h)) {
-                pthread_mutex_lock(&w->lctx->screen_mu);
-                screen_put_back(cur);
-                pthread_mutex_unlock(&w->lctx->screen_mu);
-                cur = NULL;
-            }
-            if (!cur) {
-                pthread_mutex_lock(&w->lctx->screen_mu);
-                ensure_screen(w->lctx, mode->w, mode->h);
-                if (w->lctx->screen_ok) cur = screen_get();
-                pthread_mutex_unlock(&w->lctx->screen_mu);
-                if (cur) { cur_w = mode->w; cur_h = mode->h; }
-            }
-            if (cur) ofdm_decode_frame_nv12(mode, w->cells[s], nc, cur->y, cur->uv, cur->stride);
-        }
-
-        pthread_mutex_lock(&w->mu);
-        w->rd++;
-        pthread_mutex_unlock(&w->mu);
-
-        if (cur && mode) {
-            finish_picture(w->lctx, cur, mode, &osd_snap);
-            cur = NULL;
-        }
+        ps_release(&w->ps, !ok);
     }
-    if (cur) {
-        pthread_mutex_lock(&w->lctx->screen_mu);
-        screen_put_back(cur);
-        pthread_mutex_unlock(&w->lctx->screen_mu);
-    }
+    pic_job_stop(&job);
+    free(sc_y);
+    free(sc_uv);
     return NULL;
 }
 
-/* on the decoder's thread: the cells are only valid during the call */
-static void on_live_frame(void *vctx, const uint8_t *cells, size_t n_cells, const ofdm_mode_t *mode) {
-    pic_worker_t *w = (pic_worker_t *)vctx;
-    if (!mode) return;
+static void pic_times(pic_worker_t *w, char *out, size_t n) {
     pthread_mutex_lock(&w->mu);
-    if (w->wr - w->rd >= PIC_SLOTS) {
-        /* w->rd may be actively decoded outside w->mu; overwrite the newest queued slot (wr - 1). */
-        __atomic_store_n(&w->replaced, w->replaced + 1u, __ATOMIC_RELAXED);
-        w->wr--;
-    }
-    const unsigned s = w->wr % PIC_SLOTS;
-    if (w->cells[s]) {
-        const size_t lim = n_cells < OFDM_MAX_STREAM ? n_cells : OFDM_MAX_STREAM;
-        memcpy(w->cells[s], cells, lim);
-        w->n_cells[s] = lim;
-        w->mode[s] = mode;
-        w->osd[s] = *ofdm_frontend_osd(w->lctx->fe);
-        w->wr++;
-        pthread_cond_signal(&w->cv);
-    }
+    const double k = w->n_pic ? 1e-3 / w->n_pic : 0.0;
+    snprintf(out, n, "pic/2s=%u tail=%.1f max=%.1f push=%.1f cpu=%.1fms ab=%llu", w->n_pic, w->us_tail * k,
+             w->us_tail_max * 1e-3, w->us_push * k, w->us_cpu * k, (unsigned long long)w->ps.aborted);
+    w->n_pic = w->us_tail = w->us_tail_max = w->us_push = w->us_cpu = 0;
+    screen_stats_t ss;
+    screen_stats(&ss);
+    size_t at = strlen(out);
+    beam_t bm;
+    screen_beam(&bm);
+    snprintf(out + at, n - at, " sync=%.1fms early=%u late=%u beam=%d/%.0f",
+             w->n_sync ? (double)w->us_sync * 1e-3 / w->n_sync : 0.0,
+             w->n_early, w->n_late, bm.steady, bm.period);
+    w->n_sync = w->n_early = w->n_late = 0;
+    w->us_sync = 0;
+    at = strlen(out);
+    snprintf(out + at, n - at, " flip=%.1f/%.1f/%.1fms", ss.flip_min * 1e-3,
+             ss.flips ? ss.flip_sum * 1e-3 / ss.flips : 0.0, ss.flip_max * 1e-3);
     pthread_mutex_unlock(&w->mu);
 }
 
-/* ---- Replay ---- */
+static void on_live_row(void *vctx, int row, const uint8_t *cells, size_t n, const ofdm_mode_t *mode) {
+    pic_worker_t *w = (pic_worker_t *)vctx;
+    if (row < 0) ps_begin(&w->ps, mode);
+    else ps_row(&w->ps, row, cells, n, mode);
+}
+
+static void on_live_frame(void *vctx, const uint8_t *cells, size_t n_cells, const ofdm_mode_t *mode) {
+    pic_worker_t *w = (pic_worker_t *)vctx;
+    if (mode) ps_end(&w->ps, cells, n_cells, mode, ofdm_frontend_osd(w->lctx->fe));
+}
+
+/* ---- Replay (.s2sym: 480 B/sym Sparrow2 demodulated packets) ---- */
 typedef struct {
-    const char *ppm_path;
-    int ppm_written;
-    int save_at;
-    int bench_nv12;
-    int do_qa;
-    int do_video0;
-    int screen_ok;
-    int screen_w, screen_h;
+    const char    *ppm_path;
+    int            ppm_written;
+    int            save_at;
+    int            bench_nv12;
+    int            do_qa;
+    int            do_video0;
+    int            screen_ok;
+    int            screen_w, screen_h;
     ofdm_nv12_qa_t qa;
-    uint64_t frames;
-    uint64_t idct_us;
-    uint8_t *rgbx;
-    uint8_t *nv12_y;
-    uint8_t *nv12_uv;
-    int nv12_stride;
+    uint64_t       frames;
+    uint64_t       idct_us;
+    uint8_t       *rgbx;
+    uint8_t       *nv12_y;
+    uint8_t       *nv12_uv;
+    int            nv12_stride;
 } replay_ctx_t;
 
 static void on_replay_frame(void *vctx, const uint8_t *cells, size_t n_cells, const ofdm_mode_t *mode) {
@@ -557,9 +667,8 @@ static void on_replay_frame(void *vctx, const uint8_t *cells, size_t n_cells, co
     }
 }
 
-/* ---- Band Scanner & Auto-Band Detector: cyclic-prefix correlation ---- */
+/* ---- Band Scanner: cyclic-prefix correlation on Sparrow2 RXDFE IQ snapshot ---- */
 static double cp_corr_score(const int16_t *iq, size_t pairs, double fs_mhz, int msps) {
-    /* Delay = round(1024 * fs_mhz / msps): e.g. 1234 for 17 MS/s @ 20.48, 1165 for 27 MS/s @ 30.72 */
     size_t delay = (size_t)((1024.0 * fs_mhz) / (double)msps + 0.5);
     if (pairs <= delay + 2048u) return 0.0;
     double step = 3.0 * 64.0 * (double)msps / (1056.0 * fs_mhz);
@@ -628,8 +737,8 @@ static void print_qa_summary(ofdm_nv12_qa_t *qa, int print_timeline) {
     }
 }
 
-static int run_replay(const char *path, uint32_t in_hz, int band_sel, double offset_hz,
-                      const char *ppm_path, const char *best_ppm, const char *worst_ppm,
+static int run_replay(const char *path, int band_sel, const char *ppm_path,
+                      const char *best_ppm, const char *worst_ppm,
                       int save_at, int bench_nv12, int do_qa, int do_video0) {
     const int is_stdin = (strcmp(path, "-") == 0);
     FILE *f = is_stdin ? stdin : fopen(path, "rb");
@@ -644,827 +753,103 @@ static int run_replay(const char *path, uint32_t in_hz, int band_sel, double off
     ofdm_nv12_qa_init(&rctx.qa, 0);
     ofdm_nv12_qa_set_save_paths(&rctx.qa, best_ppm, worst_ppm);
 
-    uint32_t magic = 0;
-    if (is_stdin || (fread(&magic, sizeof magic, 1, f) == 1 && (uint16_t)(magic & 0xffffu) == S2_OFDM_SYM_PKT_MAGIC)) {
-        /* Phase C Sparrow2 demodulated symbol stream (.s2sym: 480 B/sym `struct s2_ofdm_sym_pkt`) */
-        if (!is_stdin) rewind(f);
-        ofdm_band_t band = (band_sel >= 0) ? (ofdm_band_t)band_sel : OFDM_BAND_WIDE;
-        const uint32_t rate = (band == OFDM_BAND_NARROW) ? 17000000u : RADIO_RATE_OFDM27;
-        ofdm_frontend_t *fe = ofdm_frontend_create(rate, 0.0, 8, band);
-        if (!fe) { ofdm_nv12_qa_free(&rctx.qa); if (!is_stdin) fclose(f); return 1; }
-        struct s2_ofdm_sym_pkt pkts[32];
-        uint64_t syms = 0u;
-        const uint64_t t0 = now_us();
-        for (;;) {
-            size_t got = fread(pkts, sizeof pkts[0], 32u, f);
-            if (got == 0u) break;
-            for (size_t i = 0; i < got; i++) {
-                if (pkts[i].magic != S2_OFDM_SYM_PKT_MAGIC) continue;
-                ofdm_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
-                                         pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
-                                         pkts[i].dl_iq, pkts[i].nib, on_replay_frame, &rctx);
-                syms++;
-            }
-        }
-        const double secs = (double)(now_us() - t0) / 1e6;
-        const double sig = (double)syms * 1056.0 / (double)rate;
-        ofdm_status_t st;
-        ofdm_frontend_status(fe, &st);
-        const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
-        fprintf(stderr, "open_ofdm replay (s2sym): %llu syms (%.2f s) in %.3f s (%.1f%% RT, idct=%.2fs -> %.1f fps)\n",
-                (unsigned long long)syms, sig, secs, 100.0 * secs / (sig + 1e-9),
-                (double)rctx.idct_us / 1e6, (double)st.frames / (secs + 1e-9));
-        fprintf(stderr, "open_ofdm replay (s2sym): frames=%llu dropped=%llu locked=%d mode=%s evm=%.2fdB osd_pkts=%llu osd_bad=%llu status=0x%02x\n",
-                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
-                st.mode ? st.mode->name : "?", st.evm_db,
-                (unsigned long long)osd->packets, (unsigned long long)osd->bad,
-                osd->have_status ? osd->status[0] : 0u);
-        if (do_qa) print_qa_summary(&rctx.qa, 0);
-        if (rctx.screen_ok) screen_close();
-        ofdm_nv12_qa_free(&rctx.qa);
-        free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe);
-        if (!is_stdin) fclose(f);
-        return st.frames > 0 ? 0 : 2;
-    }
-    rewind(f);
-    if (fread(&magic, sizeof magic, 1, f) == 1 && magic == IQP_MAGIC) {
-        /* the radio's frames as OFDM_DUMP wrote them: the live path, frame by frame (resampler with each frame's
-         * shift, the equalizer on its own thread), timed against the samples' own time */
-        struct iqp_frame_hdr first_h;
-        rewind(f);
-        uint32_t rate = RADIO_RATE_OFDM20;
-        if (fread(&first_h, sizeof first_h, 1, f) == 1) {
-            const uint8_t ff = first_h.fmt & IQP_FMT_MASK;
-            if (ff == IQP_FMT_IQ44_30M) rate = RADIO_RATE_OFDM30;
-            else if (ff == IQP_FMT_IQ44_27M || ff == IQP_FMT_IQ66_27M || ff == IQP_FMT_IQ88_27M) rate = RADIO_RATE_OFDM27;
-        }
-        rewind(f);
-        ofdm_band_t band = (band_sel >= 0) ? (ofdm_band_t)band_sel : OFDM_BAND_WIDE;
-        if (band_sel < 0) {
-            const size_t cap = 65536u;
-            int16_t *iq = (int16_t *)malloc(cap * 2u * sizeof *iq);
-            uint8_t *tmp = (uint8_t *)malloc(RADIO_FRAME_MAX);
-            struct iqp_frame_hdr h;
-            size_t got = 0, plen;
-            while (iq && tmp && got < cap && fread(&h, sizeof h, 1, f) == 1 && h.magic == IQP_MAGIC &&
-                   (plen = iqp_payload_bytes(h.fmt, h.n)) <= RADIO_FRAME_MAX - sizeof h &&
-                   fread(tmp, 1, plen, f) == plen) {
-                const uint8_t fmt = h.fmt & IQP_FMT_MASK;
-                size_t take = (got + h.n <= cap) ? h.n : (cap - got);
-                if (fmt == IQP_FMT_IQ66_27M && take < h.n) take &= ~1u;
-                if (take > 0) {
-                    if (fmt == IQP_FMT_IQ88_27M)      ofdm_unpack_iq88(tmp, take, h.shift, iq + 2u * got);
-                    else if (fmt == IQP_FMT_IQ66_27M) ofdm_unpack_iq66(tmp, take, h.shift, iq + 2u * got);
-                    else                              ofdm_unpack_iq44(tmp, take, h.shift, iq + 2u * got);
-                    got += take;
-                }
-            }
-            if (iq && got > 4096u) {
-                double cp17 = cp_corr_score(iq, got, (double)rate / 1e6, 17);
-                double cp27 = cp_corr_score(iq, got, (double)rate / 1e6, 27);
-                band = (cp27 >= cp17) ? OFDM_BAND_WIDE : OFDM_BAND_NARROW;
-                fprintf(stderr, "open_ofdm replay: auto-band -> %s (cp17=%.2f cp27=%.2f)\n",
-                        ofdm_band_name(band), cp17, cp27);
-            }
-            free(iq); free(tmp);
-            rewind(f);
-        }
-        ofdm_frontend_t *fe = ofdm_frontend_create(in_hz, offset_hz, 8, band);
-        ofdm_resampler_t rs;
-        if (!fe || ofdm_resampler_init(&rs, rate, offset_hz, band) < 0 || ofdm_frontend_start_thread(fe) < 0) {
-            if (fe) ofdm_frontend_destroy(fe);
+    if (!is_stdin) {
+        uint16_t magic = 0;
+        if (fread(&magic, sizeof magic, 1, f) != 1 || magic != S2_OFDM_SYM_PKT_MAGIC) {
+            fprintf(stderr, "open_ofdm replay: %s is not a Sparrow2 .s2sym symbol stream\n", path);
+            ofdm_nv12_qa_free(&rctx.qa);
             fclose(f);
             return 1;
         }
-        pin_core(1);
-        radio_frame_t *fr = (radio_frame_t *)malloc(sizeof *fr);
-        ofdm_cf_t *y = (ofdm_cf_t *)malloc(ofdm_resampler_capacity(&rs, RADIO_FRAME_MAX) * sizeof *y);
-        uint64_t pairs = 0, frames = 0, lock_at = 0, rs_us = 0, fe_us = 0;
-        const uint64_t t0 = now_us();
-        size_t plen;
-        while (fr && y && fread(&fr->u.h, sizeof fr->u.h, 1, f) == 1 && fr->u.h.magic == IQP_MAGIC &&
-               (plen = iqp_payload_bytes(fr->u.h.fmt, fr->u.h.n)) <= RADIO_FRAME_MAX - sizeof fr->u.h &&
-               fread(fr->u.bytes + sizeof fr->u.h, 1, plen, f) == plen) {
-            const uint8_t fmt = fr->u.h.fmt & IQP_FMT_MASK;
-            uint64_t ta = now_us(), tb;
-            if (rs.up == 1 && rs.down == 1 && rs.cycles_per_sample == 0.0) {
-                if (fmt == IQP_FMT_IQ88_27M)
-                    ofdm_frontend_push_iq88_direct(fe, &rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, on_replay_frame, &rctx);
-                else if (fmt == IQP_FMT_IQ66_27M)
-                    ofdm_frontend_push_iq66_direct(fe, &rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, on_replay_frame, &rctx);
-                else
-                    ofdm_frontend_push_iq44_direct(fe, &rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, on_replay_frame, &rctx);
-                tb = ta;
-            } else {
-                size_t n = (fmt == IQP_FMT_IQ88_27M)
-                         ? ofdm_resampler_process_iq88(&rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, y)
-                         : (fmt == IQP_FMT_IQ66_27M)
-                         ? ofdm_resampler_process_iq66(&rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, y)
-                         : ofdm_resampler_process_iq44(&rs, fr->u.bytes + sizeof fr->u.h, fr->u.h.n, fr->u.h.shift, y);
-                tb = now_us();
-                ofdm_frontend_push_resampled(fe, y, n, on_replay_frame, &rctx);
-            }
-            uint64_t tc = now_us();
-            rs_us += tb - ta;
-            fe_us += tc - tb;
-            pairs += fr->u.h.n;
-            if (!lock_at && (++frames & 63) == 0) {
-                ofdm_status_t s1;
-                ofdm_frontend_status(fe, &s1);
-                if (s1.locked) lock_at = pairs;
-            }
-        }
-        uint64_t td0 = now_us();
-        ofdm_frontend_drain(fe);
-        fe_us += now_us() - td0;
-        const double secs = (double)(now_us() - t0) / 1e6, sig = (double)pairs / (double)rate;
-        free(fr); free(y);
-        ofdm_resampler_free(&rs);
-        ofdm_status_t st;
-        ofdm_frontend_status(fe, &st);
-        fprintf(stderr, "open_ofdm replay: %.2f s of radio frames in %.2f s (%.0f %% of real time; rs=%.2fs fe=%.2fs track=%.2fs rot=%.2fs eq=%.2fs wait=%.2fs idct=%.2fs -> %.1f fps), locked after %.0f ms\n",
-                sig, secs, 100.0 * secs / (sig + 1e-9), (double)rs_us / 1e6, (double)fe_us / 1e6,
-                (double)st.track_us / 1e6, (double)st.rot_us / 1e6, (double)st.eq_us / 1e6, (double)st.wait_us / 1e6,
-                (double)rctx.idct_us / 1e6, (double)st.frames / (secs + 1e-9),
-                lock_at ? 1e3 * (double)lock_at / (double)rate : -1.0);
-        const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
-        fprintf(stderr, "open_ofdm replay: frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB cp=%.2f hr=%.2f pil=%.2f osd_pkts=%llu status=0x%02x\n",
-                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
-                st.mode ? st.mode->name : "?", st.evm_db, st.acq_cp, st.acq_hole, st.acq_pil,
-                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0u);
-        if (do_qa) print_qa_summary(&rctx.qa, 0);
-        if (rctx.screen_ok) screen_close();
-        ofdm_nv12_qa_free(&rctx.qa);
-        free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe); fclose(f);
-        return st.frames > 0 ? 0 : 2;
+        rewind(f);
     }
-    rewind(f);
+
     ofdm_band_t band = (band_sel >= 0) ? (ofdm_band_t)band_sel : OFDM_BAND_WIDE;
-    ofdm_frontend_t *fe = ofdm_frontend_create(in_hz, offset_hz, 8, band);
-    if (!fe) { ofdm_nv12_qa_free(&rctx.qa); fclose(f); return 1; }
-    int16_t *buf = (int16_t *)malloc(65536u * 2u * sizeof(int16_t));
-    if (!buf) { ofdm_frontend_destroy(fe); ofdm_nv12_qa_free(&rctx.qa); fclose(f); return 1; }
+    const uint32_t rate = (band == OFDM_BAND_NARROW) ? S2_RATE_NARROW : S2_RATE_WIDE;
+    ofdm_frontend_t *fe = ofdm_frontend_create(band);
+    if (!fe) { ofdm_nv12_qa_free(&rctx.qa); if (!is_stdin) fclose(f); return 1; }
+
+    struct s2_ofdm_sym_pkt pkts[32];
+    uint64_t syms = 0u;
+    const uint64_t t0 = now_us();
     for (;;) {
-        size_t got = fread(buf, 2u * sizeof(int16_t), 65536u, f);
-        if (got == 0) break;
-        ofdm_frontend_push(fe, buf, got, on_replay_frame, &rctx);
+        size_t got = fread(pkts, sizeof pkts[0], 32u, f);
+        if (got == 0u) break;
+        for (size_t i = 0; i < got; i++) {
+            if (pkts[i].magic != S2_OFDM_SYM_PKT_MAGIC) continue;
+            ofdm_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
+                                      pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
+                                      pkts[i].dl_iq, pkts[i].nib, on_replay_frame, &rctx);
+            syms++;
+        }
     }
+    const double secs = (double)(now_us() - t0) / 1e6;
+    const double sig = (double)syms * 1056.0 / (double)rate;
     ofdm_status_t st;
     ofdm_frontend_status(fe, &st);
-    fprintf(stderr, "open_ofdm replay: frames=%llu dropped=%llu locked=%d mode=%s evm=%.1fdB\n",
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
+    fprintf(stderr, "open_ofdm replay (s2sym): %llu syms (%.2f s) in %.3f s (%.1f%% RT, idct=%.2fs -> %.1f fps)\n",
+            (unsigned long long)syms, sig, secs, 100.0 * secs / (sig + 1e-9),
+            (double)rctx.idct_us / 1e6, (double)st.frames / (secs + 1e-9));
+    fprintf(stderr, "open_ofdm replay (s2sym): frames=%llu dropped=%llu locked=%d mode=%s evm=%.2fdB osd_pkts=%llu osd_bad=%llu status=0x%02x\n",
             (unsigned long long)st.frames, (unsigned long long)st.dropped, st.locked,
-            st.mode ? st.mode->name : "?", st.evm_db);
+            st.mode ? st.mode->name : "?", st.evm_db,
+            (unsigned long long)osd->packets, (unsigned long long)osd->bad,
+            osd->have_status ? osd->status[0] : 0u);
     if (do_qa) print_qa_summary(&rctx.qa, 0);
     if (rctx.screen_ok) screen_close();
     ofdm_nv12_qa_free(&rctx.qa);
-    free(buf); free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe); fclose(f);
+    free(rctx.rgbx); free(rctx.nv12_y); free(rctx.nv12_uv); ofdm_frontend_destroy(fe);
+    if (!is_stdin) fclose(f);
     return st.frames > 0 ? 0 : 2;
 }
 
-static int run_scan(int gain_db, const char *hook_path, const char *out_path) {
+static int run_scan(int gain_db, const char *out_path,
+                    const char *ap_path, const char *cp_path, const char *l1c_path,
+                    const char *boot_path, const char *rpc_path) {
     int loaded_here = 0;
-    if (!radio_hooked()) {
-        if (radio_load(hook_path, &g_stop) < 0) return 1;
+    if (!s2_radio_present()) {
+        int lrc = l1c_path ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+                           : radio_load_s2(ap_path, cp_path, &g_stop);
+        if (lrc < 0) return 1;
         loaded_here = 1;
-        if (radio_park(8000, &g_stop) < 0) { radio_stock(1); return 1; }
     }
-    if (radio_open() < 0) { if (loaded_here) radio_stock(1); return 1; }
-    radio_gain(gain_db);
+    if (s2_radio_open(boot_path, rpc_path) < 0) { if (loaded_here) radio_stock(1); return 1; }
 
-    const size_t cap = 65536u;
+    const size_t cap = 32768u;
     int16_t *iq = (int16_t *)malloc(cap * 2u * sizeof(int16_t));
-    if (!iq) { radio_close(); if (loaded_here) radio_stock(1); return 1; }
+    if (!iq) { s2_radio_close(); if (loaded_here) radio_stock(1); return 1; }
 
     char tmp[300];
     snprintf(tmp, sizeof tmp, "%s.tmp", out_path);
     FILE *f = fopen(tmp, "w");
 
     for (int i = 0; i < OFDM_NUM_CH && !g_stop; i++) {
-        if (radio_tune(OFDM_CH[i].freq_mhz) < 0) continue;
-        if (radio_start(RADIO_ALL, RADIO_FLAGS_OFDM20) < 0) continue;
-
-        size_t got = 0;
-        uint32_t peak_sum = 0, peak_n = 0;
-        uint64_t t_start = now_us(), t_first = 0;
-        while (!g_stop && got < cap) {
-            uint64_t now = now_us();
-            if (t_first == 0 && now - t_start > 1500000u) break;
-            if (t_first != 0 && now - t_first > 250000u) break;
-            radio_frame_t *fr = radio_next(200);
-            if (!fr) continue;
-            if (t_first == 0) t_first = now_us();
-            uint16_t n = fr->u.h.n;
-            uint8_t sh = fr->u.h.shift;
-            peak_sum += fr->u.h.peak;
-            peak_n++;
-            size_t take = (got + n <= cap) ? n : (cap - got);
-            if (take > 0) {
-                ofdm_unpack_iq44(fr->u.bytes + sizeof(struct iqp_frame_hdr), take, sh, iq + 2 * got);
-                got += take;
-            }
-            radio_done();
+        if (s2_radio_tune(OFDM_CH[i].freq_mhz, 0, 0, gain_db, 1, 0) < 0) continue;
+        int got = s2_radio_iq_capture(2u, iq, cap);
+        if (got <= 0) continue;
+        uint32_t pk = 1u;
+        for (int k = 0; k < got * 2; k++) {
+            uint32_t a = (uint32_t)(iq[k] < 0 ? -iq[k] : iq[k]);
+            if (a > pk) pk = a;
         }
-        radio_stop();
-
-        double avg_pk = peak_n ? (double)peak_sum / (double)peak_n : 1.0;
-        int est_dbm = (int)(-95.0 + 20.0 * log10(avg_pk > 1.0 ? avg_pk : 1.0) - (double)gain_db);
-        double cp17 = cp_corr_score(iq, got, 20.48, 17);
-        double cp27 = cp_corr_score(iq, got, 20.48, 27);
-        int hit = (cp17 >= 0.18) ? 1 : (cp27 >= 0.18) ? 2 : 0;
-        fprintf(stderr, "scan: %s %dMHz pk=%.0f est=%ddBm cp17=%.2f cp27=%.2f hit=%d\n",
-                OFDM_CH[i].label, OFDM_CH[i].freq_mhz, avg_pk, est_dbm, cp17, cp27, hit);
-        if (f) { fprintf(f, "%s %d %d %.2f %.2f %d\n", OFDM_CH[i].label, OFDM_CH[i].freq_mhz, est_dbm, cp17, cp27, hit); fflush(f); }  /* the picker shows it as it goes */
+        int est = est_dbm(pk, gain_db);
+        double cp17 = cp_corr_score(iq, (size_t)got, 27.0, 17);
+        double cp27 = cp_corr_score(iq, (size_t)got, 27.0, 27);
+        int hit = (cp17 >= 0.18 && cp17 > cp27) ? 1 : (cp27 >= 0.18) ? 2 : 0;
+        fprintf(stderr, "scan: %s %dMHz pk=%u est=%ddBm cp17=%.2f cp27=%.2f hit=%d\n",
+                OFDM_CH[i].label, OFDM_CH[i].freq_mhz, pk, est, cp17, cp27, hit);
+        if (f) { fprintf(f, "%s %d %d %.2f %.2f %d\n", OFDM_CH[i].label, OFDM_CH[i].freq_mhz, est, cp17, cp27, hit); fflush(f); }
     }
 
     if (f) { fclose(f); rename(tmp, out_path); }
     free(iq);
-    radio_close();
+    s2_radio_close();
     if (loaded_here) radio_stock(1);
     return 0;
 }
 
-/* The antenna the radio picks as the strongest, over its first frames on this channel (the header's antenna, IQP_FMT
- * high nibble), or 2 (the hook's default). The stream then stays on it: with every antenna (RADIO_ALL) the hook
- * changes over as often as every millisecond, and each change is a step in the channel and in the receiver's DC that
- * the equalizer and the resampler's running mean are wrong about for milliseconds (fpvDROID dsp/hdz/select.h): the
- * prefix was found but the pilots never agreed and the empty centre carriers were full. */
-/* Probe strongest antenna and optionally auto-detect Wide (27M) vs Narrow (17M) from cyclic prefix. */
-static void probe_channel(int mhz, int auto_band, ofdm_band_t fallback_band, int *out_ant, ofdm_band_t *out_band) {
-    int votes[4] = { 0 }, best = 2;
-    const size_t cap = 65536u;
-    int16_t *iq = auto_band ? (int16_t *)malloc(cap * 2u * sizeof *iq) : NULL;
-    size_t got = 0;
-    if (radio_start(RADIO_ALL, RADIO_FLAGS_OFDM20) >= 0) {
-        for (int i = 0; i < 120 && !g_stop; i++) {
-            radio_frame_t *f = radio_next(200);
-            if (!f) break;
-            if (i >= 20) votes[(f->u.h.fmt >> 4) & 3]++; /* the first frames: its pick is still settling */
-            if (iq && i >= 10 && got < cap) {
-                size_t take = (got + f->u.h.n <= cap) ? f->u.h.n : (cap - got);
-                if (take > 0) {
-                    ofdm_unpack_iq44(f->u.bytes + sizeof(struct iqp_frame_hdr), take, f->u.h.shift, iq + 2u * got);
-                    got += take;
-                }
-            }
-            radio_done();
-        }
-        radio_stop();
-    }
-    for (int a = 0; a < 4; a++) if (votes[a] > votes[best]) best = a;
-    *out_ant = best;
-    ofdm_band_t det = fallback_band;
-    if (auto_band && iq && got > 4096u) {
-        double cp17 = cp_corr_score(iq, got, 20.48, 17);
-        double cp27 = cp_corr_score(iq, got, 20.48, 27);
-        if (cp27 >= 0.18 && cp27 >= cp17) det = OFDM_BAND_WIDE;
-        else if (cp17 >= 0.18 && cp17 > cp27) det = OFDM_BAND_NARROW;
-        fprintf(stderr, "open_ofdm: probe %d MHz ant=%d cp17=%.2f cp27=%.2f -> %s\n",
-                mhz, best, cp17, cp27, ofdm_band_name(det));
-    }
-    *out_band = det;
-    free(iq);
-    radio_tune(mhz);
-}
-
-/* ---- Multi-threaded resampler -> OFDM frontend queue ---- */
-#define FE_Q_SLOTS 16
-typedef struct {
-    ofdm_cf_t       *buf[FE_Q_SLOTS];
-#if defined(__aarch64__)
-    ofdm_cf16_t     *buf_f16[FE_Q_SLOTS];
-    int             use_f16;
-#endif
-    uint8_t        *iq_buf[FE_Q_SLOTS];
-    uint8_t         iq_shift[FE_Q_SLOTS];
-    uint8_t         ant_changed[FE_Q_SLOTS];
-    size_t          len[FE_Q_SLOTS];
-    size_t          cap;
-    int             direct_iq44;
-    uint8_t         iq_fmt;
-    ofdm_resampler_t *rs;
-    _Alignas(64) uint32_t wr;
-    _Alignas(64) uint32_t rd;
-    _Alignas(64) int      fe_waits;
-    int             stop;
-    uint32_t        drops;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    ofdm_frontend_t *fe;
-    pic_worker_t   *pic;
-} fe_worker_t;
-
-/* Ahead of the goggles' other programs, as in the analog mod, below the radio's reader (10, radio.c): resampler 7,
- * tracker 6, equalizer 5, together about two cores at 540p60 (2026-12-12). The picture thread stays at normal
- * priority: when the cores are short it shows fewer frames instead of the decoder losing samples. */
-static void first_in_line(int prio) {
-    const struct sched_param sp = { .sched_priority = prio };
-    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) setpriority(PRIO_PROCESS, 0, -10);
-}
-
-static void *fe_worker_fn(void *arg) {
-    fe_worker_t *w = (fe_worker_t *)arg;
-    first_in_line(5);
-    if (ofdm_frontend_start_thread(w->fe) < 0) fprintf(stderr, "open_ofdm: no equalizer thread, decoding on one\n");
-    pin_core(1);
-    first_in_line(6);           /* the equalizer thread keeps the 6 it pinned with */
-    for (;;) {
-        uint32_t wr = __atomic_load_n(&w->wr, __ATOMIC_ACQUIRE);
-        if (w->rd == wr) {
-            pthread_mutex_lock(&w->mu);
-            __atomic_store_n(&w->fe_waits, 1, __ATOMIC_SEQ_CST);
-            while (w->rd == (wr = __atomic_load_n(&w->wr, __ATOMIC_SEQ_CST)) && !w->stop)
-                pthread_cond_wait(&w->cv, &w->mu);
-            __atomic_store_n(&w->fe_waits, 0, __ATOMIC_RELEASE);
-            const int stop = w->stop && w->rd == wr;
-            pthread_mutex_unlock(&w->mu);
-            if (stop) break;
-            continue;
-        }
-        while (w->rd != wr) {
-            unsigned idx = w->rd % FE_Q_SLOTS;
-            ofdm_cf_t *data = w->buf[idx];
-            uint8_t *iq_data = w->iq_buf[idx];
-            unsigned iq_sh = w->iq_shift[idx];
-            uint8_t ant_sw = w->ant_changed[idx];
-            size_t n = w->len[idx];
-
-            if (ant_sw) ofdm_frontend_antenna_changed(w->fe);
-            if (w->direct_iq44) {
-                if (w->iq_fmt == IQP_FMT_IQ88_27M)      ofdm_frontend_push_iq88_direct(w->fe, w->rs, iq_data, n, iq_sh, on_live_frame, w->pic);
-                else if (w->iq_fmt == IQP_FMT_IQ66_27M) ofdm_frontend_push_iq66_direct(w->fe, w->rs, iq_data, n, iq_sh, on_live_frame, w->pic);
-                else                                    ofdm_frontend_push_iq44_direct(w->fe, w->rs, iq_data, n, iq_sh, on_live_frame, w->pic);
-#if defined(__aarch64__)
-            } else if (w->use_f16) {
-                ofdm_frontend_push_resampled_f16(w->fe, w->buf_f16[idx], n, on_live_frame, w->pic);
-#endif
-            } else {
-                ofdm_frontend_push_resampled(w->fe, data, n, on_live_frame, w->pic);
-            }
-
-            __atomic_store_n(&w->rd, w->rd + 1u, __ATOMIC_RELEASE);
-        }
-    }
-    return NULL;
-}
-
-/* ---- Live receiver ---- */
-static int run_live(int freq_mhz, int band_sel, int rf_bw, int use_nco, int gain_db, int show_osd, const char *hook_path) {
-    const int auto_band = (band_sel < 0);
-    ofdm_band_t band = auto_band ? OFDM_BAND_WIDE : (ofdm_band_t)band_sel;
-    const char *run_dir = getenv("TG_RUN_DIR");
-    if (run_dir && run_dir[0] && !isatty(STDERR_FILENO)) {
-        char logp[256];
-        snprintf(logp, sizeof logp, "%s/%s", run_dir, TG_OPEN_OFDM_LOG_FILE);
-        if (freopen(logp, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
-    }
-
-    char lockp[256];
-    snprintf(lockp, sizeof lockp, "%s/view.lock", (run_dir && run_dir[0]) ? run_dir : "/tmp");
-    int lock_fd = open(lockp, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
-        fprintf(stderr, "open_ofdm: another instance is already running\n");
-        close(lock_fd);
-        return 1;
-    }
-
-    ofdm_settings_t set;
-    const char *cfg_path = TG_PATH_CONFIG "/" OFDM_SETTINGS_FILE;
-    ofdm_settings_read(cfg_path, &set);
-    __atomic_store_n(&g_show_osd, access(cfg_path, F_OK) == 0 ? set.osd : show_osd, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_diversity, access(cfg_path, F_OK) == 0 ? set.diversity : 1, __ATOMIC_RELAXED);
-
-    live_ctx_t lctx = { .freq_mhz = freq_mhz, .band = band };
-    pthread_mutex_init(&lctx.screen_mu, NULL);
-    keys_start();
-    later_start();
-    first_in_line(7);
-    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "LOADING THE SPARROW2 RECEIVE HOOK", NULL);
-    if (!lctx.screen_ok) {
-        fprintf(stderr, "open_ofdm: failed to open display\n");
-        goto out_screen;
-    }
-    hud_start(hud_sample, cfg_path, on_hud_settings);
-    pin_core(3);
-
-    char detail[96];
-    snprintf(detail, sizeof detail, "%s %d MHz (%s)", ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band));
-    write_home_status("amber", "Starting", detail, "Start", 0);
-
-    int loaded_here = 0;
-    if (!radio_hooked()) {
-        fprintf(stderr, "open_ofdm: loading Sparrow2 receive hook from %s\n", hook_path);
-        if (radio_load(hook_path, &g_stop) < 0) {
-            fprintf(stderr, "open_ofdm: failed to load radio hook\n");
-            draw_status_screen(&lctx, "RADIO HOOK FAILED", HUD_RED, "SEE OPENOFDM LOG", NULL);
-            usleep(2000000);
-            goto out_screen;
-        }
-        loaded_here = 1;
-        draw_status_screen(&lctx, "STARTING", HUD_WHITE, "PARKING THE O4 RADIO", NULL);
-        if (radio_park(8000, &g_stop) < 0) {
-            fprintf(stderr, "open_ofdm: radio park timed out\n");
-            draw_status_screen(&lctx, "RADIO DID NOT START", HUD_RED, "SEE OPENOFDM LOG", NULL);
-            usleep(2000000);
-            radio_stock(1);
-            goto out_screen;
-        }
-    }
-
-    if (radio_open() < 0) {
-        fprintf(stderr, "open_ofdm: radio_open failed\n");
-        draw_status_screen(&lctx, "NO RADIO", HUD_RED, "SEE OPENOFDM LOG", NULL);
-        usleep(2000000);
-        if (loaded_here) radio_stock(1);
-        goto out_screen;
-    }
-
-    int ch_idx = ofdm_ch_index(freq_mhz);
-    if (ch_idx < 0) ch_idx = 0;
-    int again = 0, retried_ring = 0;
-    int cur_gain = gain_db; /* kept over a new antenna: the AGC took seconds to come back up */
-
-    while (!g_stop) {
-        lctx.freq_mhz = freq_mhz;
-        lctx.tuned_us = now_us();
-        hud_update_state(0u, cur_gain, 2, 0, NULL, 0.0, ch_idx);
-        snprintf(detail, sizeof detail, "%s %d MHz (%s)", ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band));
-        if (!again) {
-            draw_status_screen(&lctx, "TUNING", HUD_WHITE, NULL, NULL);
-            cur_gain = gain_db;
-        }
-        again = 0;
-        radio_gain(cur_gain);
-        if (radio_tune(freq_mhz) < 0) {
-            fprintf(stderr, "open_ofdm: radio_tune(%d) failed\n", freq_mhz);
-            draw_status_screen(&lctx, "TUNE FAILED", HUD_RED, "SEE OPENOFDM LOG", NULL);
-            usleep(2000000);
-            break;
-        }
-        const int cur_div = __atomic_load_n(&g_diversity, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_div_changed, 0, __ATOMIC_RELAXED);
-        int ant = 2;
-        if (auto_band || !cur_div) probe_channel(freq_mhz, auto_band, band, &ant, &band);
-        lctx.band = band;
-        snprintf(detail, sizeof detail, "%s %d MHz (%s)", ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band));
-        const int eff_bw = (rf_bw == 20 || rf_bw == 27 || rf_bw == 270 || rf_bw == 30) ? rf_bw : (band == OFDM_BAND_WIDE ? 27 : 20);
-        uint32_t r_flags = (eff_bw == 20) ? RADIO_FLAGS_OFDM20 :
-                           (eff_bw == 30) ? RADIO_FLAGS_OFDM30 :
-                           (eff_bw == 270) ? RADIO_FLAGS_OFDM27_CP : RADIO_FLAGS_OFDM27_HW;
-        if (!use_nco) r_flags &= ~IQP_F_NCO_500K;
-        /* Wideband quad diversity uses MRC4 (IQP_F_FOUR) when CP is active, with IQP_F_ANT_SLOW as
-         * graceful fallback if CP is absent and HW 27M runs on a single-antenna ring. */
-        const uint32_t div_flag = (eff_bw == 20 || eff_bw == 30) ? IQP_F_ANT_SLOW : (IQP_F_FOUR | IQP_F_ANT_SLOW);
-        if (radio_start(cur_div ? RADIO_ALL : (1 << ant), cur_div ? (r_flags | div_flag) : r_flags) < 0) {
-            fprintf(stderr, "open_ofdm: radio_start failed\n");
-            draw_status_screen(&lctx, "STREAM FAILED", HUD_RED, "SEE OPENOFDM LOG", NULL);
-            usleep(2000000);
-            break;
-        }
-
-        radio_frame_t *first_f = NULL;
-        for (int w = 0; w < 8 && !g_stop && !first_f; w++) {
-            first_f = radio_next(250);
-            if (!first_f) {
-                radio_stats_t rst;
-                radio_stats(&rst);
-                if (rst.failed) break;
-            }
-        }
-        if (!first_f) {
-            radio_stop();
-            if (g_stop) break;
-            fprintf(stderr, "open_ofdm: radio stream failed before first frame\n");
-            draw_status_screen(&lctx, "STREAM LOST", HUD_RED, "PRESS BACK AND START AGAIN", NULL);
-            usleep(2000000);
-            break;
-        }
-        const uint8_t first_fmt = first_f->u.h.fmt & IQP_FMT_MASK;
-        radio_stats_t first_st;
-        radio_stats(&first_st);
-        const uint32_t r_rate = (first_fmt == IQP_FMT_IQ88_27M || first_fmt == IQP_FMT_IQ66_27M || first_fmt == IQP_FMT_IQ44_27M) ? RADIO_RATE_OFDM27 :
-                                (first_fmt == IQP_FMT_IQ44_30M) ? RADIO_RATE_OFDM30 : RADIO_RATE_OFDM20;
-        const int is_hw27 = (first_st.hw27 != 0u);
-        const char *bw_tag = (first_fmt == IQP_FMT_IQ88_27M) ? "bw5-27M-cp88" :
-                             (first_fmt == IQP_FMT_IQ66_27M && is_hw27) ? "bw5-27M-hw66" :
-                             (first_fmt == IQP_FMT_IQ66_27M && cur_div) ? "bw5-27M-mrc4" :
-                             (first_fmt == IQP_FMT_IQ66_27M) ? "bw5-27M-cp66" :
-                             (first_fmt == IQP_FMT_IQ44_27M) ? (is_hw27 ? "bw5-27M-hw" : "bw5-27M-cp") :
-                             (first_fmt == IQP_FMT_IQ44_30M) ? "bw5-30M" : "bw5-20M";
-        const char *fmt_tag = (first_fmt == IQP_FMT_IQ88_27M) ? "IQ88" :
-                              (first_fmt == IQP_FMT_IQ66_27M) ? "IQ66" : "IQ44";
-
-        ofdm_frontend_t *fe = ofdm_frontend_create(r_rate, 0.0, 8, band);
-        ofdm_resampler_t rs;
-        if (!fe || ofdm_resampler_init(&rs, r_rate, 0.0, band) < 0) {
-            if (fe) ofdm_frontend_destroy(fe);
-            radio_done();
-            radio_stop();
-            break;
-        }
-        lctx.fe = fe;
-        __atomic_store_n(&lctx.last_frame_us, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&lctx.shown_frames, 0u, __ATOMIC_RELAXED);
-
-        fe_worker_t wk;
-        memset(&wk, 0, sizeof wk);
-        pthread_mutex_init(&wk.mu, NULL);
-        pthread_cond_init(&wk.cv, NULL);
-        wk.cap = ofdm_resampler_capacity(&rs, RADIO_FRAME_MAX);
-        pic_worker_t pic;
-        memset(&pic, 0, sizeof pic);
-        pthread_mutex_init(&pic.mu, NULL);
-        pthread_cond_init(&pic.cv, NULL);
-        pic.lctx = &lctx;
-        for (int s = 0; s < PIC_SLOTS; s++) pic.cells[s] = (uint8_t *)malloc(OFDM_MAX_STREAM);
-        pthread_t pic_th;
-        pthread_create(&pic_th, NULL, pic_worker_fn, &pic);
-
-        /* Run unpack/DC on run_live main thread (prio 7) so fe_worker_fn (prio 6) only runs fe_track. */
-        const int direct_iq44 = 0;
-        wk.direct_iq44 = direct_iq44;
-        wk.iq_fmt = first_fmt;
-        wk.rs = &rs;
-        wk.fe = fe;
-        wk.pic = &pic;
-#if defined(__aarch64__)
-        wk.use_f16 = (!direct_iq44 && rs.up == 1 && rs.down == 1 && rs.cycles_per_sample == 0.0);
-#endif
-        for (int s = 0; s < FE_Q_SLOTS; s++) {
-            if (direct_iq44) wk.iq_buf[s] = (uint8_t *)malloc(RADIO_FRAME_MAX);
-#if defined(__aarch64__)
-            else if (wk.use_f16) wk.buf_f16[s] = (ofdm_cf16_t *)malloc(wk.cap * sizeof(ofdm_cf16_t));
-#endif
-            else wk.buf[s] = (ofdm_cf_t *)malloc(wk.cap * sizeof(ofdm_cf_t));
-        }
-        pthread_t fe_th;
-        pthread_create(&fe_th, NULL, fe_worker_fn, &wk);
-
-        uint64_t last_ui = 0, last_log = now_us(), last_agc = now_us(), last_hud = last_agc;
-        uint32_t last_peak = 0, usb_frames = 0, prev_usb = 0;
-        int checked_start = 0;
-        write_home_status("amber", "Searching", detail, "Search", 0);
-        uint64_t locked_us = now_us();
-        static FILE *dump;
-        static int dumped;
-        static uint64_t dump_bytes, dump_limit;
-        if (!dumped && getenv("OFDM_DUMP")) {
-            dump = fopen(getenv("OFDM_DUMP"), "wb");
-            dumped = 1;
-            long mb = getenv("OFDM_DUMP_MB") ? atol(getenv("OFDM_DUMP_MB")) : 16L;
-            if (mb < 1L) mb = 1L;
-            if (mb > 512L) mb = 512L;
-            dump_limit = (uint64_t)mb << 20;
-        }
-        int cur_ant = cur_div ? (int)((first_f->u.h.fmt >> 4) & 3u) : ant;
-        ant = cur_ant;
-        int pending_ant_sw = 0, div_restart = 0;
-        fprintf(stderr, "open_ofdm: tuned %d MHz (%s, %.2f MS/s %s, %s, nco=%d, gain %d dB, %s antenna %d)\n",
-                freq_mhz, ofdm_band_name(band), (double)r_rate / 1e6, fmt_tag, bw_tag,
-                (r_flags & IQP_F_NCO_500K) ? 1 : 0, cur_gain,
-                cur_div ? (is_hw27 || eff_bw == 20 || eff_bw == 30 ? "div" : "quad") : "single", ant);
-
-        while (!g_stop) {
-            int delta = __atomic_exchange_n(&g_ch_delta, 0, __ATOMIC_RELAXED);
-            if (delta != 0) {
-                ch_idx = ((ch_idx + delta) % OFDM_NUM_CH + OFDM_NUM_CH) % OFDM_NUM_CH;
-                freq_mhz = OFDM_CH[ch_idx].freq_mhz;
-                break; /* retune */
-            }
-            if (__atomic_exchange_n(&g_div_changed, 0, __ATOMIC_RELAXED)) { div_restart = 1; break; }
-            radio_frame_t *f = first_f ? first_f : radio_next(250);
-            first_f = NULL;
-            if (!f) {
-                radio_stats_t rst;
-                radio_stats(&rst);
-                if (rst.failed) {
-                    fprintf(stderr, "open_ofdm: radio stream failed (frames=%u restarts=%u)\n", rst.frames, rst.restarts);
-                    draw_status_screen(&lctx, "STREAM LOST", HUD_RED, "PRESS BACK AND START AGAIN", NULL);
-                    usleep(2000000);
-                    break;
-                }
-                continue;
-            }
-            uint16_t n = f->u.h.n;
-            last_peak = f->u.h.peak;
-            usb_frames++;
-            if (!checked_start && usb_frames == 256u) {
-                checked_start = 1;
-                radio_stats_t rst;
-                radio_stats(&rst);
-                if (!retried_ring && rst.packed && rst.ring_lost * 4u > rst.packed) {
-                    fprintf(stderr, "open_ofdm: high initial ring loss (%.0f%%), restarting stream\n",
-                            rst.ring_lost * 100.0 / (double)(rst.packed + rst.ring_lost));
-                    again = 1;
-                    retried_ring = 1;
-                    radio_done();
-                    break;
-                }
-            }
-            const size_t plen = iqp_payload_bytes(f->u.h.fmt, n);
-            if (cur_div) {
-                const int new_ant = (int)((f->u.h.fmt >> 4) & 3u);
-                if (new_ant != cur_ant) {
-                    const int old_ant = cur_ant;
-                    cur_ant = ant = new_ant;
-                    if (first_fmt != IQP_FMT_IQ66_27M || is_hw27) {
-                        fprintf(stderr, "open_ofdm: antenna switch %d -> %d\n", old_ant, new_ant);
-                        ofdm_resampler_reset_dc(&rs);
-                        pending_ant_sw = 1;
-                    }
-                    ofdm_status_t ast_sw;
-                    ofdm_frontend_status(fe, &ast_sw);
-                    hud_update_state(last_peak, cur_gain, ant, ast_sw.locked, ast_sw.mode, ast_sw.evm_db, ch_idx);
-                }
-            }
-            uint64_t now = now_us();
-            if (dump && (dump_bytes > 0u ||
-                         (now - lctx.tuned_us >= 800000u && f->u.h.peak >= 200u && f->u.h.peak <= 1350u) ||
-                         (now - lctx.tuned_us >= 1500000u && f->u.h.peak >= 150u))) {
-                const size_t wlen = sizeof(struct iqp_frame_hdr) + plen;
-                if (fwrite(f->u.bytes, 1, wlen, dump) == wlen) dump_bytes += wlen;
-                if (dump_bytes >= dump_limit) {
-                    fclose(dump);
-                    dump = NULL;
-                    fprintf(stderr, "open_ofdm: dump done (%llu MiB)\n", (unsigned long long)(dump_bytes >> 20));
-                }
-            }
-
-            int full = (wk.wr - __atomic_load_n(&wk.rd, __ATOMIC_ACQUIRE)) >= FE_Q_SLOTS;
-            unsigned slot = wk.wr % FE_Q_SLOTS;
-            if (!full) {
-                wk.ant_changed[slot] = (uint8_t)pending_ant_sw;
-                pending_ant_sw = 0;
-                if (direct_iq44) {
-                    memcpy(wk.iq_buf[slot], f->u.bytes + sizeof(struct iqp_frame_hdr), plen);
-                    wk.len[slot] = n;
-                    wk.iq_shift[slot] = f->u.h.shift;
-#if defined(__aarch64__)
-                } else if (wk.use_f16) {
-                    const uint8_t sfmt = f->u.h.fmt & IQP_FMT_MASK;
-                    wk.len[slot] = (sfmt == IQP_FMT_IQ88_27M)
-                                 ? ofdm_resampler_process_iq88_f16(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf_f16[slot])
-                                 : (sfmt == IQP_FMT_IQ66_27M)
-                                 ? ofdm_resampler_process_iq66_f16(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf_f16[slot])
-                                 : ofdm_resampler_process_iq44_f16(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf_f16[slot]);
-#endif
-                } else {
-                    const uint8_t sfmt = f->u.h.fmt & IQP_FMT_MASK;
-                    wk.len[slot] = (sfmt == IQP_FMT_IQ88_27M)
-                                 ? ofdm_resampler_process_iq88(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf[slot])
-                                 : (sfmt == IQP_FMT_IQ66_27M)
-                                 ? ofdm_resampler_process_iq66(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf[slot])
-                                 : ofdm_resampler_process_iq44(&rs, f->u.bytes + sizeof(struct iqp_frame_hdr), n, f->u.h.shift, wk.buf[slot]);
-                }
-                radio_done();
-                __atomic_store_n(&wk.wr, wk.wr + 1u, __ATOMIC_SEQ_CST);
-                if (__atomic_load_n(&wk.fe_waits, __ATOMIC_ACQUIRE)) {
-                    pthread_mutex_lock(&wk.mu);
-                    pthread_cond_signal(&wk.cv);
-                    pthread_mutex_unlock(&wk.mu);
-                }
-            } else {
-                radio_done();
-                wk.drops++;
-            }
-
-            /* Periodic HUD snapshot (150 ms) and decoupled AGC (150 ms search / 1500 ms locked, 100 ms emergency clip). */
-            ofdm_status_t ast;
-            int have_ast = 0;
-            if (now - last_hud >= 150000u) {
-                last_hud = now;
-                ofdm_frontend_status(fe, &ast);
-                have_ast = 1;
-                radio_stats_t hrst;
-                radio_stats(&hrst);
-                for (int a = 0; a < 4; a++) __atomic_store_n(&g_hud_ant_pwr[a], hrst.ant_pwr[a], __ATOMIC_RELAXED);
-                hud_update_state(last_peak, cur_gain, ant, ast.locked, ast.mode, ast.evm_db, ch_idx);
-            }
-            if (!have_ast && ((last_peak >= 1850u && now - last_agc >= 100000u) || now - last_agc >= 150000u)) {
-                ofdm_frontend_status(fe, &ast);
-                have_ast = 1;
-            }
-            if (have_ast) {
-                const int locked = ast.locked;
-                const uint64_t agc_period = locked ? 1500000u : 150000u;
-                if ((last_peak >= 1850u && now - last_agc >= 100000u) || now - last_agc >= agc_period) {
-                    last_agc = now;
-                    int ng = cur_gain;
-                    if (last_peak >= 1850u && cur_gain > RADIO_GAIN_MIN)
-                        ng = cur_gain - 9;
-                    else if (last_peak > (locked ? 1550u : 1200u) && cur_gain > RADIO_GAIN_MIN)
-                        ng = cur_gain - 6;
-                    else if (last_peak < (locked ? 250u : 200u) && cur_gain < 35)
-                        ng = cur_gain + 6;
-                    if (ng < RADIO_GAIN_MIN) ng = RADIO_GAIN_MIN;
-                    if (ng > 35) ng = 35;
-                    if (locked) locked_us = now;
-                    else if (now - locked_us > 3000000u) { again = 1; break; }
-                    if (ng != cur_gain) { cur_gain = ng; radio_gain(cur_gain); }
-                }
-            }
-            const uint64_t now_ui = now_us();
-            const uint64_t last_f = __atomic_load_n(&lctx.last_frame_us, __ATOMIC_ACQUIRE);
-            const uint64_t shown_f = __atomic_load_n(&lctx.shown_frames, __ATOMIC_RELAXED);
-            const uint64_t grace_us = shown_f ? 1500000u : 500000u;
-            if (now_ui - last_ui >= 250000u && (last_f == 0u || (now_ui > last_f && now_ui - last_f >= grace_us))) {
-                last_ui = now_ui;
-                ofdm_status_t st;
-                ofdm_frontend_status(fe, &st);
-                live_info_t in = { .gain_db = cur_gain, .peak = last_peak, .sync = st.acq_cp >= 0.5f,
-                                   .locked = st.locked, .video = 0, .evm_db = st.evm_db, .cp = st.acq_cp };
-                const int waited = now_ui - lctx.tuned_us > 4000000u;
-                const char *hint = st.locked ? "WAITING FOR A WHOLE FRAME"
-                                 : !waited ? "LOOKING FOR AN OPENOFDM SIGNAL"
-                                 : in.sync ? "SIGNAL SEEN, NO LOCK YET"
-                                 : est_dbm(last_peak, cur_gain) > -85 ? (band == OFDM_BAND_WIDE ? "SIGNAL TOO WEAK OR UNSUPPORTED MODE" : "SET THE VTX TO 540P60 NARROWBAND")
-                                 : "NO SIGNAL: CHECK VTX CHANNEL AND POWER";
-                draw_status_screen(&lctx, shown_f ? "PICTURE LOST" : st.locked ? "LOCKED" : "SEARCHING",
-                                   shown_f ? HUD_RED : st.locked ? HUD_GREEN : HUD_AMBER, hint, &in);
-            }
-            if (now - last_log >= 2000000u) {
-                last_log = now;
-                ofdm_status_t st;
-                ofdm_frontend_status(fe, &st);
-                radio_stats_t rst;
-                radio_stats(&rst);
-                uint32_t df = usb_frames - prev_usb; prev_usb = usb_frames;
-                const uint64_t log_shown = __atomic_load_n(&lctx.shown_frames, __ATOMIC_RELAXED);
-                /* cyc: the hook's packer, core cycles a sample; its budget at 620 MHz and 20.48 MS/s is about 30 */
-                char logline[512];
-                snprintf(logline, sizeof logline,
-                         "open_ofdm: %dMHz ant=%d usb/2s=%u ovr=%u rlost=%llu qdrop=%u cyc=%.1f ucyc=%.1f cpcyc=%.1f g=%ddB pk=%u locked=%d conj=%d cp=%.2f hr=%.2f pil=%.2f d=%d mode=%s frames=%llu shown=%llu rep=%llu evm=%.1fdB pauses=%u paused=%llu drop=%llu apwr=%u,%u,%u,%u\n",
-                         freq_mhz, ant, df, rst.overruns, (unsigned long long)rst.ring_lost, wk.drops,
-                         rst.packed ? (double)rst.pack_cycles / (double)rst.packed : 0.0,
-                         rst.packed ? (double)rst.usb_cycles / (double)rst.packed : 0.0,
-                         rst.packed ? (double)rst.cp_cycles / (double)rst.packed : 0.0,
-                         cur_gain, last_peak, st.locked, st.conj, st.acq_cp, st.acq_hole, st.acq_pil, st.acq_d,
-                         st.mode ? st.mode->name : "?",
-                         (unsigned long long)st.frames, (unsigned long long)log_shown,
-                         (unsigned long long)__atomic_load_n(&pic.replaced, __ATOMIC_RELAXED), st.evm_db,
-                         rst.pauses, (unsigned long long)rst.paused, (unsigned long long)st.dropped,
-                         rst.ant_pwr[0], rst.ant_pwr[1], rst.ant_pwr[2], rst.ant_pwr[3]);
-                if (g_later.running) later_to(LATER_LOG, "", logline, 0);
-                else fputs(logline, stderr);
-                if (st.locked) {
-                    char val[64];
-                    snprintf(val, sizeof val, "%s %.0fdB", st.mode ? st.mode->name : "OFDM", -st.evm_db);
-                    write_home_status("green", val, detail, "Live", link_bars(st.evm_db));
-                } else {
-                    write_home_status("amber", "Searching", detail, "Wait", 0);
-                }
-            }
-        }
-        hud_update_state(0u, cur_gain, ant, 0, NULL, 0.0, ch_idx);
-        pthread_mutex_lock(&wk.mu);
-        wk.stop = 1;
-        pthread_cond_signal(&wk.cv);
-        pthread_mutex_unlock(&wk.mu);
-        pthread_join(fe_th, NULL);
-        ofdm_frontend_destroy(fe);
-        lctx.fe = NULL;
-        pthread_mutex_lock(&pic.mu);
-        pic.stop = 1;
-        pthread_cond_signal(&pic.cv);
-        pthread_mutex_unlock(&pic.mu);
-        pthread_join(pic_th, NULL);
-        for (int s = 0; s < PIC_SLOTS; s++) free(pic.cells[s]);
-        pthread_mutex_destroy(&pic.mu);
-        pthread_cond_destroy(&pic.cv);
-        __atomic_store_n(&lctx.shown_frames, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&lctx.last_frame_us, 0u, __ATOMIC_RELEASE);
-        for (int s = 0; s < FE_Q_SLOTS; s++) {
-            free(wk.buf[s]);
-#if defined(__aarch64__)
-            free(wk.buf_f16[s]);
-#endif
-            free(wk.iq_buf[s]);
-        }
-        pthread_mutex_destroy(&wk.mu);
-        pthread_cond_destroy(&wk.cv);
-        ofdm_resampler_free(&rs);
-        radio_stop();
-        if (lctx.freq_mhz == freq_mhz && !again && !div_restart) break; /* exited due to stop or failure, not retune */
-    }
-
-    radio_close();
-    if (loaded_here) {
-        draw_status_screen(&lctx, "STOPPING", HUD_WHITE, "RESTORING THE O4 RADIO", NULL);
-        fprintf(stderr, "open_ofdm: restoring stock O4 radio firmware\n");
-        radio_stock(1);
-    }
-
-out_screen:
-    hud_stop();
-    if (lctx.screen_ok) screen_close();
-    pthread_mutex_destroy(&lctx.screen_mu);
-    keys_stop();
-    later_stop();
-    write_home_status("grey", "Off", "Stock O4 restored", "Off", 0);
-    if (lock_fd >= 0) close(lock_fd);
-    return 0;
-}
-
-/* ---- Live receiver (Sparrow2 Phase C standalone demodulator: ap_ofdm + cp_ofdm + CEVA-XC DSP) ---- */
+/* ---- Live receiver (Sparrow2 standalone demodulator: ap_ofdm + cp_ofdm/l1c_ofdm + CEVA-XC DSP) ---- */
 static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int show_osd,
                        const char *ap_path, const char *cp_path, const char *l1c_path,
                        const char *boot_path, const char *rpc_path) {
@@ -1490,12 +875,16 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
     ofdm_settings_read(cfg_path, &set);
     __atomic_store_n(&g_show_osd, access(cfg_path, F_OK) == 0 ? set.osd : show_osd, __ATOMIC_RELAXED);
     __atomic_store_n(&g_diversity, access(cfg_path, F_OK) == 0 ? set.diversity : 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_aspect, access(cfg_path, F_OK) == 0 ? set.aspect : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_early, access(cfg_path, F_OK) == 0 ? set.early : 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rec_by_osd, set.rec_switch, __ATOMIC_RELAXED);
 
     live_ctx_t lctx = { .freq_mhz = freq_mhz, .band = band };
     pthread_mutex_init(&lctx.screen_mu, NULL);
     keys_start();
     later_start();
-    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "BOOTING SPARROW2 PHASE C DEMODULATOR", NULL);
+    first_in_line(6);
+    draw_status_screen(&lctx, "STARTING", HUD_WHITE, "BOOTING SPARROW2 DEMODULATOR", NULL);
     if (!lctx.screen_ok) {
         fprintf(stderr, "open_ofdm: failed to open display\n");
         goto out_screen;
@@ -1513,7 +902,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
             fprintf(stderr, "open_ofdm: loading WIP standalone L1C AMT Lite firmware (%s, %s)\n", ap_path, l1c_path);
             lrc = radio_load_s2_lite(ap_path, l1c_path, &g_stop);
         } else {
-            fprintf(stderr, "open_ofdm: loading standalone Sparrow2 Phase C firmware (%s, %s)\n", ap_path, cp_path);
+            fprintf(stderr, "open_ofdm: loading standalone Sparrow2 firmware (%s, %s)\n", ap_path, cp_path);
             lrc = radio_load_s2(ap_path, cp_path, &g_stop);
         }
         if (lrc < 0) {
@@ -1542,8 +931,9 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
         lctx.band = band;
         lctx.tuned_us = now_us();
         const int two_ant = __atomic_load_n(&g_diversity, __ATOMIC_RELAXED) ? 1 : 0;
+        const unsigned ant_mask = two_ant ? ((1u << 2) | (1u << 3)) : (1u << 2);
         __atomic_store_n(&g_div_changed, 0, __ATOMIC_RELAXED);
-        hud_update_state(0u, gain_db, 2, 0, NULL, 0.0, ch_idx);
+        hud_update_state(0u, gain_db, ant_mask, 0, NULL, 0.0, ch_idx);
         snprintf(detail, sizeof detail, "%s %d MHz (%s %d-ant S2)",
                  ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band), two_ant ? 2 : 1);
         draw_status_screen(&lctx, "TUNING", HUD_WHITE, NULL, NULL);
@@ -1556,8 +946,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
             break;
         }
 
-        const uint32_t rate = (band == OFDM_BAND_NARROW) ? 17000000u : RADIO_RATE_OFDM27;
-        ofdm_frontend_t *fe = ofdm_frontend_create(rate, 0.0, 8, band);
+        ofdm_frontend_t *fe = ofdm_frontend_create(band);
         if (!fe) { s2_radio_stop(); break; }
         lctx.fe = fe;
         __atomic_store_n(&lctx.last_frame_us, 0u, __ATOMIC_RELEASE);
@@ -1566,11 +955,11 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
         pic_worker_t pic;
         memset(&pic, 0, sizeof pic);
         pthread_mutex_init(&pic.mu, NULL);
-        pthread_cond_init(&pic.cv, NULL);
         pic.lctx = &lctx;
-        for (int s = 0; s < PIC_SLOTS; s++) pic.cells[s] = (uint8_t *)malloc(OFDM_MAX_STREAM);
+        ps_init(&pic.ps);
         pthread_t pic_th;
         pthread_create(&pic_th, NULL, pic_worker_fn, &pic);
+        ofdm_frontend_set_row_cb(fe, on_live_row, &pic);
 
         static FILE *s2_dump;
         static int s2_dumped;
@@ -1627,8 +1016,8 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                 if (pkts[i].magic != S2_OFDM_SYM_PKT_MAGIC) continue;
                 last_bpwr = pkts[i].band_pwr;
                 ofdm_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
-                                         pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
-                                         pkts[i].dl_iq, pkts[i].nib, on_live_frame, &pic);
+                                          pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
+                                          pkts[i].dl_iq, pkts[i].nib, on_live_frame, &pic);
             }
             s2_radio_done();
 
@@ -1639,7 +1028,13 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                 ofdm_frontend_status(fe, &ast);
                 uint32_t pk_est = (last_bpwr > 1.0f) ? (uint32_t)sqrtf(last_bpwr) : 0u;
                 if (pk_est > 2048u) pk_est = 2048u;
-                hud_update_state(pk_est, gain_db, 2, ast.locked, ast.mode, ast.evm_db, ch_idx);
+                hud_update_state(pk_est, gain_db, ant_mask, ast.locked, ast.mode, ast.evm_db, ch_idx);
+                if (!__atomic_load_n(&g_rec_by_osd, __ATOMIC_RELAXED)) {
+                    g_rec_switch = (rec_switch_t){ -1, -1, 0 };
+                } else if (ast.locked && rec_switch_step(&g_rec_switch, rec_switch_read(ofdm_frontend_osd(fe)), 3)) {
+                    fprintf(stderr, "open_ofdm: record switch %s\n", g_rec_switch.is ? "on" : "off");
+                    last_log = 0;
+                }
             }
 
             const uint64_t last_f = __atomic_load_n(&lctx.last_frame_us, __ATOMIC_ACQUIRE);
@@ -1655,13 +1050,17 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                                    .locked = st.locked, .video = 0, .evm_db = st.evm_db, .cp = st.acq_cp };
                 const char *hint = st.locked ? "WAITING FOR A WHOLE FRAME"
                                  : (now - lctx.tuned_us > 4000000u) ? "NO SIGNAL: CHECK VTX CHANNEL AND POWER"
-                                 : "SPARROW2 PHASE C SEARCHING";
+                                 : "SPARROW2 SEARCHING";
                 draw_status_screen(&lctx, shown_f ? "PICTURE LOST" : st.locked ? "LOCKED" : "SEARCHING",
                                    shown_f ? HUD_RED : st.locked ? HUD_GREEN : HUD_AMBER, hint, &in);
             }
 
             if (now - last_log >= 2000000u) {
                 last_log = now;
+                if (access(SHOT_DIR "shot.req", F_OK) == 0) {
+                    unlink(SHOT_DIR "shot.req");
+                    __atomic_store_n(&g_shot, 1, __ATOMIC_RELAXED);
+                }
                 ofdm_status_t st;
                 ofdm_frontend_status(fe, &st);
                 s2_radio_stats_t rst;
@@ -1669,14 +1068,15 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                 uint64_t dc = rst.chunks - prev_chunks;
                 prev_chunks = rst.chunks;
                 const uint64_t log_shown = __atomic_load_n(&lctx.shown_frames, __ATOMIC_RELAXED);
-                char logline[384];
+                char pt[192], logline[640];
+                pic_times(&pic, pt, sizeof pt);
                 snprintf(logline, sizeof logline,
-                         "open_ofdm (s2): %dMHz %d-ant chunks/2s=%llu rdrop=%u locked=%d mode=%s frames=%llu shown=%llu rep=%llu drop=%llu evm=%.1fdB\n",
+                         "open_ofdm (s2): %dMHz %d-ant chunks/2s=%llu rdrop=%u locked=%d mode=%s frames=%llu shown=%llu rep=%llu drop=%llu evm=%.1fdB | %s\n",
                          freq_mhz, two_ant ? 2 : 1, (unsigned long long)dc, rst.ring_drops,
                          st.locked, st.mode ? st.mode->name : "?",
                          (unsigned long long)st.frames, (unsigned long long)log_shown,
-                         (unsigned long long)__atomic_load_n(&pic.replaced, __ATOMIC_RELAXED),
-                         (unsigned long long)st.dropped, st.evm_db);
+                         (unsigned long long)__atomic_load_n(&pic.ps.replaced, __ATOMIC_RELAXED),
+                         (unsigned long long)st.dropped, st.evm_db, pt);
                 if (g_later.running) later_to(LATER_LOG, "", logline, 0);
                 else fputs(logline, stderr);
                 if (st.locked) {
@@ -1689,7 +1089,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
             }
         }
 
-        hud_update_state(0u, gain_db, 2, 0, NULL, 0.0, ch_idx);
+        hud_update_state(0u, gain_db, ant_mask, 0, NULL, 0.0, ch_idx);
         s2_radio_stop();
         {
             s2_radio_stats_t fst;
@@ -1707,14 +1107,10 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                         tm.agc_updates, tm.overruns);
             }
         }
-        pthread_mutex_lock(&pic.mu);
-        pic.stop = 1;
-        pthread_cond_signal(&pic.cv);
-        pthread_mutex_unlock(&pic.mu);
+        ps_stop(&pic.ps);
         pthread_join(pic_th, NULL);
-        for (int s = 0; s < PIC_SLOTS; s++) free(pic.cells[s]);
+        ps_free(&pic.ps);
         pthread_mutex_destroy(&pic.mu);
-        pthread_cond_destroy(&pic.cv);
         ofdm_frontend_destroy(fe);
         lctx.fe = NULL;
         __atomic_store_n(&lctx.shown_frames, 0u, __ATOMIC_RELAXED);
@@ -1740,7 +1136,7 @@ out_screen:
     return 0;
 }
 
-/* ---- Live OTA regression evaluator (Sparrow2 Phase C live RF -> NV12 Pixel QA & Continuous-Stretch Gate) ---- */
+/* ---- Live OTA regression evaluator (Sparrow2 live RF -> NV12 Pixel QA & Continuous-Stretch Gate) ---- */
 #define EVAL_PIC_SLOTS 4
 typedef struct {
     uint8_t           *cells[EVAL_PIC_SLOTS];
@@ -1888,8 +1284,7 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
         return 1;
     }
 
-    const uint32_t rate = (band == OFDM_BAND_NARROW) ? 17000000u : RADIO_RATE_OFDM27;
-    ofdm_frontend_t *fe = ofdm_frontend_create(rate, 0.0, 8, band);
+    ofdm_frontend_t *fe = ofdm_frontend_create(band);
     if (!fe) {
         s2_radio_stop();
         s2_radio_close();
@@ -1934,8 +1329,8 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
         for (size_t i = 0; i < cnt; i++) {
             if (pkts[i].magic != S2_OFDM_SYM_PKT_MAGIC) continue;
             ofdm_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
-                                     pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
-                                     pkts[i].dl_iq, pkts[i].nib, on_eval_frame, &ectx);
+                                      pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
+                                      pkts[i].dl_iq, pkts[i].nib, on_eval_frame, &ectx);
             syms++;
         }
         s2_radio_done();
@@ -1998,17 +1393,19 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
     return fst.failed ? 1 : 0;
 }
 
-static int run_dsp_test(const char *hook_path, const char *boot_path, const char *rpc_path) {
+static int run_dsp_test(const char *ap_path, const char *cp_path, const char *l1c_path,
+                        const char *boot_path, const char *rpc_path) {
     int loaded_here = 0, rc = 1;
-    if (!radio_hooked()) {
-        if (radio_load(hook_path, &g_stop) < 0) return 1;
+    if (!s2_radio_present()) {
+        int lrc = l1c_path ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+                           : radio_load_s2(ap_path, cp_path, &g_stop);
+        if (lrc < 0) return 1;
         loaded_here = 1;
     }
-    if (radio_open() < 0) { if (loaded_here) radio_stock(1); return 1; }
+    if (s2_radio_open(boot_path, rpc_path) < 0) { if (loaded_here) radio_stock(1); return 1; }
 
-    uint32_t boot_cyc = 0u, noop_cyc = 0u, fft_cyc = 0u;
-    if (radio_dsp_load(boot_path, rpc_path, &boot_cyc) < 0) goto out;
-    if (radio_dsp_rpc(DSP_OP_NOOP, 0u, 0u, 0u, 0u, 0u, &noop_cyc, NULL) < 0) {
+    uint32_t noop_cyc = 0u, fft_cyc = 0u;
+    if (s2_radio_dsp_call(DSP_OP_NOOP, 0u, 0u, 0u, &noop_cyc) < 0) {
         fprintf(stderr, "dsp-test: OP_NOOP failed\n");
         goto out;
     }
@@ -2020,9 +1417,9 @@ static int run_dsp_test(const char *hook_path, const char *boot_path, const char
         in_iq[2 * n]     = (int16_t)lrint(1536.0 * cos(ang));
         in_iq[2 * n + 1] = (int16_t)lrint(1536.0 * sin(ang));
     }
-    if (radio_dsp_write(0x20000u, in_iq, sizeof in_iq) < 0 ||
-        radio_dsp_rpc(DSP_OP_FFT1024, 0x20000u, 0x22000u, 0x24000u, 0u, 0u, &fft_cyc, NULL) < 0 ||
-        radio_dsp_read(0x22000u, out_iq, sizeof out_iq) < 0) {
+    if (s2_radio_dsp_write(0x20000u, in_iq, sizeof in_iq) < 0 ||
+        s2_radio_dsp_call(DSP_OP_FFT1024, 0x20000u, 0x22000u, 0x24000u, &fft_cyc) < 0 ||
+        s2_radio_dsp_read(0x22000u, out_iq, sizeof out_iq) < 0) {
         fprintf(stderr, "dsp-test: OP_FFT1024 transfer/RPC failed\n");
         goto out;
     }
@@ -2041,13 +1438,12 @@ static int run_dsp_test(const char *hook_path, const char *boot_path, const char
     }
     const double sfdr_db = 10.0 * log10(best_p / (max_spur > 1e-12 ? max_spur : 1e-12));
     const int pass = (best_k == k0 && sfdr_db >= 65.0);
-    fprintf(stderr, "dsp-test: boot=%.1fus noop=%.2fus fft1024=%.2fus peak_bin=%d/%d sfdr=%.1fdB %s\n",
-            (double)boot_cyc / 624.0, (double)noop_cyc / 624.0, (double)fft_cyc / 624.0,
+    fprintf(stderr, "dsp-test: noop=%.2fus fft1024=%.2fus peak_bin=%d/%d sfdr=%.1fdB %s\n",
+            (double)noop_cyc / 416.0, (double)fft_cyc / 416.0,
             best_k, k0, sfdr_db, pass ? "PASS" : "FAIL");
     rc = pass ? 0 : 1;
 out:
-    (void)radio_dsp_halt();
-    radio_close();
+    s2_radio_close();
     if (loaded_here) radio_stock(1);
     return rc;
 }
@@ -2057,16 +1453,15 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     ofdm_blocks_init();
 
-    const char *hook_path = TG_PATH_CURRENT "/mods/open_ofdm/assets/radio_hook.bin";
     const char *ap_path   = TG_PATH_CURRENT "/mods/open_ofdm/assets/ap_ofdm.bin";
     const char *cp_path   = TG_PATH_CURRENT "/mods/open_ofdm/assets/cp_ofdm.bin";
     const char *l1c_path  = TG_PATH_CURRENT "/mods/open_ofdm/assets/l1c_ofdm.bin";
     const char *boot_path = TG_PATH_CURRENT "/mods/open_ofdm/assets/dsp_boot.bin";
     const char *rpc_path  = TG_PATH_CURRENT "/mods/open_ofdm/assets/dsp_rpc.bin";
     if (argc >= 2 && strcmp(argv[1], "stock") == 0) return radio_stock(1) == 0 ? 0 : 1;
-    if (argc >= 3 && strcmp(argv[1], "load") == 0) return radio_load(argv[2], &g_stop) == 0 ? 0 : 1;
     if (argc >= 4 && strcmp(argv[1], "load-s2") == 0) return radio_load_s2(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
     if (argc >= 4 && strcmp(argv[1], "load-s2-lite") == 0) return radio_load_s2_lite(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
+
     if (argc >= 2 && strcmp(argv[1], "demod-batch") == 0) {
         s2_demod_batch_cfg_t cfg;
         memset(&cfg, 0, sizeof cfg);
@@ -2115,6 +1510,7 @@ int main(int argc, char **argv) {
         if (loaded_here) radio_stock(1);
         return rc == 0 ? 0 : 1;
     }
+
     if (argc >= 2 && strcmp(argv[1], "live-eval") == 0) {
         int ev_freq = TG_OPEN_OFDM_DEFAULT_FREQ;
         ofdm_band_t ev_band = OFDM_BAND_WIDE;
@@ -2162,22 +1558,32 @@ int main(int argc, char **argv) {
                                 ev_best, ev_worst, ev_mid, ev_dump,
                                 ap_path, cp_path, ev_l1c_lite ? l1c_path : NULL, boot_path, rpc_path);
     }
+
     if (argc >= 2 && strcmp(argv[1], "dsp-test") == 0) {
+        int use_lite = 0;
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
+            if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
+            else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
+            else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_lite = 1; }
+            else if (strcmp(argv[i], "--l1c-lite") == 0) use_lite = 1;
             else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
             else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         }
-        return run_dsp_test(hook_path, boot_path, rpc_path);
+        return run_dsp_test(ap_path, cp_path, use_lite ? l1c_path : NULL, boot_path, rpc_path);
     }
 
     if (argc >= 2 && strcmp(argv[1], "scan") == 0) {
-        int gain_db = 12;
+        int gain_db = 12, use_lite = 0;
         const char *out_path = NULL;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) gain_db = atoi(argv[++i]);
             else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
-            else if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
+            else if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
+            else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
+            else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_lite = 1; }
+            else if (strcmp(argv[i], "--l1c-lite") == 0) use_lite = 1;
+            else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
+            else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         }
         char def_out[256];
         if (!out_path) {
@@ -2185,18 +1591,15 @@ int main(int argc, char **argv) {
             snprintf(def_out, sizeof def_out, "%s/scan-results.txt", dd && *dd ? dd : "/tmp");
             out_path = def_out;
         }
-        return run_scan(gain_db, hook_path, out_path);
+        return run_scan(gain_db, out_path, ap_path, cp_path, use_lite ? l1c_path : NULL, boot_path, rpc_path);
     }
 
     int freq_mhz = TG_OPEN_OFDM_DEFAULT_FREQ;
-    int gain_db = 12, show_osd = 1, rf_bw = 0, use_nco = 1;
+    int gain_db = 12, show_osd = 1, use_nco = 1;
     int band_sel = -1;
-    int engine_sel = 0; /* 0=auto (prefer s2 when Phase C assets present), 1=s2, 2=hook */
-    int use_l1c_lite = 0; /* WIP opt-in: standalone l1c_ofdm.bin instead of stock l1c.img + cp_ofdm.bin */
+    int use_l1c_lite = 0;
     const char *replay_path = NULL, *ppm_path = NULL, *best_ppm = NULL, *worst_ppm = NULL;
     int bench_nv12 = 0, do_qa = 0, do_video0 = 0, save_at = 0;
-    uint32_t replay_rate = 40000000u;
-    double offset_hz = 0.0;
     s2_stream_opts_t s2_opts;
     s2_radio_get_opts(&s2_opts);
     if (getenv("OFDM_LO_OFFSET_KHZ")) (void)radio_set_s2_lo_khz(atoi(getenv("OFDM_LO_OFFSET_KHZ")));
@@ -2206,14 +1609,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--band") == 0 && i + 1 < argc) {
             const char *b = argv[++i];
             band_sel = (strcmp(b, "wide") == 0) ? OFDM_BAND_WIDE : (strcmp(b, "narrow") == 0) ? OFDM_BAND_NARROW : -1;
-        }
-        else if (strcmp(argv[i], "--engine") == 0 && i + 1 < argc) {
-            const char *e = argv[++i];
-            engine_sel = (strcmp(e, "s2") == 0) ? 1 : (strcmp(e, "hook") == 0) ? 2 : 0;
-        }
-        else if (strcmp(argv[i], "--bw") == 0 && i + 1 < argc) {
-            const char *v = argv[++i];
-            rf_bw = (strcmp(v, "27cp") == 0) ? 270 : atoi(v);
         }
         else if (strcmp(argv[i], "--nco") == 0 && i + 1 < argc) use_nco = atoi(argv[++i]) ? 1 : 0;
         else if (strcmp(argv[i], "--iqmc") == 0 && i + 1 < argc) s2_opts.iqmc_mode = atoi(argv[++i]);
@@ -2228,7 +1623,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gain-hold") == 0 && i + 1 < argc) s2_opts.gain_hold_db = atoi(argv[++i]);
         else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) gain_db = atoi(argv[++i]);
         else if (strcmp(argv[i], "--osd") == 0 && i + 1 < argc) show_osd = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--hook") == 0 && i + 1 < argc) hook_path = argv[++i];
         else if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
         else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
         else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_l1c_lite = 1; }
@@ -2236,8 +1630,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
         else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) replay_path = argv[++i];
-        else if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) replay_rate = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) offset_hz = atof(argv[++i]);
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm_path = argv[++i];
         else if (strcmp(argv[i], "--save-best") == 0 && i + 1 < argc) { best_ppm = argv[++i]; do_qa = 1; }
         else if (strcmp(argv[i], "--save-worst") == 0 && i + 1 < argc) { worst_ppm = argv[++i]; do_qa = 1; }
@@ -2247,21 +1639,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--video0") == 0) do_video0 = 1;
     }
 
-    if (replay_path) return run_replay(replay_path, replay_rate, band_sel, offset_hz,
-                                       ppm_path, best_ppm, worst_ppm, save_at, bench_nv12, do_qa, do_video0);
+    if (replay_path) return run_replay(replay_path, band_sel, ppm_path, best_ppm, worst_ppm,
+                                       save_at, bench_nv12, do_qa, do_video0);
     s2_radio_set_opts(&s2_opts);
-    if (rf_bw != 0 && rf_bw != 20 && rf_bw != 27 && rf_bw != 270 && rf_bw != 30) {
-        fprintf(stderr, "open_ofdm: invalid --bw %d (expected 20, 27, 27cp, or 30)\n", rf_bw);
-        return 1;
-    }
     if (freq_mhz < TG_OPEN_OFDM_MIN_FREQ || freq_mhz > TG_OPEN_OFDM_MAX_FREQ) return 1;
 
-    const int s2_assets_ok = (access(ap_path, R_OK) == 0 &&
-                              access(use_l1c_lite ? l1c_path : cp_path, R_OK) == 0 &&
-                              access(boot_path, R_OK) == 0 && access(rpc_path, R_OK) == 0);
-    if (engine_sel == 1 || (engine_sel == 0 && rf_bw == 0 && (s2_radio_present() || s2_assets_ok))) {
-        return run_live_s2(freq_mhz, band_sel, use_nco, gain_db, show_osd,
-                           ap_path, cp_path, use_l1c_lite ? l1c_path : NULL, boot_path, rpc_path);
-    }
-    return run_live(freq_mhz, band_sel, rf_bw, use_nco, gain_db, show_osd, hook_path);
+    return run_live_s2(freq_mhz, band_sel, use_nco, gain_db, show_osd,
+                       ap_path, cp_path, use_l1c_lite ? l1c_path : NULL, boot_path, rpc_path);
 }

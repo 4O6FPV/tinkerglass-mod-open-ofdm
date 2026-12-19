@@ -285,7 +285,8 @@ static void do_scan(tg_ui *ui, view_t *v, ch_row_t rows[NUM_CH], const char *sca
     if (best >= 0) grid_to_channel(v, best);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const int straight = argc > 1 && !strcmp(argv[1], "--last");     /* the last channel, without the list */
     const char *data_dir = getenv("TG_DATA_DIR");
     const char *cfg_file = getenv("TG_CONFIG_FILE");
     char conf_path[256] = "", scan_path[256] = "";
@@ -310,12 +311,13 @@ int main(void) {
     else grid_enter(&v);
     v.side = v.page + 1;
 
-    tg_ui *ui = tg_ui_open("open_ofdm_channels");
-    if (!ui) return 1;
-    tg_ui_key_sounds(ui);
-
-    int launch = -1;
-    for (;;) {
+    int launch = straight ? last : -1;
+    tg_ui *ui = launch >= 0 ? NULL : tg_ui_open("open_ofdm_channels");
+    if (launch < 0) {
+        if (!ui) return 1;
+        tg_ui_key_sounds(ui);
+    }
+    while (launch < 0) {
         draw(ui, &v, rows);
         const int k = tg_ui_key(ui, 500);
         if (k == TG_UI_EXIT) break;
@@ -337,7 +339,7 @@ int main(void) {
             else if (k == TG_UI_OK) { launch = ch_of_label(PAGE[v.page][v.col][v.row]); if (launch >= 0) break; }
         }
     }
-    tg_ui_close(ui);
+    if (ui) tg_ui_close(ui);
 
     if (launch < 0) return 0;
     if (rows[launch].hit == 1) snprintf(band, sizeof band, "narrow");

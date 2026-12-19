@@ -30,11 +30,18 @@ https://github.com/gilankpam/kepyur
 
 Licensed under the GNU General Public License v2.0 or later (GPL-2.0-or-later).
 -------------------------------------------------------------------------------
-OpenDJI — Sparrow2 receive hook / iq_pack.h
+OpenDJI — Sparrow2 loader protocol
 Copyright (c) 2026 LAP87 and contributors
 https://github.com/LAP87/OpenDJI
 
 Licensed under the MIT License.
+-------------------------------------------------------------------------------
+fpvdangy (dji-goggles-3-dangy-ofdm) & tinkerglass-mod-analog — row-streaming
+picstream, 100 Hz beam racing, NEON 16:9 upscale & block decoder, native
+goggles DVR / Betaflight AUX switch, and boot auto-open
+https://github.com/fpvdangy/dji-goggles-3-dangy-ofdm
+
+Licensed under the GNU Affero General Public License v3.0 or later.
 -------------------------------------------------------------------------------
 
 Licensed under the GNU Affero General Public License v3.0 or later. See LICENSE.

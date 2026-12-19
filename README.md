@@ -6,20 +6,21 @@
 > - **Experimental / Work in Progress (Alpha):** This repository contains early, unstable work-in-progress software provided **"as is" without warranty of any kind**. Use entirely at your own risk — do **not** rely on it for flight. While individual Sparrow2 radio/DSP components and synthetic end-to-end pipelines have been tested, **live 5.8 GHz OFDM VTX reception has not yet been validated end-to-end on physical Goggles 3 hardware**.
 > - **Strictly Receive-Only & RAM-Only:** All firmware runs exclusively in volatile RAM with no persistent flash writes, and all transmit paths remain disabled. Exiting the mod or rebooting the goggles restores stock O4 operation. Even so, you are solely responsible for hardware safety and local RF compliance.
 > - **Independent Research — No Affiliation:** This is an independent community research project and is **not affiliated with, endorsed by, or supported by DJI or any commercial FPV video system manufacturer**. All product names and trademarks belong to their respective owners.
-> - **Clean-Room Reverse Engineering — Zero Proprietary Binaries Distributed:** Every source file, Cortex-M7 firmware image (`ap_ofdm.bin`, `cp_ofdm.bin`, `l1c_ofdm.bin`, `radio_hook.bin`, `cp_hook.bin`), CEVA-XC DSP toolchain and bytecode image (`dsp_boot.bin`, `dsp_rpc.bin`), host decoder, and UI graphic in this repository is built from original or open-source clean-room code. **This repository contains and distributes zero proprietary third-party firmware binaries, blobs, cryptographic keys, or artwork.** Where the default runtime path interoperates with the stock `l1c.img`, it loads only the binary already stored on the user's own goggles into volatile RAM; the opt-in WIP `--l1c-lite` (`l1c_ofdm.bin`) driver is an ongoing effort to replace even that runtime dependency.
+> - **Clean-Room Reverse Engineering — Zero Proprietary Binaries Distributed:** Every source file, Cortex-M7 firmware image (`ap_ofdm.bin`, `cp_ofdm.bin`, `l1c_ofdm.bin`), CEVA-XC DSP toolchain and bytecode image (`dsp_boot.bin`, `dsp_rpc.bin`), host decoder, and UI graphic in this repository is built from original or open-source clean-room code. **This repository contains and distributes zero proprietary third-party firmware binaries, blobs, cryptographic keys, or artwork.** Where the default runtime path interoperates with the stock `l1c.img`, it loads only the binary already stored on the user's own goggles into volatile RAM; the opt-in WIP `--l1c-lite` (`l1c_ofdm.bin`) driver is an ongoing effort to replace even that runtime dependency.
 
 OpenOFDM 5.8 GHz digital FPV receiver for **DJI Goggles 3** (`fw 01.00.1600`), built on the **tinkerglass** mod platform using the goggles' onboard **Sparrow2 O4 radio** (no external receiver module).
 
 ```text
 OpenOFDM VTX ))) Sparrow2 O4 radio (wideband 33 MHz RX LPF + ChFIR bypass + HW DCOC + HW +500 kHz NCO + HW IQMC)
-                 ├─ [Default: Phase C standalone] ap_ofdm.bin + cp_ofdm.bin (or WIP --l1c-lite l1c_ofdm.bin)
-                 │    + clean-room CEVA-XC DSP (dsp_boot.bin, dsp_rpc.bin)
-                 │    └─ 2-ant MRC FFT1024 + tracking + EQ + 16-QAM slicing on Sparrow2
-                 │         └─ USB 3.0 (1209:5332, 12.27 MB/s, 480 B/sym) ─► open_ofdm_view (framing + OSD + NV12 IDCT) ─► VIDEO0
-                 └─ [Legacy fallback: --engine hook] radio_hook.bin + cp_hook.bin (IQ66/IQ44 raw stream ─► host OFDM)
+                 └─ Standalone ap_ofdm.bin + cp_ofdm.bin (or WIP --l1c-lite l1c_ofdm.bin)
+                      + clean-room VLIW CEVA-XC DSP (dsp_boot.bin, dsp_rpc.bin)
+                      └─ On-chip MRC FFT1024 + tracking + EQ + 16-QAM slicing on Sparrow2
+                           └─ USB 3.0 (1209:5332, 12.27 MB/s, 480 B/sym)
+                                ─► open_ofdm_view (framing + OSD + row-streamed NEON IDCT + 16:9 upscale + 100 Hz beam racing)
+                                ─► VIDEO0 + native goggles DVR
 ```
 
-Status: **alpha / WIP** — host-tested end-to-end against `fpvDROID`'s synthetic OpenOFDM transmitter (`720p60`, `540p90`, `540p60`), with Sparrow2 wideband filter and clean-room CEVA-XC DSP kernels verified on Goggles 3 silicon, but **not yet validated with a live OpenOFDM VTX on physical Goggles 3 hardware**.
+Status: **alpha / WIP (Phase C + Stage D2 complete — Stage D0/D1 4-ant MRC next)** — Sparrow2-resident on-chip demodulation (`ap_ofdm.bin` hard-float FPv5-SP + clean-room VLIW CEVA-XC DSP + `lukdmine` tracking/restart controls) combined with `fpvdangy`'s row-streamed 100 Hz beam-raced 16:9 display, NEON block decode, native goggles DVR (Record button + Betaflight AUX switch), and `at_start` auto-open. Legacy E3T raw-IQ host demodulation (`--engine hook`) has been removed completely. See [PLAN.md](PLAN.md) for the active **Phase D** roadmap (evaluating 4-ant unknowns and implementing **4-antenna per-subcarrier CEVA-XC MRC**).
 
 ## Architecture & How Reception Works
 
@@ -33,33 +34,21 @@ Based on `Auburn/fpvDROID` and `gilankpam/kepyur`:
 - **Data link & OSD:** 3 subcarriers (`K = -9..-11`) carry a rate-1/2 Viterbi-coded stream with CRC8 packets for VTX status (`0xFF`) and Betaflight MSP DisplayPort OSD (`50×18` / `53×20` grid).
 - **Video coding:** Variable-length DCT macroblocks (`16×8` pixels: two `8×8` luma + two `8×8` chroma halves), decoded directly to **NV12** for the Goggles 3 `VIDEO0` display plane.
 
-### 2. Sparrow2 Radio Front-End & Demodulation Engines
+### 2. Sparrow2 On-Chip Demodulation Engine & Low-Latency E3T Display
 
-#### Default: Phase C On-Chip Standalone Receiver (`--engine auto` / `--engine s2`)
-
-When `ap_ofdm.bin`, `cp_ofdm.bin` (or `l1c_ofdm.bin` with `--l1c-lite`), `dsp_boot.bin`, and `dsp_rpc.bin` are present, `open_ofdm_view` moves the entire OFDM front-end, pilot tracking, and 2-antenna MRC demodulation onto Sparrow2 — leaving the Goggles 3 Cortex-A55 host doing only lightweight frame assembly, Viterbi OSD, and NV12 IDCT:
+All RF/OFDM demodulation runs strictly on Sparrow2 (`ap_ofdm.bin` + `cp_ofdm.bin` / `--l1c-lite` `l1c_ofdm.bin` + `dsp_boot.bin` / `dsp_rpc.bin`) — leaving the Goggles 3 Cortex-A55 host doing only thin frame assembly, Viterbi OSD, row-streamed NEON IDCT + 16:9 upscale, 100 Hz beam-raced `VIDEO0` display, and native goggles DVR:
 
 - **Standalone bare-metal AP + CP firmware** (`hook/ap_ofdm.c`, `hook/cp_ofdm.c`, `hook/s2/*.h`): replaces stock `ap.img`, `cp.img`, and `dsp.img` in volatile RAM (strictly receive-only, zero flash writes, stock O4 cleanly restored on exit). Configures the wideband 33 MHz RX analog LPF, RXDFE Channel FIR bypass, hardware DCOC/IQMC, lock-free atomic `+500 kHz` RXDFE NCO, native 27.000 MS/s RXDFE rate, and Band 4 expansion (`5470.5–5969.5 MHz`).
 - **2-bank overlapped AP + CEVA-XC DSP demodulator** (`hook/s2/s2_ofdm_demod.h`): runs fused 2-antenna `OP_OFDM_FFT1024_2ANT`, subcarrier gather, 16-wide Q15 MRC combining (`OP_OFDM_MRC_COMBINE`), and linear phase-slope derotation + 16-QAM slicing (`OP_OFDM_ROT_SLICE`) directly on Sparrow2's CEVA-XC DSP while AP concurrently executes pilot tracking, autonomous AGC/CP/NCO (`hook/s2/s2_auto_fe.h`), and incremental MRC weight updates.
-- **Zero-copy USB 3.0 SuperSpeed streaming** (`hook/s2/s2_dwc3.h`, `view/s2_radio.c`, `1209:5332`): streams compact `480 B/symbol` `struct s2_ofdm_sym_pkt` chunks (`15,360 B` = 32 symbols = `12.27 MB/s @ 27 MS/s`) directly into `ofdm_frontend_push_s2_pkt()` → `ofdm_decode_frame_nv12()` → `VIDEO0`.
+- **Zero-copy USB 3.0 SuperSpeed streaming** (`hook/s2/s2_dwc3.h`, `view/s2_radio.c`, `1209:5332`): streams compact `480 B/symbol` `struct s2_ofdm_sym_pkt` chunks (`15,360 B` = 32 symbols = `12.27 MB/s @ 27 MS/s`) directly into `ofdm_frontend_push_s2_pkt()` → `view/picstream.h` (futex row-streaming NEON IDCT + `view/upscale.c` 16:9 fullscreen) → `view/beam.h` (100 Hz OLED VSYNC-paced early `screen_push()` + `screen_rows()`) → `VIDEO0`.
+- **Native Goggles DVR & Auto-Open** (`record.c`, `stock_ui.c`, `view/rec_switch.h`, `entry.c`, `channels.c`): records `DJI_nnnn.MOV` via the goggles' Record button, shortcut bar, or Betaflight OSD `&0..&9` AUX switch (off by default), plus optional `at_start` (`boot_id`-gated auto-open of the last watched channel once per power-on).
 - **WIP standalone L1C AMT Lite (`--l1c-lite`, `hook/l1c_ofdm.c`, `hook/l1c/*`):** opt-in clean-room Band 4 receive-only AFE/PLL/RFIC/RXDFE driver replacing stock `l1c.img` + `cp.img` entirely (5.8 GHz FEM RX LNA sequencer, Bank 2/9 shared RX bias with TX strictly disabled, 33 MHz analog LPF `cap=0x74`, 44-step Band 4 gain table, exact 27.000 MS/s RXDFE ring). Stock `l1c.img` + `cp_ofdm.bin` remains the default while live OpenOFDM VTX testing is completed.
 
-#### Legacy Fallback: Raw-IQ Hook (`--engine hook` or explicit `--bw`)
+### 3. Clean-Room VLIW CEVA-XC DSP Toolchain (`dsp/`)
 
-Passing `--engine hook` (or any explicit `--bw 20|27|27cp|30`) falls back to the original `radio_hook.bin` + `cp_hook.bin` raw-IQ streaming path with OFDM demodulation on the Cortex-A55 host:
+`dsp/` contains a 100% clean-room Python CEVA-XC VLIW macro-assembler (`ceva_asm.py`), strict-timing scalar+vector simulator (`ceva_sim.py`), and kernel builder (`build_dsp.py`) that reproducibly generates `assets/dsp_boot.bin` (`576 B`) and `assets/dsp_rpc.bin` (`50,976 B`) with zero proprietary firmware inputs:
 
-- **Wideband (`720p60`, `540p90`, `1080p30`):** `hook/hook.c` dynamically unlocks the strictly RX-only wideband path in L1C ITCM (`fw 01.00.1600`, signature-verified with `rc_cal` bounds checks and restored to stock on exit):
-  - **Door 1 (RFIC analog baseband LPF):** widens RX-only `bw=5` multiplier (`0x0002127f` → `0x00014000`, `fc ≈ ±16.5 MHz`, ~33 MHz passband, `-0.87 dB` at `±11.72 MHz`).
-  - **Door 2 (RXDFE Channel FIR bypass):** sets `desc[+0x18]` bit 3 (`+38.8 dB` at `±11.72 MHz`) while keeping the `/8` Half-Band Decimators.
-  - **Hardware `+500 kHz` NCO** (`--nco 1`, default): shifts the `X.5 MHz` Band 4 LO onto integer-MHz OpenOFDM channels.
-  - **Native `27.000 MS/s` RXDFE resampler** (`--bw 27`): packs `IQP_FMT_IQ66_27M` (`40.5 MB/s`, 0% CP load); quad diversity uses 4-antenna `MRC4` + CP polyphase offload (`--bw 27cp` forces CP offload on single-antenna; `--bw 30` selects 30.72 MS/s direct `IQ44`).
-- **Narrowband (`540p60`):** keeps stock analog LPF + ChFIR selectivity and streams 3:2 decimated `IQ44` (`20.48 MS/s = 20.48 MB/s`).
-
-### 3. Clean-Room CEVA-XC DSP Toolchain (`dsp/`)
-
-`dsp/` contains a 100% clean-room Python CEVA-XC macro-assembler (`ceva_asm.py`), strict-timing scalar+vector simulator (`ceva_sim.py`), and kernel builder (`build_dsp.py`) that reproducibly generates `assets/dsp_boot.bin` (`576 B`) and `assets/dsp_rpc.bin` (`47,104 B`) with zero proprietary firmware inputs:
-
-- **25 persistent DMEM-mailbox RPC opcodes** (`hook/dsp_offload.h`): 16-wide SIMD Radix-4 FFT `64..2048` (`fft1024`: `8.34 µs`, `78.8 dB` tone SFDR, `61.2 dB` OFDM SQNR on Goggles 3 silicon), `IFFT1024`, 128-bit hardware `DDMA_IN`/`DDMA_OUT`, `CMUL_CONJ`, `CP_PROD`, `POWER`, `VAVG`, `CONJ`, `VSHL3_16`, `VADD16`, `DEINT_W0`/`2ANT`, plus Phase C OpenOFDM kernels (`OFDM_GATHER`, `OFDM_MRC_COMBINE`, `OFDM_ROT_SLICE`, `EXEC_BATCH`, `OFDM_FFT1024_2ANT`, and phase-continuous 2-antenna Q15 complex NCO `OFDM_NCO_MIX_2ANT` at `~1.37 µs/sym` with 0° ANT2–ANT3 skew).
+- **25 persistent DMEM-mailbox RPC opcodes** (`hook/dsp_offload.h`): 16-wide SIMD VLIW Radix-4 FFT `64..2048`, `IFFT1024`, 128-bit hardware `DDMA_IN`/`DDMA_OUT`, `CMUL_CONJ`, `CP_PROD`, `POWER`, `VAVG`, `CONJ`, `VSHL3_16` (`246 pkts` via `VB.vshiftw`), `VADD16`, `DEINT_W0`/`2ANT`, plus Phase C VLIW OpenOFDM kernels (`CevaSim(strict_timing=True)`: `OFDM_FFT1024_2ANT` = `3,864 pkts` / `~4.95–6.19 µs`, `OFDM_ROT_SLICE` = `2,109 pkts` / `~2.70–3.38 µs` via `VB.vtransdw`, `OFDM_MRC_COMBINE` = `388 pkts` / `~0.50–0.62 µs`, `OFDM_GATHER` = `233/453 pkts`, `EXEC_BATCH`, and phase-continuous 2-antenna Q15 NCO `OFDM_NCO_MIX_2ANT` = `502–657 pkts` with 0° ANT2–ANT3 skew).
 - **L1C-safe quiet SHARERAM staging:** stages bootstrap at `0x73340000` and container at `0x73350000` (inside the quiet window `0x732f0000..0x733bffff`, disjoint from L1C's `0x73200000..0x732effff` RXDMA). Once booted (`~400 µs`), the DSP runs entirely from internal PMEM/DMEM (`0x72000000`) and never reads SHARERAM staging again.
 
 ## Using It
@@ -84,22 +73,8 @@ Passing `--engine hook` (or any explicit `--bw 20|27|27cp|30`) falls back to the
 | `locked`, `mode` | Demod lock state and detected OpenOFDM mode | `locked=1`, e.g. `720p60`, `540p90`, `540p60` |
 | `frames`, `shown` | Frames decoded vs displayed on `VIDEO0` | `shown` close to `frames`; `rep` counts skipped slots if picture decode lags |
 | `drop`, `evm` | Dropped frames and error vector magnitude | `evm` below `-14 dB` is clean; `-10 dB` is blocky |
-| `ap_ovr`, `ap_avg` (on stop) | Sparrow2 AP/DSP timing summary | `ap_ovr=0`; `ap_avg` well under symbol budget (`39.1 µs` @ 27 MS/s) |
-
-### Legacy Raw-IQ Hook (`--engine hook`)
-
-| Field | Meaning | Look for |
-|---|---|---|
-| `usb/2s` | Raw IQ USB frames in 2 s | ~2500; `0` = hook not streaming |
-| `ovr`, `rlost`, `qdrop` | USB overruns, hook ring loss, decoder queue drops | Growing rapidly = hook or host CPU is falling behind |
-| `cyc` | Hook packer core cycles/sample | Must stay within M7 core cycle budget |
-| `pk`, `g` | Input peak (of 2047) and gain (dB) | AGC targets `pk` in `180..1650` |
-| `cp` | Cyclic-prefix correlation (`0..1`) | `≥ 0.5` indicates an OpenOFDM-shaped OFDM signal |
-| `hr`, `pil`, `d`, `conj` | DC-gap ratio, pilot coherence, bin offset, mirrored spectrum | Lock expects `hr < 0.25` (or `pil ≥ 0.45` and `hr < 0.45`) |
-| `locked`, `frames`, `evm`, `shown` | Lock, decoded frames, EVM, displayed frames | `evm` below `-14 dB` is clean |
-
-> [!NOTE]
-> **Host CPU load:** Under the legacy `--engine hook` path, running OFDM tracking, equalization, and picture decode on the goggles' four 1.2 GHz Cortex-A55 cores is tight (~0.2 radio + 0.4 unpack/resample + 0.8 tracker + 0.85 equalizer + 0.85 picture at 540p60; wideband 27 MS/s exceeds comfortable real-time headroom). The default **Phase C (`--engine s2`)** path offloads FFT, tracking, 2-antenna MRC, and 16-QAM slicing onto Sparrow2's AP + CEVA-XC DSP to eliminate this host bottleneck.
+| `ap_ovr`, `ap_avg` (on stop) | Sparrow2 AP/DSP timing summary | `ap_ovr=0`; `ap_avg` well under `1,251.6 µs` 32-sym budget (`39.1 µs/sym` @ 27 MS/s) |
+| `pic/2s`, `sync`, `early`, `late` | Row-streamed picture decode & 100 Hz beam-racing stats | `late=0`, `tail` ~1–2 ms, `beam` steady at ~10000 µs |
 
 ## Build, CLI & Testing
 
@@ -116,14 +91,11 @@ Passing `--engine hook` (or any explicit `--bw 20|27|27cp|30`) falls back to the
 ### Direct `open_ofdm_view` CLI Examples
 
 ```sh
-# Default Phase C standalone receiver (auto-selects s2 when assets are present)
+# Sparrow2 standalone receiver
 open_ofdm_view -f 5740 --band wide --gain 12
 
 # Opt-in WIP standalone L1C AMT Lite (no stock l1c.img or cp.img)
-open_ofdm_view -f 5740 --engine s2 --l1c-lite
-
-# Legacy raw-IQ hook fallback (native 27 MS/s IQ66, CP offload, or 20.48 MS/s narrowband)
-open_ofdm_view -f 5740 --engine hook --bw 27 --nco 1
+open_ofdm_view -f 5740 --l1c-lite
 
 # Channel scan / manual stock O4 restore
 open_ofdm_view scan --gain 12
@@ -147,12 +119,15 @@ python3 hook/build_ap_ofdm.py --check
 open_ofdm_view dsp-test
 ```
 
-### Zero-VTX Silicon Replay & Pixel-QA Regression Gate
+### Live OTA & Zero-VTX Silicon Replay Pixel-QA Gates
 
-Feed a saved 2-antenna 27 MS/s IQ capture through real Sparrow2 AP + CEVA-XC DSP silicon (`demod-batch --live-fe`) and pipe directly into the host decoder + NV12 pixel-QA analyzer (`--replay - --qa`, catching solid color, snow, chroma blowout, and frozen frames without needing a live VTX):
+Run either a short live OTA capture (`ofdm_live_eval.py`) or a zero-VTX IQ replay (`ofdm_replay_eval.py`) through real Sparrow2 AP + CEVA-XC DSP silicon and evaluate decoded NV12 frames (continuous clean stretch, horizontal/vertical spatial correlation, chroma jitter, snowy tiles, EVM, `ap_ovr`/`rdrop`). Both scripts automatically pull decoded PNGs (`test/live_qa_frames/live_{best,mid_stretch,worst}.png` and `test/qa_frames/{best,worst,worst_clean}.png`) for visual confirmation:
 
 ```sh
-# Run the 4-scenario regression gate over ADB (baseline_static, thermal_ramp_clean, cp_offset_anchor, endurance_loop_ramp)
+# Live OTA pixel-QA & continuous-stretch regression gate over ADB
+python3 test/ofdm_live_eval.py --freq 5917 --sec 8 --video0
+
+# Zero-VTX 4-scenario silicon replay gate over ADB (baseline_static, thermal_ramp_clean, cp_offset_anchor, endurance_loop_ramp)
 python3 test/ofdm_replay_eval.py --local-iq path/to/capture.iq
 python3 test/ofdm_replay_eval.py --quick --video0      # also display decoded NV12 frames on VIDEO0 OLED
 python3 test/ofdm_replay_eval.py --l1c-lite            # exercise opt-in standalone l1c_ofdm.bin
@@ -164,26 +139,21 @@ open_ofdm_view demod-batch /data/local/tmp/open_ofdm_replay.iq --ant2 --live-fe 
 
 ### Host End-to-End Test
 
-Requires a checkout of [Auburn/fpvDROID](https://github.com/Auburn/fpvDROID) (for its synthetic OpenOFDM transmitter and reference channel table):
+Fully self-contained (uses the in-repo clean-room synthetic OpenOFDM transmitter in `test/ofdm_tx.h`, no external repository checkout required):
 
 ```sh
-FP=path/to/fpvDROID/native; mkdir -p /tmp/ofdm
+mkdir -p /tmp/ofdm
 for f in view/ofdm_*.c; do cc -std=c11 -O2 -ffast-math -c -Iview -Igen "$f" -o /tmp/ofdm/$(basename "$f" .c).o; done
-for f in tables fft; do c++ -std=c++20 -O2 -w -c -I"$FP/dsp/hdz" "$FP/dsp/hdz/$f.cpp" -o /tmp/ofdm/fp_$f.o; done
-c++ -std=c++20 -O2 -w -Iview -I"$FP/tools" -I"$FP/dsp" -I"$FP" -I"$FP/dsp/hdz" test/test_ofdm_e2e.cpp /tmp/ofdm/*.o -o /tmp/ofdm/e2e && /tmp/ofdm/e2e
+c++ -std=c++17 -O2 -Iview -Igen -Itest test/test_ofdm_e2e.cpp /tmp/ofdm/*.o -o /tmp/ofdm/e2e -lm && /tmp/ofdm/e2e
+cc -std=c11 -O2 -Iview test/test_nv12_qa.c -o /tmp/ofdm/test_nv12_qa -lm && /tmp/ofdm/test_nv12_qa
 ```
 
 ### Offline Capture & Replay
 
 ```sh
-# Capture Phase C s2_ofdm_sym_pkt stream and replay through host framing/OSD/IDCT
-OFDM_DUMP=/tmp/cap.s2sym open_ofdm_view --engine s2 -f 5740
-open_ofdm_view --replay /tmp/cap.s2sym
-
-# Capture legacy raw-IQ dump (16 MiB to RAM) or replay a .cs16 recording
-OFDM_DUMP=/tmp/r.bin open_ofdm_view --engine hook -f 5658 --band narrow --gain 0 --osd 0
-open_ofdm_view --replay /tmp/r.bin --band narrow
-open_ofdm_view --replay recording.cs16 --rate 40000000 --band narrow --ppm frame0.ppm
+# Capture Sparrow2 s2_ofdm_sym_pkt stream and replay through host framing/OSD/IDCT
+OFDM_DUMP=/tmp/cap.s2sym open_ofdm_view -f 5740
+open_ofdm_view --replay /tmp/cap.s2sym --qa
 ```
 
 ## OPENOFDM in Select Aircraft
@@ -192,6 +162,6 @@ Like the Analog mod's `ANALOG` row, `aircraft.c` adds an **OPENOFDM** row to the
 
 ## Credits & License
 
-- **OpenOFDM OFDM / DataLink / Block decoder & synthetic TX:** [Auburn/fpvDROID](https://github.com/Auburn/fpvDROID) and [gilankpam/kepyur](https://github.com/gilankpam/kepyur) (`GPL-2.0`).
-- **Tinkerglass mod platform, original Sparrow2 hook & Goggles 3 display:** [earlynerd/tinkerglass-mod-open-ofdm](https://github.com/earlynerd/tinkerglass-mod-open-ofdm), [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) (`mods/analog`), and [OpenDJI](https://github.com/LAP87/OpenDJI).
+- **OpenOFDM OFDM / DataLink / Block decoder:** [Auburn/fpvDROID](https://github.com/Auburn/fpvDROID) and [gilankpam/kepyur](https://github.com/gilankpam/kepyur) (`GPL-2.0`).
+- **Tinkerglass mod platform, Sparrow2 loader & Goggles 3 display:** [earlynerd/tinkerglass-mod-open-ofdm](https://github.com/earlynerd/tinkerglass-mod-open-ofdm), [fpvdangy/dji-goggles-3-dangy-ofdm](https://github.com/fpvdangy/dji-goggles-3-dangy-ofdm) (row-streaming `picstream`, 100 Hz beam racing, NEON 16:9 upscale & block decoder, native goggles DVR / Betaflight AUX switch, `at_start`), [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) (`mods/analog`), and [OpenDJI](https://github.com/LAP87/OpenDJI).
 - **License:** `AGPL-3.0-or-later` (see `mod.json`).

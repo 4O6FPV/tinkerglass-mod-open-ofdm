@@ -4,6 +4,7 @@
 #include "ofdm_tables.h"
 #include "ofdm_vec.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -20,15 +21,6 @@ typedef struct {
 
 static inline uint64_t bits_from(bits128_t b, int p) {
     return p < 128 ? (uint64_t)((b.x << p) >> 64) : 0ULL;
-}
-
-static inline int bits_at(bits128_t b, int i) {
-    return (int)(bits_from(b, i) >> 63);
-}
-
-static inline int bits_num(bits128_t b, int a, int w) {
-    if (w <= 0) return 0;
-    return (int)((bits_from(b, a) >> 1) >> (63 - w));
 }
 
 static inline uint64_t halve64(uint64_t t) {
@@ -152,6 +144,70 @@ static int dec_chroma(bits128_t x, int32_t out[16]) {
     return max_k;
 }
 
+#if defined(__aarch64__)
+/* The same as dec_luma/dec_chroma (which stay as the reference and for other hosts), four coefficients at a time. */
+typedef struct { int32x4_t l, r; } sh_t;
+static sh_t SHW[9], SHAB[16];
+static void dec_neon_init(void){
+  for(int w=0;w<9;w++){ int32_t l[4]={0,w,2*w,3*w}, r[4]={w-32,w-32,w-32,w-32}; SHW[w].l=vld1q_s32(l);SHW[w].r=vld1q_s32(r);}
+  for(int i=0;i<16;i++){ int a=OFDM_CFIELD[i].a,b=OFDM_CFIELD[i].b; int32_t l[4]={0,a,2*a,2*a+b}, r[4]={a-32,a-32,b-32,b-32}; SHAB[i].l=vld1q_s32(l);SHAB[i].r=vld1q_s32(r);}
+}
+/* 4 coefficients: sg = signs in bits 31..28, m = magnitudes from bit 31 down */
+static inline __attribute__((always_inline)) int32x4_t kern4(uint32_t sg, uint32_t m, const sh_t *t, int32_t step, int32_t plus, int32_t minus){
+  static const int32_t SG[4]={0,1,2,3};
+  const int32x4_t neg = vshrq_n_s32(vreinterpretq_s32_u32(vshlq_u32(vdupq_n_u32(sg), vld1q_s32(SG))),31);
+  const int32x4_t mag = vreinterpretq_s32_u32(vshlq_u32(vshlq_u32(vdupq_n_u32(m), t->l), t->r));
+  int32x4_t v = vmulq_n_s32(mag, step);
+  if (plus | minus) {
+    const int32x4_t z = vbslq_s32(vreinterpretq_u32_s32(neg), vdupq_n_s32(minus), vdupq_n_s32(plus));
+    v = vbslq_s32(vceqzq_s32(mag), z, v);
+  }
+  return vsubq_s32(veorq_s32(v, neg), neg);
+}
+#define GRP4(P,O,T,S,ZP,ZM) do{ const uint64_t g=bits_from(x,(P)); vst1q_s32((O), kern4((uint32_t)(g>>32),(uint32_t)((g<<4)>>32),(T),(S),(ZP),(ZM))); }while(0)
+#define GRP8(P,O,W,S) do{ const uint64_t g=bits_from(x,(P)); \
+  vst1q_s32((O), kern4((uint32_t)(g>>32),(uint32_t)((g<<8)>>32),&SHW[W],(S),0,0)); \
+  vst1q_s32((O)+4, kern4((uint32_t)(g>>28),(uint32_t)((g<<(8+4*(W)))>>32),&SHW[W],(S),0,0)); }while(0)
+static int dec_luma_neon(bits128_t x, int32_t out[32]) {
+    const uint32_t h=(uint32_t)(x.x>>96);
+    const int w4=(h>>23)&7, c8=(h>>19)&15, w12=(h>>16)&7, w16=(h>>13)&7, w24=(h>>11)&3;
+    const ofdm_ab_t w8=OFDM_CFIELD[c8];
+    const int max_k = w24 ? 32 : w16 ? 24 : w12 ? 16 : (w8.a + w8.b) ? 12 : w4 ? 8 : 4;
+    const ofdm_lw_t lw=OFDM_LUMA_TAB[h>>26];
+    /* head: s dc, s x3, L, 3*w */
+    const uint64_t hd=bits_from(x,21);
+    const int32_t dm=(int32_t)(((hd<<4)>>1)>>(63-lw.L))*(OFDM_DC_STEP*8);
+    vst1q_s32(out+1, kern4((uint32_t)((hd<<1)>>32),(uint32_t)((hd<<(4+lw.L))>>32),&SHW[lw.w],LOW_1<<2,LOW_1*3/2,LOW_1*2)); /* out[4] overwritten below */
+    out[0]=(int64_t)hd<0?-dm:dm;
+    int p=25+lw.L+3*lw.w;
+    const int32x4_t zero=vdupq_n_s32(0);
+    if(max_k>4){ if(w4){GRP4(p,out+4,&SHW[w4],LOW<<2,LOW*3/2,LOW*2);p+=4+4*w4;} else vst1q_s32(out+4,zero); }
+    if(max_k>8){ if(w8.a+w8.b){GRP4(p,out+8,&SHAB[c8],step_8(p),LOW*3/2,LOW*2);p+=4+2*(w8.a+w8.b);} else vst1q_s32(out+8,zero); }
+    if(max_k>12){ if(w12){GRP4(p,out+12,&SHW[w12],step_8(p),LOW*3/2,LOW*2);p+=4+4*w12;} else vst1q_s32(out+12,zero); }
+    if(max_k>16){ if(w16){GRP8(p,out+16,w16,step_16(p));p+=8+8*w16;} else {vst1q_s32(out+16,zero);vst1q_s32(out+20,zero);} }
+    if(max_k>24) GRP8(p,out+24,w24,LOW_HIGH);
+    return max_k;
+}
+static int dec_chroma_neon(bits128_t x, int32_t out[16]) {
+    const uint32_t h=(uint32_t)(x.x>>96);
+    const int code=h>>27, w4=(h>>24)&7, w8=(h>>22)&3, colour=code!=0;
+    const int max_k = w8?16:(w4?8:4);
+    const int32x4_t zero=vdupq_n_s32(0);
+    int p=10;
+    if(colour){
+      const ofdm_lw_t lw=OFDM_LUMA_TAB[code];
+      const uint64_t hd=bits_from(x,10);
+      const int32_t dm=(int32_t)(((hd<<4)>>1)>>(63-lw.L))*(OFDM_CDC_STEP*8);
+      vst1q_s32(out+1, kern4((uint32_t)((hd<<1)>>32),(uint32_t)((hd<<(4+lw.L))>>32),&SHW[lw.w],CLOW<<2,CLOW*3/2,CLOW*2));
+      out[0]=(int64_t)hd<0?-dm:dm;
+      p=14+lw.L+3*lw.w;
+    } else vst1q_s32(out,zero);
+    if(max_k>4){ if(w4){GRP4(p,out+4,&SHW[w4],CLOW<<1,CLOW/2,CLOW);p+=4+4*w4;} else vst1q_s32(out+4,zero); }
+    if(max_k>8) GRP8(p,out+8,w8,CLOW);
+    return max_k;
+}
+#endif
+
 static float   g_dct_d[8][8];
 static float   g_dct_d2[8][16];
 static float   g_dct_ch[6][8];
@@ -194,6 +250,9 @@ void ofdm_blocks_init(void) {
 #endif
     for (int k = 0; k < 64; k++)
         g_dct_at[OFDM_ZIGZAG[k].v][OFDM_ZIGZAG[k].u] = (uint8_t)k;
+#if defined(__aarch64__)
+    dec_neon_init();
+#endif
     g_dct_ready = 1;
 }
 
@@ -499,10 +558,178 @@ OFDM_FP16 static inline void idct_8x4_u8_f16(const int32_t *coef, int max_k, con
 #undef IDCT4_ROW5
 }
 
-OFDM_FP16 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
-                                  int row, uint8_t *y_dst, uint8_t *uv_dst, int stride) {
+/* ---- What a block's doubted bits would do to it (fpvDROID blocks.cpp Damage): d = the doubted bits laid out as the
+ * stream's, v = the block's values. A sign bit moves its value by twice itself, a bit of a size by its place's worth of
+ * steps, a bit of the header (which moves every field after it) by what such a bit does on average; each with a chance
+ * of 0.2. The RMS change of the block's pixels, in levels. */
+static const float LUMA_HEADER[21] = { 70.5f, 61.9f, 53.5f, 42.3f, 43.9f, 34.7f, 94.9f, 41.1f, 25.9f, 20.9f, 14.2f,
+                                       16.7f, 15.0f, 67.2f, 13.6f, 9.3f, 15.4f, 3.6f, 2.4f, 0.2f, 0.2f };
+static const float CHROMA_HEADER[10] = { 51.7f, 41.6f, 22.9f, 13.7f, 11.2f, 26.1f, 4.5f, 3.1f, 0.1f, 0.1f };
+
+static inline __attribute__((always_inline)) int32x4_t dmg4(uint32_t sg, uint32_t m, const sh_t *t, int32_t step, const int32_t *v) {
+    static const int32_t SG[4] = { 0, 1, 2, 3 };
+    const int32x4_t s = vshrq_n_s32(vreinterpretq_s32_u32(vshlq_u32(vdupq_n_u32(sg), vld1q_s32(SG))), 31);
+    const int32x4_t mag = vreinterpretq_s32_u32(vshlq_u32(vshlq_u32(vdupq_n_u32(m), t->l), t->r));
+    return vmlaq_n_s32(vandq_s32(s, vshlq_n_s32(vabsq_s32(vld1q_s32(v)), 1)), mag, step);
+}
+#define DMG4(P, O, T, S) do { const uint64_t g = bits_from(d, (P)); \
+        sum = vaddq_s32(sum, dmg4((uint32_t)(g >> 32), (uint32_t)((g << 4) >> 32), (T), (S), (O))); } while (0)
+#define DMG8(P, O, W, S) do { const uint64_t g = bits_from(d, (P)); \
+        sum = vaddq_s32(sum, dmg4((uint32_t)(g >> 32), (uint32_t)((g << 8) >> 32), &SHW[W], (S), (O))); \
+        sum = vaddq_s32(sum, dmg4((uint32_t)(g >> 28), (uint32_t)((g << (8 + 4 * (W))) >> 32), &SHW[W], (S), (O) + 4)); } while (0)
+
+static inline float dmg_header(uint32_t top, int n, const float *cost) {
+    float h = 0.0f;
+    for (uint32_t b = top >> (32 - n); b; b &= b - 1u) h += cost[n - 1 - __builtin_ctz(b)];
+    return h;
+}
+
+static float dmg_luma(bits128_t x, bits128_t d, const int32_t *v) {
+    if (!d.x) return 0.0f;
+    const uint32_t h = (uint32_t)(x.x >> 96);
+    const int w4 = (h >> 23) & 7, c8 = (h >> 19) & 15, w12 = (h >> 16) & 7, w16 = (h >> 13) & 7, w24 = (h >> 11) & 3;
+    const ofdm_ab_t w8 = OFDM_CFIELD[c8];
+    const ofdm_lw_t lw = OFDM_LUMA_TAB[h >> 26];
+    const uint64_t hd = bits_from(d, 21);
+    int32x4_t sum = dmg4((uint32_t)((hd << 1) >> 32), (uint32_t)((hd << (4 + lw.L)) >> 32), &SHW[lw.w], LOW_1 << 2, v + 1);
+    sum = vsetq_lane_s32(0, sum, 3);
+    const int32_t dc = (int32_t)(((hd << 4) >> 1) >> (63 - lw.L)) * (OFDM_DC_STEP * 8) + (int32_t)(hd >> 63) * 2 * abs(v[0]);
+    int p = 25 + lw.L + 3 * lw.w;
+    if (w4)          { DMG4(p, v + 4, &SHW[w4], LOW << 2);      p += 4 + 4 * w4; }
+    if (w8.a + w8.b) { DMG4(p, v + 8, &SHAB[c8], step_8(p));    p += 4 + 2 * (w8.a + w8.b); }
+    if (w12)         { DMG4(p, v + 12, &SHW[w12], step_8(p));   p += 4 + 4 * w12; }
+    if (w16)         { DMG8(p, v + 16, w16, step_16(p));        p += 8 + 8 * w16; }
+    if (w24)         { DMG8(p, v + 24, w24, LOW_HIGH); }
+    return 0.2f * ((float)(vaddvq_s32(sum) + dc) * (128.0f / 24576.0f / 8.0f) + dmg_header((uint32_t)(d.x >> 96), 21, LUMA_HEADER));
+}
+
+static float dmg_chroma(bits128_t x, bits128_t d, const int32_t *v) {
+    if (!d.x) return 0.0f;
+    const uint32_t h = (uint32_t)(x.x >> 96);
+    const int code = h >> 27, w4 = (h >> 24) & 7, w8 = (h >> 22) & 3;
+    int32x4_t sum = vdupq_n_s32(0);
+    int32_t dc = 0;
+    int p = 10;
+    if (code) {
+        const ofdm_lw_t lw = OFDM_LUMA_TAB[code];
+        const uint64_t hd = bits_from(d, 10);
+        sum = dmg4((uint32_t)((hd << 1) >> 32), (uint32_t)((hd << (4 + lw.L)) >> 32), &SHW[lw.w], CLOW << 2, v + 1);
+        sum = vsetq_lane_s32(0, sum, 3);
+        dc = (int32_t)(((hd << 4) >> 1) >> (63 - lw.L)) * (OFDM_CDC_STEP * 8) + (int32_t)(hd >> 63) * 2 * abs(v[0]);
+        p = 14 + lw.L + 3 * lw.w;
+    }
+    if (w4) { DMG4(p, v + 4, &SHW[w4], CLOW << 1); p += 4 + 4 * w4; }
+    if (w8) DMG8(p, v + 8, w8, CLOW);
+    return 0.2f * ((float)(vaddvq_s32(sum) + dc) * (127.0f / 1920.0f / 8.0f) + dmg_header((uint32_t)(d.x >> 96), 10, CHROMA_HEADER));
+}
+
+#define HIDE_FRAMES  2
+#define HIDE_COLOUR_FRAMES 4
+#define HIDE_AGREE   20.0f     /* levels, RMS: two receptions do not go wrong alike, so colour that near is right */
+#define HIDE_RUIN    2.5f      /* times the limit: nothing of the block is left, so it is kept away for longer */
+#define HIDE_RUIN_FRAMES 6
+#define HIDE_NOTHING 255
+
+static inline uint8_t unit_doubts(const uint8_t *u, int n) {
+    uint8x16_t o = vld1q_u8(u + n - 16);
+    for (int c = 0; c + 16 <= n; c += 16) o = vorrq_u8(o, vld1q_u8(u + c));
+    return vmaxvq_u8(o) & 0xf0u;                            /* (the largest has a doubt if any has) */
+}
+/* Whether a block's doubts can add up to a limit: one in its first cells (header and mean), or a sign. Size bits of the
+ * other values alone come to a few levels, and most doubted blocks have no more than one or two of those. */
+static inline int matters(const uint8_t *b, int n, int first) {
+    uint8x8_t sg = vorr_u8(vld1_u8(b + n - 8), vld1_u8(b));
+    if (n > 16) sg = vorr_u8(sg, vld1_u8(b + 8));
+    uint64_t head;
+    memcpy(&head, b, 8);
+    if (first < 8) head &= (1ull << (8 * first)) - 1u;
+    return ((vget_lane_u64(vreinterpret_u64_u8(sg), 0) & 0x1010101010101010ull) | (head & 0x3030303030303030ull)) != 0;
+}
+static inline int same_cells(const uint8_t *a, const uint8_t *b, int n) {
+    uint8_t o = 0;
+    for (int c = 0; c < n; c++) o |= (uint8_t)(a[c] ^ b[c]);
+    return !(o & 0x0fu);
+}
+/* a block's coefficients, zeros past those sent (chroma_far compares all 16) */
+static inline int chroma_of(const uint8_t *cells, int cc, int32_t out[16]) {
+    const int mk = dec_chroma_neon(block_bits(cells, cc), out);
+    for (int k = mk; k < 16; k += 4) vst1q_s32(out + k, vdupq_n_s32(0));
+    return mk;
+}
+static int chroma_far(const int32_t *a, const int32_t *b) {
+    float32x4_t s = vdupq_n_f32(0.0f);
+    for (int k = 0; k < 16; k += 4) {
+        const float32x4_t e = vcvtq_f32_s32(vsubq_s32(vld1q_s32(a + k), vld1q_s32(b + k)));
+        s = vfmaq_f32(s, e, e);
+    }
+    const float lim = HIDE_AGREE * 8.0f * 1920.0f / 127.0f;
+    return vaddvq_f32(s) > lim * lim;
+}
+
+typedef struct { int32_t l[2][32], c[2][16]; int ml[2], mc[2]; } unit_coef_t;
+
+/* A unit with doubted cells: its four blocks' coefficients, each as it came (and then remembered) or as last shown.
+ * The rules are fpvDROID's (blocks.cpp keep; HIDE_RUIN is not): a luma block and the unit's colour go together, because noise comes in
+ * bursts; a colour block by itself on less doubt and for longer, since old colour shows far less than a standing block. */
+static void __attribute__((noinline)) unit_keep(const ofdm_hide_t *h, size_t n, const uint8_t *unit, int lc, int cc, unit_coef_t *q) {
+    static const uint8_t PAIR[16] = { 0, 3, 12, 15, 0, 3, 12, 15, 0, 3, 12, 15, 0, 3, 12, 15 };
+    const int uc = 2 * (lc + cc);
+    uint8_t *const age = h->age + 4 * n, *const was = h->shown + (size_t)uc * n, *const came = h->came + (size_t)uc * n;
+    uint8_t dd[96];
+    const uint8x16_t pair = vld1q_u8(PAIR);
+    for (int c = 0; c < uc; c += 16) {                      /* (reads up to 15 bytes on: unit is in a buffer with room) */
+        vst1q_u8(dd + c, vqtbl1q_u8(pair, vshrq_n_u8(vld1q_u8(unit + c), 4)));
+    }
+    float dl[2], dc[2];
+    for (int j = 0; j < 2; j++) {
+        const bits128_t xc = block_bits(unit + 2 * lc + cc * j, cc), xl = block_bits(unit + lc * j, lc);
+        q->mc[j] = chroma_of(unit + 2 * lc + cc * j, cc, q->c[j]);
+        dc[j] = matters(unit + 2 * lc + cc * j, cc, 4) ? dmg_chroma(xc, block_bits(dd + 2 * lc + cc * j, cc), q->c[j]) : 0.0f;
+        q->ml[j] = dec_luma_neon(xl, q->l[j]);
+        dl[j] = matters(unit + lc * j, lc, 8) ? dmg_luma(xl, block_bits(dd + lc * j, lc), q->l[j]) : 0.0f;
+    }
+    const float colour = dc[0] + dc[1];
+    const int whole[2] = { dl[0] + colour > h->limit, dl[1] + colour > h->limit }, any = whole[0] | whole[1];
+    for (int j = 0; j < 2; j++) {
+        uint8_t *const wl = was + lc * j, *const wc = was + 2 * lc + cc * j, *const pc = came + 2 * lc + cc * j;
+        const uint8_t *const ul = unit + lc * j, *const ucb = unit + 2 * lc + cc * j;
+        if (whole[j] && age[j] < (dl[j] + colour > HIDE_RUIN * h->limit ? HIDE_RUIN_FRAMES : HIDE_FRAMES)) {
+            age[j]++;
+            q->ml[j] = dec_luma_neon(block_bits(wl, lc), q->l[j]);
+        } else {
+            age[j] = 0;
+            memcpy(wl, ul, (size_t)lc);
+        }
+        int keep = (any || dc[j] > h->colour) && age[2 + j] < HIDE_COLOUR_FRAMES && !same_cells(ucb, wc, cc);
+        if (keep) {
+            int32_t old[16], other[16];
+            const int mo = chroma_of(wc, cc, old);
+            keep = chroma_far(q->c[j], old);
+            if (keep && age[2 + j] > 0) {
+                chroma_of(pc, cc, other);
+                keep = chroma_far(q->c[j], other);
+            }
+            if (keep) {
+                memcpy(pc, ucb, (size_t)cc);
+                memcpy(q->c[j], old, sizeof old);
+                q->mc[j] = mo;
+            }
+        }
+        if (keep) {
+            age[2 + j]++;
+        } else {
+            age[2 + j] = 0;
+            memcpy(wc, ucb, (size_t)cc);
+        }
+    }
+}
+
+OFDM_FP16 void ofdm_decode_row_nv12_hide(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells, int row, int to,
+                                        uint8_t *y_dst, uint8_t *uv_dst, int stride, const ofdm_hide_t *hide) {
     if (!g_dct_ready) ofdm_blocks_init();
     if (row < 0 || row >= mode->rows) return;
+    static const uint8_t NONE[(OFDM_MAX_W / 16) * 66] = { 0 };
+    if (!row_cells) { n_cells = 0; row_cells = NONE; }
     float16x8_t dd[8], dc[6];
     float16x4_t drow[7], cvh[5];
     for (int u = 0; u < 8; u++) dd[u] = vld1q_f16(g_dct_d_h[u]);
@@ -513,10 +740,11 @@ OFDM_FP16 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_
         cvh[u] = vld1_f16(tmp);
     }
     const int lc = mode->unit.luma, cc = mode->unit.chroma, ucells = ofdm_unit_cells(mode->unit);
-    uint8_t pad[80];
+    uint8_t pad[96];
     int32_t coef[32];
-    uint8_t *const y_row  = y_dst  + (size_t)(row * 8) * (size_t)stride;
-    uint8_t *const uv_row = uv_dst + (size_t)(row * 4) * (size_t)stride;
+    unit_coef_t q;
+    uint8_t *const y_row  = y_dst  + (size_t)(to * 8) * (size_t)stride;
+    uint8_t *const uv_row = uv_dst + (size_t)(to * 4) * (size_t)stride;
     for (int u = 0; u < mode->units; u++) {
         const size_t at = (size_t)u * (size_t)ucells;
         const uint8_t *unit = row_cells + at;
@@ -525,22 +753,57 @@ OFDM_FP16 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_
             if (at < n_cells) memcpy(pad, row_cells + at, n_cells - at);
             unit = pad;
         }
+        const size_t nu = (size_t)row * (size_t)mode->units + (size_t)u;
+        uint8x8_t cb_rows[4], cr_rows[4];
+        int kept = 0;
+        if (hide) {
+            uint8_t *const was = hide->shown + nu * (size_t)ucells, *const age = hide->age + 4 * nu;
+            if (unit == pad) {                              /* (some of) it never came: as it was, however long that was ago */
+                if (age[0] != HIDE_NOTHING) unit = was;
+            } else if (unit_doubts(unit, ucells) && age[0] != HIDE_NOTHING) {
+                const uint8_t *from = unit;
+                if (u + 2 > mode->units) { memcpy(pad, unit, (size_t)ucells); from = pad; }   /* nothing to read on into */
+                unit_keep(hide, nu, from, lc, cc, &q);
+                kept = 1;
+            } else {
+                memcpy(was, unit, (size_t)ucells);
+                memset(age, 0, 4);
+            }
+        }
+        if (kept) {
+            for (int j = 0; j < 2; j++)
+                idct_8x8_u8_f16(q.l[j], q.ml[j], dd, drow, y_row + (size_t)u * 16u + (size_t)j * 8u, stride);
+            idct_8x4_u8_f16(q.c[0], q.mc[0], dc, cvh, cb_rows);
+            idct_8x4_u8_f16(q.c[1], q.mc[1], dc, cvh, cr_rows);
+        } else {
         for (int j = 0; j < 2; j++) {
-            const int mk = dec_luma(block_bits(unit + lc * j, lc), coef);
+            const int mk = dec_luma_neon(block_bits(unit + lc * j, lc), coef);
             idct_8x8_u8_f16(coef, mk, dd, drow, y_row + (size_t)u * 16u + (size_t)j * 8u, stride);
         }
-        uint8x8_t cb_rows[4], cr_rows[4];
-        const int mk_cb = dec_chroma(block_bits(unit + 2 * lc, cc), coef);
+        const int mk_cb = dec_chroma_neon(block_bits(unit + 2 * lc, cc), coef);
         idct_8x4_u8_f16(coef, mk_cb, dc, cvh, cb_rows);
-        const int mk_cr = dec_chroma(block_bits(unit + 2 * lc + cc, cc), coef);
+        const int mk_cr = dec_chroma_neon(block_bits(unit + 2 * lc + cc, cc), coef);
         idct_8x4_u8_f16(coef, mk_cr, dc, cvh, cr_rows);
+        }
         for (int i = 0; i < 4; i++) {
             const uint8x8x2_t uv = { { cb_rows[i], cr_rows[i] } };
             vst2_u8(uv_row + (size_t)i * (size_t)stride + (size_t)u * 16u, uv);
         }
     }
 }
+
+void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
+                         int row, uint8_t *y_dst, uint8_t *uv_dst, int stride) {
+    ofdm_decode_row_nv12_hide(mode, row_cells, n_cells, row, row, y_dst, uv_dst, stride, NULL);
+}
 #else
+/* other hosts (tests): nothing is hidden */
+void ofdm_decode_row_nv12_hide(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells, int row, int to,
+                              uint8_t *y_dst, uint8_t *uv_dst, int stride, const ofdm_hide_t *hide) {
+    (void)hide; (void)row;
+    ofdm_decode_row_nv12(mode, row_cells, row_cells ? n_cells : 0u, to, y_dst, uv_dst, stride);
+}
+
 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
                          int row, uint8_t *y_dst, uint8_t *uv_dst, int stride) {
     if (!g_dct_ready) ofdm_blocks_init();
@@ -550,6 +813,33 @@ void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, siz
     nv12_store_row(mode->w, row, Y, Cb, Cr, y_dst, uv_dst, stride);
 }
 #endif
+
+int ofdm_hide_init(ofdm_hide_t *h) {
+    const size_t units = (size_t)OFDM_MAX_ROWS * (OFDM_MAX_W / 16), cells = units * 66u;
+    memset(h, 0, sizeof *h);
+    h->mem = (uint8_t *)calloc(1, units * 4u + 2u * cells + 64u);
+    if (!h->mem) return -1;
+    h->age = h->mem;
+    h->shown = h->age + units * 4u;
+    h->came = h->shown + cells;
+    h->limit = 64.0f;
+    h->colour = 20.0f;
+    memset(h->age, 255, units * 4u);
+    return 0;
+}
+
+void ofdm_hide_free(ofdm_hide_t *h) {
+    free(h->mem);
+    memset(h, 0, sizeof *h);
+}
+
+void ofdm_hide_mode(ofdm_hide_t *h, const ofdm_mode_t *mode) {
+    const int uc = ofdm_unit_cells(mode->unit);
+    if (h->units == mode->units && h->ucells == uc) return;
+    h->units = mode->units;
+    h->ucells = uc;
+    memset(h->age, 255, (size_t)OFDM_MAX_ROWS * (OFDM_MAX_W / 16) * 4u);
+}
 
 void ofdm_decode_frame_nv12(const ofdm_mode_t *mode, const uint8_t *cells, size_t n_cells,
                            uint8_t *y_dst, uint8_t *uv_dst, int stride) {

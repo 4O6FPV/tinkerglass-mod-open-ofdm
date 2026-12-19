@@ -8,7 +8,6 @@
 
 #include "s2_radio.h"
 #include "load.h"
-#include "radio.h"
 #include "tg_contract.h"
 #include "../hook/s2/s2_l1c_amt_lite.h"
 
@@ -594,7 +593,7 @@ int s2_radio_start(int two_ant, int auto_fe) {
                          ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
                          : (two_ant ? (S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
                                     : (2u | S2_DEMOD_TRACK_RECOVER));
-    const int dc_hole = (!g_s2.amt_lite && radio_s2_lo_khz() != S2_LO_KHZ_DEFAULT) ? 1 : 0;
+    const int dc_hole = (!g_s2.amt_lite && radio_s2_lo_khz() < 250) ? 1 : 0;
     const int do_hold = (g_s2_opts.gain_hold_db != S2_GAIN_HOLD_OFF) ? 1 : 0;
     uint32_t a0 = (two_ant ? 0x0cu : 0x04u)
                 | S2_FFT_FLAG_SHL3
@@ -1083,4 +1082,55 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
             total_slips, relocks, (double)final_nco_q4 / 16.0, (double)final_cfo_q4 / 16.0,
             final_cp_tot, final_cp_cnt);
     return fail ? -1 : 0;
+}
+
+int s2_radio_dsp_write(uint32_t dmem_off, const void *buf, uint32_t len) {
+    if (g_s2.fd < 0 || g_s2.streaming || !buf || len == 0u) return -1;
+    return s2_mem_write(g_s2.fd, 0x72000000u + dmem_off, buf, len);
+}
+
+int s2_radio_dsp_read(uint32_t dmem_off, void *buf, uint32_t len) {
+    if (g_s2.fd < 0 || g_s2.streaming || !buf || len == 0u) return -1;
+    return s2_mem_read_raw(g_s2.fd, 0x72000000u + dmem_off, (uint8_t *)buf, len);
+}
+
+int s2_radio_dsp_call(uint32_t op, uint32_t in_dmem, uint32_t out_dmem, uint32_t scratch_dmem,
+                      uint32_t *exec_cyc) {
+    if (g_s2.fd < 0 || g_s2.streaming) return -1;
+    struct s2_usb_rsp rsp;
+    memset(&rsp, 0, sizeof rsp);
+    if (s2_rpc(g_s2.fd, S2_USB_OP_DSP_CALL, op, in_dmem, out_dmem, scratch_dmem, &rsp, NULL, 0u) != 0 ||
+        rsp.status != 0u) {
+        return -1;
+    }
+    if (exec_cyc) *exec_cyc = rsp.v0;
+    return 0;
+}
+
+int s2_radio_iq_capture(uint32_t ant, int16_t *out_iq, size_t max_pairs) {
+    if (g_s2.fd < 0 || g_s2.streaming || !out_iq || max_pairs == 0u) return -1;
+    /* RXDFE writes 8 B/sample ([I, Q, pad, pad] for single-antenna mask). */
+    const uint32_t ant_mask = (ant < 4u) ? (1u << ant) : (ant & 0x0fu);
+    uint32_t want_bytes = (uint32_t)(max_pairs * 8u);
+    if (want_bytes < 0x10000u) want_bytes = 0x10000u;
+    if (want_bytes > 0x40000u) want_bytes = 0x40000u;
+    want_bytes &= ~0xfffu;
+    int16_t *tmp = (int16_t *)malloc(want_bytes);
+    if (!tmp) return -1;
+    struct s2_usb_rsp rsp;
+    memset(&rsp, 0, sizeof rsp);
+    if (s2_rpc(g_s2.fd, S2_USB_OP_IQ_CAPTURE, ant_mask, 1u, want_bytes, 0u, &rsp, tmp, want_bytes) != 0 ||
+        rsp.status != 0u) {
+        free(tmp);
+        return -1;
+    }
+    uint32_t got_bytes = rsp.extra_len < want_bytes ? rsp.extra_len : want_bytes;
+    size_t n_pairs = (size_t)(got_bytes / 8u);
+    if (n_pairs > max_pairs) n_pairs = max_pairs;
+    for (size_t i = 0; i < n_pairs; i++) {
+        out_iq[2u * i]     = tmp[4u * i];
+        out_iq[2u * i + 1u] = tmp[4u * i + 1u];
+    }
+    free(tmp);
+    return (int)n_pairs;
 }

@@ -10,3 +10,5 @@ __pycache__/
 *.o
 *.so
 *.zip
+test/qa_frames/
+test/live_qa_frames/

@@ -4,7 +4,7 @@
 #define OFDM_DATALINK_H
 
 #include <stdint.h>
-#include "ofdm_resample.h"
+#include "ofdm_mode.h"
 
 #define OFDM_OSD_COLS 53
 #define OFDM_OSD_ROWS 20

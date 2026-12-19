@@ -5,7 +5,7 @@
   "name": "OpenOFDM",
   "version": "0.1.0",
   "summary": "OpenOFDM 5.8 GHz digital FPV receiver using the goggles' own Sparrow2 radio.",
-  "description": "Receives and decodes 5.8 GHz OFDM digital FPV video directly on DJI Goggles 3 using the onboard Sparrow2 O4 radio (no external receiver module), with on-chip Sparrow2 Phase C demodulation (AP + CEVA-XC DSP) and a legacy raw-IQ hook fallback. Based on fpvDROID/kepyur's OFDM decoder and OpenDJI/tinkerglass's Sparrow2 receive hook. Alpha: Goggles 3 with firmware 01.00.1600 only.",
+  "description": "Receives and decodes 5.8 GHz OFDM digital FPV video directly on DJI Goggles 3 using the onboard Sparrow2 O4 radio (no external receiver module) with strictly on-chip Sparrow2 demodulation (AP + CEVA-XC DSP). Based on fpvDROID/kepyur's OFDM decoder and OpenDJI/tinkerglass's Sparrow2 receive loader. Alpha: Goggles 3 with firmware 01.00.1600 only.",
   "authors": [{ "name": "0x796935" }],
   "license": "AGPL-3.0-or-later",
   "links": {
@@ -16,19 +16,20 @@
   "default": false,
   "maturity": "alpha",
   "capabilities": [
-    "restarts the goggles' O4 radio with a receive-only Cortex-M7 hook in RAM while OpenOFDM is active, and restores DJI's stock firmware on exit",
-    "streams demodulated OFDM symbol packets (Phase C on-chip AP + CEVA-XC DSP) or 27.00 MS/s IQ66 / 20.48 MS/s IQ44 samples over USB and decodes OFDM digital FPV video in real time",
-    "supports quad-antenna OFDM switched diversity (monitors all 4 receivers on Sparrow2 with hysteresis)",
-    "decodes OpenOFDM 720p60, 540p60, 540p90, and 1080p30 video with live MSP DisplayPort OSD",
+    "restarts the goggles' O4 radio with a receive-only standalone Sparrow2 Cortex-M7 + CEVA-XC DSP demodulator in RAM while OpenOFDM is active, and restores DJI's stock firmware on exit",
+    "streams compact 480 B/symbol demodulated OFDM packets over USB 3.0 and decodes OpenOFDM 720p60, 540p60, 540p90, and 1080p30 video with live MSP DisplayPort OSD",
+    "supports multi-antenna per-subcarrier MRC diversity on Sparrow2 CEVA-XC DSP",
     "shows a configurable reception HUD (top-center strip by default) of active antenna, channel, signal level, mode, link bars, and goggles battery via core.display's overlay card",
     "hides O4 link clutter and connection messages, keeps the goggles awake, and caches O4 background-clip polls while OpenOFDM runs",
-    "renders decoded NV12 video frames directly to the goggles' VIDEO0 display plane",
+    "renders row-streamed, 100 Hz beam-raced NV12 video frames (16:9 fullscreen or native 1:1) directly to the goggles' VIDEO0 display plane",
+    "records what the goggles show with their own recorder while OpenOFDM runs, by the Record button or a switch of the pilot's radio (Betaflight's OSD element AUX value)",
+    "opens the channel last watched by itself once after power-on (off by default)",
     "adds an OPENOFDM row to the stock Select Aircraft menu, which opens the channel list",
     "adds an OpenOFDM channel selector to the tinkerglass console's Apps and a status row on Home"
   ],
   "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/ap_ofdm.bin"],
   "build": {
-    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c"] },
+    "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c", "record.c"] },
     "bins": {
       "channels": { "src": ["channels.c"], "use": ["ui"] },
       "open_ofdm_view": {
@@ -38,20 +39,47 @@
       }
     },
     "images": {
-      "radio_hook.bin": { "src": "hook/hook.c", "ld": "hook/hook.ld", "max": 24576 },
-      "cp_hook.bin": { "src": "hook/cp_hook.c", "ld": "hook/cp_hook.ld", "max": 6912 },
       "cp_ofdm.bin": { "src": "hook/cp_ofdm.c", "ld": "hook/cp_ofdm.ld", "max": 32768 },
       "l1c_ofdm.bin": { "src": "hook/l1c_ofdm.c", "ld": "hook/l1c_ofdm.ld", "max": 65536 }
     }
   },
   "config": {
+    "at_start": {
+      "type": "bool",
+      "label": "Open at power-on",
+      "default": false,
+      "live": true,
+      "help": "Opens the channel last watched by itself, once after the goggles are switched on. BACK leads to DJI's menus as always. Not while Analog has the radio."
+    },
     "band": {
       "type": "enum",
       "label": "RF Band",
       "default": "Auto",
-      "options": ["Auto", "Wide (27 MS/s / 720p60)", "Narrow (20.48 MS/s / 540p60)"],
+      "options": ["Auto", "Wide (27 MS/s / 720p60)", "Narrow (17 MS/s / 540p60)"],
       "live": true,
-      "help": "Auto detects Wide (720p60/540p90/1080p30, 27 MS/s) vs Narrow (540p60, 17 MS/s) from cyclic prefix on each tune."
+      "help": "Wide (720p60/540p90/1080p30, 27 MS/s) or Narrow (540p60, 17 MS/s)."
+    },
+    "aspect": {
+      "type": "enum",
+      "label": "Picture",
+      "default": "16:9 Fullscreen",
+      "options": ["16:9 Fullscreen", "Native (1:1)"],
+      "live": true,
+      "help": "16:9 Fullscreen stretches the picture over the whole panel, as the goggles these transmitters are made for show a 16:9 camera (720p60 arrives squeezed to 960x720). Native shows it pixel for pixel in the middle."
+    },
+    "early": {
+      "type": "bool",
+      "label": "Early display",
+      "default": true,
+      "live": true,
+      "help": "Hands a picture to the display while its last rows are still being written, timed to be ahead of the panel: up to one refresh (10 ms) less latency. Turn it off if the bottom of the picture tears."
+    },
+    "rec_switch": {
+      "type": "bool",
+      "label": "Record by radio switch",
+      "default": false,
+      "live": true,
+      "help": "Starts and stops the goggles' recorder by the sign &0 .. &9 in the flight controller's OSD (Betaflight: AUX value). The sign comes with the picture: leave it off when you watch other pilots."
     },
     "osd": {
       "type": "bool",

@@ -6,6 +6,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef struct {
+    float re;
+    float im;
+} ofdm_cf_t;
+
 typedef enum {
     OFDM_BAND_WIDE   = 0,  /* 27 MS/s OFDM (720p60, 540p90, 1080p30, 960x720p60) */
     OFDM_BAND_NARROW = 1   /* 17 MS/s OFDM (540p60 narrowband - fits Sparrow2 20 MHz!) */
@@ -39,6 +44,11 @@ typedef struct {
     ofdm_band_t   band;
     ofdm_aspect_t shown;
 } ofdm_mode_t;
+
+/* A picture cell's byte: its four stream bits, and above them whether its less sure sign / level bit is in doubt */
+#define OFDM_DOUBT_SIGN  0x10
+#define OFDM_DOUBT_LEVEL 0x20
+#define OFDM_DOUBT_ALL   0x30
 
 #define OFDM_TAIL_END    2
 #define OFDM_HEADER_SPAN 55

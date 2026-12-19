@@ -3,9 +3,10 @@
 #ifndef ANALOG_SCREEN_H
 #define ANALOG_SCREEN_H
 #include <stdint.h>
+#include "beam.h"
 
 typedef struct screen_buf { uint8_t *y, *uv; int stride; } screen_buf_t;
-typedef struct { uint32_t pushed, shown, dropped, errors; } screen_stats_t;
+typedef struct { uint32_t pushed, shown, dropped, errors, flips, flip_sum, flip_min, flip_max; } screen_stats_t;
 
 /* Centred on the panel; also makes the UI see-through. While the screen is taken it waits as long as wait() is not 0 */
 int  screen_open(int w, int h, int (*wait)(void));
@@ -13,7 +14,8 @@ int  screen_resize(int w, int h);
 screen_buf_t *screen_get(void);         /* a buffer to draw into, NULL while the display has all */
 void screen_put_back(screen_buf_t *b);  /* not shown after all */
 int  screen_push(screen_buf_t *b);
-void screen_stats(screen_stats_t *s);
+void screen_beam(beam_t *b);             /* the panel's rhythm so far */
+void screen_stats(screen_stats_t *s);   /* the flip times (us) start anew */
 /* The picture that is on the panel: what is written to it shows at the panel's next pass over those rows, once
  * screen_rows() has brought it out of the cache. Never given back. */
 screen_buf_t *screen_front(void);

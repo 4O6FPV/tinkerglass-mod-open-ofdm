@@ -64,7 +64,7 @@ static struct {
 } H;
 
 enum { FREE, OURS, QUEUED };
-typedef struct { screen_buf_t b; void *fb; int state; uint32_t seq; } buf_t;
+typedef struct { screen_buf_t b; void *fb; int state; uint32_t seq; uint64_t t_push; } buf_t;
 
 static struct {
     void *ion, *dev, *disp;
@@ -76,6 +76,7 @@ static struct {
     uint32_t mode;                      /* the panel's when we came, MODE_PANEL if it was ours */
     pthread_mutex_t mu;
     screen_stats_t st;
+    beam_t beam;
     int lease;
 } S = { .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1 };
 static int g_hal_init = 0;
@@ -165,6 +166,16 @@ static int on_pop(void *inst, int8_t plane, void *fb, void *user) {
         if (S.buf[i].fb != fb || S.buf[i].state != QUEUED) continue;
         const uint32_t seq = S.buf[i].seq;
         S.buf[i].state = FREE; S.st.shown++;
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        const uint64_t now = (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+        beam_seen(&S.beam, now);
+        if (S.last && S.last->state == QUEUED) {
+            const uint32_t us = (uint32_t)(now - S.last->t_push);
+            S.st.flips++; S.st.flip_sum += us;
+            if (us > S.st.flip_max) S.st.flip_max = us;
+            if (!S.st.flip_min || us < S.st.flip_min) S.st.flip_min = us;
+        }
         for (int k = 0; k < BUFS; k++)
             if (S.buf[k].state == QUEUED && (int32_t)(S.buf[k].seq - seq) < 0) { S.buf[k].state = FREE; S.st.dropped++; }
         break;
@@ -195,7 +206,8 @@ static int make_buffers(int w, int h) {
     int r = H.device_open("/dev/ion0", &zero, &S.ion);
     if (!r) r = H.device_start(S.ion, &zero);
     if (r) { fprintf(stderr, "screen: ion: %d\n", r); return -1; }
-    const int alloc_w = (w > 1280 ? w : 1280), alloc_h = (h > 720 ? h : 720);
+    /* panel-sized, so a later screen_resize() to the full 1920x1080 (16:9 fill) always fits */
+    const int alloc_w = (w > PANEL_W ? w : PANEL_W), alloc_h = (h > PANEL_H ? h : PANEL_H);
     const uint32_t alloc_stride = (uint32_t)(alloc_w + 255) & ~255u;
     const uint32_t size = (alloc_stride * (uint32_t)alloc_h * 3 / 2 + 4095) & ~4095u;
     S.max_w = alloc_w; S.max_h = alloc_h; S.buf_size = size;
@@ -205,7 +217,7 @@ static int make_buffers(int w, int h) {
         if (!f || H.mem_alloc(S.ion, &PTR(f, FRM_MEM), size, 0x80, 0, 0) || H.mem_map(PTR(f, FRM_MEM), &va) || !va) {
             fprintf(stderr, "screen: no memory for buffer %d\n", i); return -1;
         }
-        S.buf[i] = (buf_t){ { va, NULL, 0 }, f, FREE, 0 };
+        S.buf[i] = (buf_t){ { va, NULL, 0 }, f, FREE, 0, 0 };
     }
     config_bufs(w, h);
     return 0;
@@ -334,6 +346,9 @@ int screen_push(screen_buf_t *sb) {
     buf_t *b = (buf_t *)sb;
     H.mem_sync(PTR(b->fb, FRM_MEM), 1);
     pthread_mutex_lock(&S.mu);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    b->t_push = (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
     b->state = QUEUED; b->seq = S.st.pushed++; S.last = b;
     pthread_mutex_unlock(&S.mu);
     int r = H.push_frame(S.disp, S.plane, b->fb);
@@ -363,9 +378,16 @@ void screen_rows(screen_buf_t *b, int row0, int row1) {
 
 int screen_vsync(void) { return H.wait_sync(S.disp) ? -1 : 0; }
 
+void screen_beam(beam_t *b) {
+    pthread_mutex_lock(&S.mu);
+    *b = S.beam;
+    pthread_mutex_unlock(&S.mu);
+}
+
 void screen_stats(screen_stats_t *s) {
     pthread_mutex_lock(&S.mu);
     *s = S.st;
+    S.st.flips = S.st.flip_sum = S.st.flip_min = S.st.flip_max = 0;
     pthread_mutex_unlock(&S.mu);
 }
 

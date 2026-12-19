@@ -27,7 +27,10 @@ import zlib
 from pathlib import Path
 
 
-DEFAULT_VIEW_BIN = "/data/tinkerglass/current/mods/open_ofdm/bin/open_ofdm_view"
+CANDIDATE_VIEW_BINS = (
+    "/vendor/tinkerglass/current/mods/open_ofdm/bin/open_ofdm_view",
+    "/data/tinkerglass/current/mods/open_ofdm/bin/open_ofdm_view",
+)
 DEFAULT_REMOTE_IQ = "/data/local/tmp/open_ofdm_replay.iq"
 DEFAULT_LOOP_SYMS = 8949  # Exact 3 x 2983 = 21 720p60 frames (0.3500 s)
 DEFAULT_FRAMES_DIR = Path(__file__).resolve().parent / "qa_frames"
@@ -98,7 +101,7 @@ class Scenario:
 DEFAULT_SUITE = [
     Scenario(
         name="baseline_static",
-        sec=0.35,
+        sec=0.349,  # Zero-seam single pass (< loop_syms=8949 = 0.3500 s)
         cfo_hz=0.0,
         drift_hz_s=0.0,
         cp_off=0,
@@ -110,7 +113,7 @@ DEFAULT_SUITE = [
     ),
     Scenario(
         name="thermal_ramp_clean",
-        sec=0.35,  # Zero-seam single pass: +4.5 kHz -> +5.55 kHz @ +3,000 Hz/s (2x hot VTX drift)
+        sec=0.349,  # Zero-seam single pass: +4.5 kHz -> +5.55 kHz @ +3,000 Hz/s (2x hot VTX drift)
         cfo_hz=+4500.0,
         drift_hz_s=+3000.0,
         cp_off=0,
@@ -122,7 +125,7 @@ DEFAULT_SUITE = [
     ),
     Scenario(
         name="cp_offset_anchor",
-        sec=0.35,
+        sec=0.349,  # Zero-seam single pass
         cfo_hz=-3000.0,
         drift_hz_s=0.0,
         cp_off=-8,
@@ -151,6 +154,16 @@ DEFAULT_SUITE = [
 def adb_run(serial: str | None, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
     cmd = ["adb"] + (["-s", serial] if serial else []) + args
     return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+
+def detect_view_bin(serial: str | None, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    for path in CANDIDATE_VIEW_BINS:
+        r = adb_run(serial, ["shell", f"test -x {path} && echo OK"], check=False)
+        if r.returncode == 0 and "OK" in (r.stdout or ""):
+            return path
+    return CANDIDATE_VIEW_BINS[0]
 
 
 def ensure_remote_iq(serial: str | None, remote_iq: str, local_iq: Path | None) -> None:
@@ -358,7 +371,7 @@ def run_scenario(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-VTX Sparrow2 silicon replay + pixel-QA regression gate.")
     ap.add_argument("--serial", default=None, help="Optional ADB device serial.")
-    ap.add_argument("--view-bin", default=DEFAULT_VIEW_BIN, help=f"Device path to open_ofdm_view (default: {DEFAULT_VIEW_BIN}).")
+    ap.add_argument("--view-bin", default=None, help="Device path to open_ofdm_view (auto-detects /vendor vs /data if omitted).")
     ap.add_argument("--boot", default=None, help="Optional device path to dsp_boot.bin.")
     ap.add_argument("--rpc", default=None, help="Optional device path to dsp_rpc.bin.")
     ap.add_argument("--remote-iq", default=DEFAULT_REMOTE_IQ, help="Device path for cached 2-ant IQ capture.")
@@ -374,6 +387,7 @@ def main() -> int:
     args = ap.parse_args()
 
     frames_dir = None if args.no_save_frames else args.frames_dir
+    view_bin = detect_view_bin(args.serial, args.view_bin)
     ensure_remote_iq(args.serial, args.remote_iq, args.local_iq)
 
     suite = list(DEFAULT_SUITE[:2] if args.quick else DEFAULT_SUITE)
@@ -404,7 +418,7 @@ def main() -> int:
     worst_clean: dict[str, object] | None = None
     for sc in suite:
         ok, m, msg = run_scenario(
-            args.serial, args.view_bin, args.remote_iq, sc, args.offset,
+            args.serial, view_bin, args.remote_iq, sc, args.offset,
             args.loop_syms, args.video0, args.l1c_lite, base_nco_hz, frames_dir,
             args.boot, args.rpc,
         )

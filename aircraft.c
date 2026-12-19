@@ -93,6 +93,14 @@ static int launch_list(void)
     return tg_request_put(g_launch, "open_ofdm", line, sizeof line - 1, path, sizeof path);
 }
 
+int ofdm_open_last(void)
+{
+    char path[TG_REQUEST_PATH];
+    static const char line[] = "open_ofdm --last\n";
+    if (analog_runs()) return 0;
+    return tg_request_put(g_launch, "open_ofdm", line, sizeof line - 1, path, sizeof path) == 0 ? 1 : -1;
+}
+
 /* Built anew for every list: EW collects strings and objects that no live object refers to */
 static void *make_tile(void *ds, int n)
 {

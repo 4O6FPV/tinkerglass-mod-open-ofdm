@@ -47,7 +47,7 @@
 #define S2_FFT_FLAG_SHL3             (1u << 9)  /* run 16-bit SIMD <<3 (OP_VSHL3_16) before FFT (+18 dB SQNR) */
 #define S2_FFT_FLAG_AUTO_FE          (1u << 10) /* Phase B autonomous Sparrow2 AP front-end (AGC/CP/slip/NCO) */
 
-/* S2_USB_OP_DEMOD_STREAM a0 feature flags (compatible with lukdmine/tinkerglass-hdzero) */
+/* S2_USB_OP_DEMOD_STREAM a0 feature flags (compatible with lukdmine's Sparrow2 DSP profile) */
 #define S2_DEMOD_TRACK_SHIFT         16u
 #define S2_DEMOD_TRACK_MASK          0x0fu      /* bits 16..19: REFRESH(0..3) | XSIGN | RECOVER */
 #define S2_DEMOD_TRACK_REFRESH       3u         /* level 1..3: weights every 64, 32, 16 symbols from 8-sym window */

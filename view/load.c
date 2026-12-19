@@ -14,12 +14,15 @@
 #include <sys/ioctl.h>
 #include <sys/system_properties.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
-#include "radio.h"
 #include "tg_contract.h"
-#include "../hook/cp_offload.h"
 
-#define START_RETRY_NO_CP (-2)
+uint64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
 
 #define AGENT     "dji.sdrs_agent_service"      /* 1 / 0: init starts / stops the radio's stock service */
 #define AGENT_SVC "init.svc.dji_sdrs_agent"
@@ -36,36 +39,7 @@
  * and with another type's the radio searches where radio_park cannot move it: the set's own blank one is sent.
  * The stock service stays off while the hook runs, as it writes the radio's copy back over CALI's (measured). */
 #define SET       TG_PATH_RADIO_FIRMWARE_SET "/"
-
-/* What the stock service sends, in its order */
-static const struct { const char *part, *file; } STAGE[] = {
-    { "modem-pub_key", FW "bootarea.img" },       { "modem-sparrow-scp", SET "scp.img" },
-    { "modem-sparrow-info", SET "share_info.bin" }, { "modem-sparrow-amt", CALI "amt.bin" },
-    { "modem-sparrow-pwr", SET "pwr.bin" },       { "modem-sparrow-cpnvram", SET "cp_nvram.bin" },
-    { "modem-sparrow-rfnvram", CALI "rf_nvram.bin" }, { "modem-sparrow-ipc", SET "ipc.bin" },
-    { "modem-sparrow-dsp", SET "dsp.img" },       { "modem-sparrow-l1c", SET "l1c.img" },
-    { "modem-sparrow-cp", SET "cp.img" },         { "modem-sparrow-ap", SET "ap.img" },
-};
-
-/* Goggles 3, fw 01.00.1600. The hook takes the place of one entry in the firmware's list of start
- * functions and calls the one it replaced. */
-#define HOOK_AT    0x51000u
-#define HOOK_MAX   0x6000u
-#define HOOK_MIN   1024u
-#define START_SLOT 0x898u
-#define START_WORD 0x0000a625u
-#define DOWNLOAD   0x61128000u                  /* where the boot loader puts what it is sent */
-/* The boot loader's jump table by partition: 0x57 "done", 0x06 "start the firmware" */
-#define LK_AFTER_AP 0x6110bcc9u
-static const uint32_t LK_AFTER_DATA[] = { 0x6110bcca, 0x6110bccb, 0x6110bccc, 0x6110bccd, 0x6110bcce, 0x6110bcd0, 0x6110bcd1 };
-/* The band table: the calibrated 5725-5875 MHz entry made to cover 5470-5970, all analog channels */
-static const struct { uint32_t addr, stock, ours; } BAND[] = {
-    { 0x71047078, 0x09ea08ec, 0x00000000 }, { 0x71047084, 0x0a8009eb, 0x0adf08ec },
-    { 0x71047088, 0x00575d3c, 0x00537730 }, { 0x71047090, 0x0ab30a81, 0x00000000 },
-    { 0x710493f4, 0x08ec0888, 0x00000888 }, { 0x710493f8, 0x0a8109eb, 0x000008ec },
-    { 0x71049408, 0x009600ff, 0x01f40000 }, { 0x7104940c, 0x02270032, 0x02270000 },
-};
-#define BANDS (sizeof BAND / sizeof *BAND)
+#define DOWNLOAD  0x61128000u                   /* where the boot loader puts what it is sent */
 
 static const volatile int *g_stop;
 static int stopped(void) { return g_stop && *g_stop; }
@@ -287,88 +261,6 @@ static int reset(int ms) {
     return ok ? 0 : -1;
 }
 
-static int start_with(const uint8_t *hook, size_t n, const uint8_t *cp, size_t cp_n) {
-    char o[1024];
-    int fd = usb_wait(0x2ca3, 0x0040, 8000);
-    if (fd < 0) return fail("it did not come up after the reset");
-    int r = send_bootloader(fd);
-    close(fd);
-    if (r < 0) return -1;
-    if ((fd = usb_wait(0x18d1, 0xd00d, 8000)) < 0) return fail("its boot loader did not come up");
-    const int tty = console_open();
-    r = -1;
-    if (tty < 0) goto out;
-    for (int i = 0; i < 8 && r < 0; i++) {              /* past what it prints at its start */
-        if (write(tty, "\r", 1) != 1) break;
-        r = console_read(tty, o, sizeof o, 300) ? 0 : -1;
-    }
-    if (r < 0) { fail("no prompt from the boot loader"); goto out; }
-    r = -1;
-    if (console(tty, o, sizeof o, "mb 0x%x 0x57", LK_AFTER_AP) < 0) goto out;
-    for (size_t i = 0; i < sizeof STAGE / sizeof *STAGE; i++) if (stopped() || fb_file(fd, STAGE[i].part, STAGE[i].file) < 0) goto out;
-    uint32_t start = 0;
-    int known = word_at(tty, START_SLOT, &start) == 0 && start == START_WORD;
-    for (size_t i = 0; known && i < BANDS; i++) known = word_is(tty, BAND[i].addr, BAND[i].stock);
-    if (!known) { fail("unknown firmware (0x%x = 0x%08x), leaving it alone", START_SLOT, start); goto out; }
-    if (fb_send(fd, NULL, hook, n) < 0) goto out;
-    if (console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, HOOK_AT, (unsigned)(n + 0xfff) & ~0xfffu) < 0) goto out;
-    for (size_t i = 0; i + 4 <= n && !stopped(); i += (n / 8) & ~3u) {
-        uint32_t w;
-        memcpy(&w, hook + i, 4);
-        if (!word_is(tty, HOOK_AT + (uint32_t)i, w)) { fail("the hook did not arrive whole"); goto out; }
-    }
-    if (stopped()) goto out;
-    if (cp && cp_n >= 4) {
-        if (word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD)) {
-            if (fb_send(fd, NULL, cp, cp_n) < 0 ||
-                console(tty, o, sizeof o, "mc 0x%x 0x%x 0x%x", DOWNLOAD, CP_HOOK_LOAD_GLOBAL, (unsigned)(cp_n + 0xfff) & ~0xfffu) < 0) {
-                if (!stopped()) {
-                    fprintf(stderr, "radio: CP offload transfer/copy failed, retrying AP-only\n");
-                    r = START_RETRY_NO_CP;
-                }
-                goto out;
-            }
-            size_t step = (cp_n / 4) & ~(size_t)3;
-            if (step < 4) step = 4;
-            int cp_ok = 1;
-            for (size_t i = 0; i + 4 <= cp_n && !stopped() && cp_ok; i += step) {
-                uint32_t w;
-                memcpy(&w, cp + i, 4);
-                cp_ok = word_is(tty, CP_HOOK_LOAD_GLOBAL + (uint32_t)i, w);
-            }
-            if (stopped()) goto out;
-            if (!cp_ok) {
-                fprintf(stderr, "radio: CP offload hook skipped (verify failed), continuing AP-only\n");
-            } else if (set_word(tty, CP_CTRL_ADDR, 0u) < 0) {
-                fprintf(stderr, "radio: CP control block init failed, retrying AP-only\n");
-                r = START_RETRY_NO_CP;
-                goto out;
-            } else if (set_word(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_BRANCH_WORD) == 0 &&
-                       word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_BRANCH_WORD)) {
-                fprintf(stderr, "radio: CP offload hook loaded (%zu B)\n", cp_n);
-            } else if (set_word(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD) == 0 &&
-                       word_is(tty, CP_IDLE_PATCH_GLOB, CP_IDLE_ORIG_WORD)) {
-                fprintf(stderr, "radio: CP idle patch failed, rolled back to AP-only\n");
-            } else {
-                fprintf(stderr, "radio: CP idle patch rollback unconfirmed, retrying AP-only\n");
-                r = START_RETRY_NO_CP;
-                goto out;
-            }
-        } else {
-            fprintf(stderr, "radio: CP idle signature mismatch, continuing AP-only\n");
-        }
-    }
-    for (size_t i = 0; i < BANDS; i++) if (set_word(tty, BAND[i].addr, BAND[i].ours) < 0) goto out;
-    if (set_word(tty, START_SLOT, HOOK_AT | 1) < 0 || !word_is(tty, START_SLOT, HOOK_AT | 1)) goto out;
-    for (size_t i = 0; i < sizeof LK_AFTER_DATA / sizeof *LK_AFTER_DATA; i++)
-        if (console(tty, o, sizeof o, "mb 0x%x 0x06", LK_AFTER_DATA[i]) < 0) goto out;
-    r = fb_file(fd, "modem-sparrow-dsp", SET "dsp.img");        /* and off it goes */
-out:
-    if (tty >= 0) close(tty);
-    close(fd);
-    return r;
-}
-
 /* Without wait tgd is stopping us: of its 3 s the picture may have taken one, and the stock service must be asked to
  * start before they are over. */
 int radio_stock(int wait) {
@@ -384,44 +276,6 @@ int radio_stock(int wait) {
     return 0;
 }
 
-int radio_load(const char *path, const volatile int *stop) {
-    size_t n, cp_n = 0;
-    uint8_t *hook = slurp(path, HOOK_MAX, &n);
-    if (!hook) return -1;
-    n = (n + 3) & ~(size_t)3;
-    /* Optional companion CP hook next to radio_hook.bin */
-    uint8_t *cp = NULL;
-    char cp_path[320];
-    const char *slash = strrchr(path, '/');
-    if (slash) {
-        snprintf(cp_path, sizeof cp_path, "%.*scp_hook.bin", (int)(slash + 1 - path), path);
-        if (access(cp_path, R_OK) == 0) {
-            cp = slurp(cp_path, CP_HOOK_MAX, &cp_n);
-            if (cp && cp_n < 4) { free(cp); cp = NULL; cp_n = 0; }
-            if (cp) cp_n = (cp_n + 3) & ~(size_t)3;
-        }
-    }
-    g_stop = stop;
-    if (n < HOOK_MIN) { free(hook); free(cp); return fail("%s is no hook", path); }
-    if (agent(0, AGENT_MS) < 0) { free(hook); free(cp); return fail("the stock service does not stop"); }   /* radio_stock() follows */
-    int r = reset(2000) < 0 ? -1 : start_with(hook, n, cp, cp_n), fd = -1;
-    if (r == START_RETRY_NO_CP && !stopped())
-        r = reset(2000) < 0 ? -1 : start_with(hook, n, NULL, 0);
-    free(hook);
-    free(cp);
-    if (r == 0 && (fd = usb_wait(0x2ca3, 0x1020, 10000)) < 0 && !stopped()) r = fail("it did not start with the hook");
-    if (fd >= 0) close(fd);
-    if (fd < 0) return -1;
-    if (radio_park(4000, stop) < 0) return stopped() ? -1 : fail("its search does not follow us");
-    /* The hook answers before the rest of the firmware is up. On a firmware whose tables we don't know
-     * it is never "ready"; the picture then works with the radio's own gain. */
-    for (int i = 0; i < 50 && !stopped(); i++) {
-        if (radio_ready()) return 0;
-        usleep(100000);
-    }
-    return stopped() ? -1 : radio_hooked() ? 0 : fail("the hook does not answer");
-}
-
 /* ---- Standalone Sparrow2 Phase C boot (stock l1c.img + standalone cp_ofdm.bin + ap_ofdm.bin) ---- */
 static const struct { const char *part, *file; } STAGE_S2[] = {
     { "modem-pub_key",        FW   "bootarea.img"   },
@@ -435,8 +289,8 @@ static const struct { const char *part, *file; } STAGE_S2[] = {
     { "modem-sparrow-l1c",    SET  "l1c.img"        },
 };
 
-/* Band 4 expansion with base_khz = 5470000 + LO offset (default 5470500 = 0x00537924) so NF = 0x08ec +
- * (mhz - 5470) puts LO at mhz + offset and the lock-free atomic RXDFE NCO centers the channel. */
+/* Band 4 expansion with base_khz = 5470000 + LO offset (default 5470000 = 0x00537730, placing receiver DC
+ * leakage in the empty bin-0 hole) so NF = 0x08ec + (mhz - 5470) puts LO at mhz + offset. */
 #define BAND_S2_BASE_AT 0x71047088u
 static int g_s2_lo_khz = S2_LO_KHZ_DEFAULT;
 int radio_set_s2_lo_khz(int khz) {

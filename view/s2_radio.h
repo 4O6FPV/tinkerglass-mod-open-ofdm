@@ -100,4 +100,14 @@ typedef struct {
  * via S2_USB_OP_DEMOD_BATCH and writes 480 B/sym `struct s2_ofdm_sym_pkt` packets to cfg->out_path ("-" = stdout). */
 int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg);
 
+/* Direct CEVA-XC DSP memory + RPC access (while s2_radio_open() is active and not streaming). */
+int s2_radio_dsp_write(uint32_t dmem_off, const void *buf, uint32_t len);
+int s2_radio_dsp_read(uint32_t dmem_off, void *buf, uint32_t len);
+int s2_radio_dsp_call(uint32_t op, uint32_t in_dmem, uint32_t out_dmem, uint32_t scratch_dmem,
+                      uint32_t *exec_cyc);
+
+/* Capture a single snapshot of 16-bit I/Q samples (pairs of int16) on antenna `ant` (0..3) while stopped.
+ * Returns number of int16 I/Q pairs captured, or -1 on error. */
+int s2_radio_iq_capture(uint32_t ant, int16_t *out_iq, size_t max_pairs);
+
 #endif /* OFDM_S2_RADIO_H */

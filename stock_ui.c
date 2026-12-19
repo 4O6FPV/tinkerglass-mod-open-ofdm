@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "../../device/core/display/bgsupp.h"
+#include "record.h"
 #include "stock_ui.h"
 
 #define EXPORT __attribute__((visibility("default")))
@@ -95,6 +96,35 @@ EXPORT int CoreRoot__DoesNeedUpdate(void *root)
     return real ? real(root) : 0;
 }
 
+/* Without an aircraft the UI hides its REC sign again and again (this and the shortcut bar's Record: the Analog mod's) */
+static int g_rec;                       /* UI thread: the sign is ours */
+
+EXPORT void DuOSDRecordIndicators_hideBothRec(void *self)
+{
+    REAL(void, "DuOSDRecordIndicators_hideBothRec", void *);
+    if (real && !g_rec) real(self);
+}
+
+/* Record in the shortcut bar: grey and dead without an aircraft */
+EXPORT int DuQuickBarRecordCaptureItem_configFrameNumber(void *self)
+{
+    REAL(int, "DuQuickBarRecordCaptureItem_configFrameNumber", void *);
+    return ofdm_stock_ui_active() || !real ? 0 : real(self);    /* 0: white */
+}
+
+EXPORT void DuQuickBarRecordCaptureItem_OnSetActive(void *self, unsigned char active)
+{
+    REAL(void, "DuQuickBarRecordCaptureItem_OnSetActive", void *, unsigned char);
+    if (real) real(self, ofdm_stock_ui_active() ? (unsigned char)ofdm_record_runs() : active);
+}
+
+EXPORT void DuQuickBarRecordCaptureItem_onTap(void *self, void *sender)
+{
+    REAL(void, "DuQuickBarRecordCaptureItem_onTap", void *, void *);
+    if (ofdm_record_press(OFDM_RECORD_BY_QUICK_BAR, 0)) DuQuickBarRecordCaptureItem_OnSetActive(self, 0);
+    else if (real) real(self, sender);
+}
+
 static struct {
     int (*count)(void *);
     void *(*at)(void *, int);
@@ -106,7 +136,18 @@ static struct {
     void *idle, *idle_class;
     void (*become_busy)(void *), (*leave_busy)(void *);
     int (*idle_state)(void *), (*has_reason)(void *);
+    void *(*load_str)(const void *), *rec_literals;
+    void (*rec_flicker)(void *, void *, unsigned char);
 } U;
+
+#define REC_OF_GOGGLES 0x5e0            /* after __vmt_DuOSDRecStateGroup */
+static void show_rec(void *indicators, int rec)
+{
+    if (!indicators || rec == g_rec || !U.rec_flicker) return;
+    g_rec = rec;
+    if (rec) U.rec_flicker(indicators, U.load_str((char *)U.rec_literals + REC_OF_GOGGLES), 0);
+    else DuOSDRecordIndicators_hideBothRec(indicators);
+}
 
 static const char *const KEEP[] = {
     "__vmt_DuOSDGlassBatteryIndicator", "__vmt_DuOSDRecordAndCapture", "__vmt_DuOSDScreenRecordIcon",
@@ -120,7 +161,7 @@ static void (*g_image_opacity)(void *, int);
 #define GONE_MAX 96
 static struct { void *view; int image; bg_supp s; } g_gone[GONE_MAX];
 static int g_ngone;
-static ofdm_bg_view g_card;
+static ofdm_bg_view g_card, g_rec_card;
 static ofdm_bg_view g_batt;
 
 static void *vmt_of(void *o) { return o ? *(void **)o : NULL; }
@@ -214,6 +255,9 @@ static void apply(void *arg)
             ofdm_bgview_tick(&g_batt, hide_batt, child(osd, U.batt, 0), U.get_opacity, U.set_opacity);
         }
         ofdm_bgview_tick(&g_card, on, child(indicators, U.sd, -1), U.get_opacity, U.set_opacity);
+        const int rec = on && U.rec_flicker && ofdm_record_runs();
+        ofdm_bgview_tick(&g_rec_card, rec, child(indicators, U.sd, 0), U.get_opacity, U.set_opacity);
+        show_rec(indicators, rec);
         if (on != was) {
             void *notes = child(root, U.notes, 0);
             void *c = child(notes, U.capsule, 0);
@@ -223,7 +267,7 @@ static void apply(void *arg)
             TG_LOG(H, TG_INFO, "the stock UI's O4 parts are %s", on ? "hidden" : "back");
             was = on;
         }
-        if (!on && !g_batt.s.suppressed && !g_card.s.suppressed && !g_ngone)
+        if (!on && !g_batt.s.suppressed && !g_card.s.suppressed && !g_rec_card.s.suppressed && !g_ngone)
             __atomic_store_n(&g_settled, 1, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_pending, 0, __ATOMIC_RELEASE);
@@ -278,6 +322,9 @@ void ofdm_stock_ui_start(const tg_host *host)
     g_image_class = dlsym(RTLD_DEFAULT, "__vmt_ViewsImage");
     g_oa_layer = dlsym(RTLD_DEFAULT, "__vmt_DuOSDOALayer");
     if (g_image_class) *(void **)&g_image_opacity = dlsym(RTLD_DEFAULT, "ViewsImage_OnSetOpacity");
+    *(void **)&U.load_str = dlsym(RTLD_DEFAULT, "EwLoadString");
+    U.rec_literals = dlsym(RTLD_DEFAULT, "__vmt_DuOSDRecStateGroup");
+    if (U.load_str && U.rec_literals) *(void **)&U.rec_flicker = dlsym(RTLD_DEFAULT, "DuOSDRecordIndicators_flickerTopRec");
     const tg_display_api *d = host->service_get(TG_SERVICE_DISPLAY, 2);
     if (!ok || !d) {
         TG_LOG(H, TG_WARN, "the stock UI keeps its O4 parts: missing %s", d ? "symbols" : "core.display");

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * s2_track_guard.h — Overrun guard for aggressive tracking refresh profiles.
- * Ported from lukdmine/tinkerglass-hdzero (users/lukdmine/hdzero-dsp).
+ * Ported from lukdmine's Sparrow2 DSP tracking work.
  */
 #ifndef S2_TRACK_GUARD_H
 #define S2_TRACK_GUARD_H
